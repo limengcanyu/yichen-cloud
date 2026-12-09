@@ -1,0 +1,164 @@
+package com.yichen.payment.service;
+
+import com.yichen.api.dto.RefundCreateRequest;
+import com.yichen.api.dto.RefundInfoDTO;
+import com.yichen.common.core.enums.ErrorCode;
+import com.yichen.common.core.exception.BizException;
+import com.yichen.payment.entity.PaymentEntity;
+import com.yichen.payment.entity.RefundEntity;
+import org.junit.jupiter.api.Test;
+import org.springframework.dao.DuplicateKeyException;
+
+import java.math.BigDecimal;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * 退款：只能退已支付的支付单、订单号必须与支付单匹配、失败累加次数到上限转人工、已退款幂等。
+ */
+class RefundServiceTest {
+
+    private final RefundPersistService persistService = mock(RefundPersistService.class);
+    private final PaymentPersistService paymentPersistService = mock(PaymentPersistService.class);
+    private final RefundGateway gateway = mock(RefundGateway.class);
+    private final RefundService refundService = new RefundService(persistService, paymentPersistService, gateway);
+
+    private RefundCreateRequest request() {
+        return new RefundCreateRequest("ORD-1", "PAY-1", new BigDecimal("399.00"), "订单已关闭");
+    }
+
+    private PaymentEntity payment(String status, String orderNo) {
+        PaymentEntity payment = new PaymentEntity();
+        payment.setPaymentNo("PAY-1");
+        payment.setOrderNo(orderNo);
+        payment.setAmount(new BigDecimal("399.00"));
+        payment.setStatus(status);
+        return payment;
+    }
+
+    private RefundEntity refund(String status, int attempts) {
+        RefundEntity refund = new RefundEntity();
+        refund.setRefundNo("REF-1");
+        refund.setOrderNo("ORD-1");
+        refund.setPaymentNo("PAY-1");
+        refund.setAmount(new BigDecimal("399.00"));
+        refund.setStatus(status);
+        refund.setAttempts(attempts);
+        return refund;
+    }
+
+    @Test
+    void createRejectsUnpaidPayment() {
+        when(paymentPersistService.requireByPaymentNo("PAY-1")).thenReturn(payment("WAIT_PAY", "ORD-1"));
+
+        assertThatThrownBy(() -> refundService.create(request()))
+                .isInstanceOf(BizException.class)
+                .extracting(ex -> ((BizException) ex).getCode())
+                .isEqualTo(ErrorCode.REFUND_STATUS_INVALID.getCode());
+        verify(persistService, never()).createOrReuse(any());
+    }
+
+    @Test
+    void createRejectsOrderMismatch() {
+        when(paymentPersistService.requireByPaymentNo("PAY-1")).thenReturn(payment("PAID", "ORD-OTHER"));
+
+        assertThatThrownBy(() -> refundService.create(request()))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("订单号与支付单不匹配");
+        verify(persistService, never()).createOrReuse(any());
+    }
+
+    @Test
+    void createBuildsPendingRefund() {
+        when(paymentPersistService.requireByPaymentNo("PAY-1")).thenReturn(payment("PAID", "ORD-1"));
+        when(persistService.createOrReuse(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        RefundInfoDTO dto = refundService.create(request());
+
+        assertThat(dto.status()).isEqualTo("REQUIRED");
+        assertThat(dto.orderNo()).isEqualTo("ORD-1");
+        assertThat(dto.attempts()).isZero();
+        assertThat(dto.refundNo()).startsWith("REF");
+    }
+
+    @Test
+    void createReusesExistingRefundAfterUniqueKeyConflict() {
+        when(paymentPersistService.requireByPaymentNo("PAY-1")).thenReturn(payment("PAID", "ORD-1"));
+        RefundEntity existing = refund("REQUIRED", 0);
+        existing.setRefundNo("REF-EXISTING");
+        when(persistService.createOrReuse(any()))
+                .thenThrow(new DuplicateKeyException("uk_order_no"))
+                .thenReturn(existing);
+
+        RefundInfoDTO dto = refundService.create(request());
+
+        assertThat(dto.refundNo()).isEqualTo("REF-EXISTING");
+    }
+
+    @Test
+    void executeMarksRefunded() {
+        when(persistService.requireByRefundNo("REF-1"))
+                .thenReturn(refund("REQUIRED", 0))
+                .thenReturn(refund("REFUNDED", 0));
+
+        RefundInfoDTO dto = refundService.execute("REF-1");
+
+        verify(gateway).refund(eq("REF-1"), eq("PAY-1"), any());
+        verify(persistService).markRefunded(eq("REF-1"), any());
+        assertThat(dto.status()).isEqualTo("REFUNDED");
+    }
+
+    @Test
+    void executeIsIdempotentWhenAlreadyRefunded() {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("REFUNDED", 1));
+
+        RefundInfoDTO dto = refundService.execute("REF-1");
+
+        assertThat(dto.status()).isEqualTo("REFUNDED");
+        verify(gateway, never()).refund(anyString(), anyString(), any());
+    }
+
+    @Test
+    void executeRecordsFailureAndKeepsRetrying() {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("REQUIRED", 0));
+        doThrow(new IllegalStateException("渠道超时")).when(gateway).refund(anyString(), anyString(), any());
+
+        assertThatThrownBy(() -> refundService.execute("REF-1"))
+                .isInstanceOf(BizException.class)
+                .extracting(ex -> ((BizException) ex).getCode())
+                .isEqualTo(ErrorCode.REFUND_FAILED.getCode());
+        verify(persistService).recordFailure(eq("REF-1"), eq(1), eq("REFUNDING"), anyString());
+        verify(persistService, never()).markRefunded(anyString(), any());
+    }
+
+    @Test
+    void executeGivesUpAfterThreeFailures() {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("REFUNDING", 2));
+        doThrow(new IllegalStateException("渠道超时")).when(gateway).refund(anyString(), anyString(), any());
+
+        assertThatThrownBy(() -> refundService.execute("REF-1"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("转人工");
+        verify(persistService).recordFailure(eq("REF-1"), eq(3), eq("FAILED"), anyString());
+    }
+
+    @Test
+    void executeRefusesFailedRefund() {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("FAILED", 3));
+
+        assertThatThrownBy(() -> refundService.execute("REF-1"))
+                .isInstanceOf(BizException.class)
+                .extracting(ex -> ((BizException) ex).getCode())
+                .isEqualTo(ErrorCode.REFUND_STATUS_INVALID.getCode());
+        verify(gateway, never()).refund(anyString(), anyString(), any());
+    }
+}

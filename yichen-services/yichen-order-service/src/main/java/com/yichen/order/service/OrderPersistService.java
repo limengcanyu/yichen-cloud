@@ -1,0 +1,160 @@
+package com.yichen.order.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.yichen.common.core.enums.ErrorCode;
+import com.yichen.common.core.exception.BizException;
+import com.yichen.order.entity.OrderEntity;
+import com.yichen.order.entity.OrderItemEntity;
+import com.yichen.order.mapper.OrderItemMapper;
+import com.yichen.order.mapper.OrderMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.util.List;
+
+/**
+ * 订单持久化。刻意与编排逻辑分离：这里只有短事务，
+ * 远程调用（库存、支付）永远不放在事务里，避免长事务把连接池拖死。
+ */
+@Service
+public class OrderPersistService {
+
+    private static final String STATUS_PENDING_PAYMENT = "PENDING_PAYMENT";
+    private static final String STATUS_PAID = "PAID";
+    private static final String STATUS_CANCELLED = "CANCELLED";
+
+    private final OrderMapper orderMapper;
+    private final OrderItemMapper orderItemMapper;
+
+    public OrderPersistService(OrderMapper orderMapper, OrderItemMapper orderItemMapper) {
+        this.orderMapper = orderMapper;
+        this.orderItemMapper = orderItemMapper;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public OrderEntity save(String orderNo, Long userId, BigDecimal totalAmount, String remark,
+                            List<OrderItemEntity> items) {
+        OrderEntity order = new OrderEntity();
+        order.setOrderNo(orderNo);
+        order.setUserId(userId);
+        order.setTotalAmount(totalAmount);
+        order.setStatus(STATUS_PENDING_PAYMENT);
+        order.setStockReleased(0);
+        order.setReleaseAttempts(0);
+        order.setRemark(remark);
+        orderMapper.insert(order);
+        items.forEach(orderItemMapper::insert);
+        return order;
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public void attachPayment(String orderNo, String paymentNo) {
+        OrderEntity order = requireByOrderNo(orderNo);
+        order.setPaymentNo(paymentNo);
+        orderMapper.updateById(order);
+    }
+
+    /**
+     * 支付成功回调，幂等：条件更新只对"待支付"生效，重复事件或并发消费都不会写坏状态。
+     * 返回 true 表示本次真正完成了状态推进。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean markPaid(String orderNo, String paymentNo) {
+        int rows = orderMapper.update(null, new LambdaUpdateWrapper<OrderEntity>()
+                .eq(OrderEntity::getOrderNo, orderNo)
+                .eq(OrderEntity::getStatus, "PENDING_PAYMENT")
+                .set(OrderEntity::getStatus, "PAID")
+                .set(OrderEntity::getPaymentNo, paymentNo));
+        if (rows > 0) {
+            return true;
+        }
+        // 没更新到：要么订单不存在，要么已经是终态，需要区分开给调用方看
+        OrderEntity order = orderMapper.selectOne(new LambdaQueryWrapper<OrderEntity>()
+                .eq(OrderEntity::getOrderNo, orderNo));
+        if (order == null) {
+            throw new BizException(ErrorCode.ORDER_NOT_FOUND);
+        }
+        if (STATUS_PAID.equals(order.getStatus())) {
+            return false;
+        }
+        throw new BizException(ErrorCode.ORDER_STATUS_INVALID);
+    }
+
+    /**
+     * 关闭订单（超时关单、用户主动取消共用）：只有仍在"待支付"的订单会被关，
+     * 返回 false 说明这一单已经被别的线程推进过（支付成功或已关闭），
+     * 调用方不要再回补库存，避免把已支付的订单库存补回去。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean markCancelled(String orderNo) {
+        int rows = orderMapper.update(null, new LambdaUpdateWrapper<OrderEntity>()
+                .eq(OrderEntity::getOrderNo, orderNo)
+                .eq(OrderEntity::getStatus, STATUS_PENDING_PAYMENT)
+                .set(OrderEntity::getStatus, STATUS_CANCELLED)
+                .set(OrderEntity::getStockReleased, 0)
+                .set(OrderEntity::getReleaseAttempts, 0));
+        return rows > 0;
+    }
+
+    /** 标记库存已回补。回补接口本身幂等，这里只是让补偿任务不再捞它 */
+    @Transactional(rollbackFor = Exception.class)
+    public void markStockReleased(String orderNo) {
+        orderMapper.update(null, new LambdaUpdateWrapper<OrderEntity>()
+                .eq(OrderEntity::getOrderNo, orderNo)
+                .eq(OrderEntity::getStatus, STATUS_CANCELLED)
+                .set(OrderEntity::getStockReleased, 1));
+    }
+
+    /** 回补失败累加次数，超过阈值后不再自动重试，留给人工 */
+    @Transactional(rollbackFor = Exception.class)
+    public void increaseReleaseAttempts(String orderNo) {
+        OrderEntity order = orderMapper.selectOne(new LambdaQueryWrapper<OrderEntity>()
+                .eq(OrderEntity::getOrderNo, orderNo));
+        int attempts = order == null || order.getReleaseAttempts() == null ? 0 : order.getReleaseAttempts();
+        orderMapper.update(null, new LambdaUpdateWrapper<OrderEntity>()
+                .eq(OrderEntity::getOrderNo, orderNo)
+                .set(OrderEntity::getReleaseAttempts, attempts + 1));
+    }
+
+    /** 待关单的超时订单：仍待支付且建单时间早于截止时间 */
+    public List<OrderEntity> findTimeoutUnpaid(LocalDateTime deadline, int limit) {
+        return orderMapper.selectList(new LambdaQueryWrapper<OrderEntity>()
+                .eq(OrderEntity::getStatus, STATUS_PENDING_PAYMENT)
+                .lt(OrderEntity::getCreateTime, deadline)
+                .orderByAsc(OrderEntity::getId)
+                .last("limit " + limit));
+    }
+
+    /** 已关单但库存没补上的订单，失败次数控制在阈值内，避免毒单一直占着队列头部 */
+    public List<OrderEntity> findStockReleasePending(int maxAttempts, int limit) {
+        return orderMapper.selectList(new LambdaQueryWrapper<OrderEntity>()
+                .eq(OrderEntity::getStatus, STATUS_CANCELLED)
+                .eq(OrderEntity::getStockReleased, 0)
+                .lt(OrderEntity::getReleaseAttempts, maxAttempts)
+                .orderByAsc(OrderEntity::getId)
+                .last("limit " + limit));
+    }
+
+    /** 查不到返回 null，供需要"判断而不是抛异常"的场景使用 */
+    public OrderEntity findByOrderNo(String orderNo) {
+        return orderMapper.selectOne(new LambdaQueryWrapper<OrderEntity>()
+                .eq(OrderEntity::getOrderNo, orderNo));
+    }
+
+    public OrderEntity requireByOrderNo(String orderNo) {
+        OrderEntity order = orderMapper.selectOne(new LambdaQueryWrapper<OrderEntity>()
+                .eq(OrderEntity::getOrderNo, orderNo));
+        if (order == null) {
+            throw new BizException(ErrorCode.ORDER_NOT_FOUND);
+        }
+        return order;
+    }
+
+    public List<OrderItemEntity> itemsOf(String orderNo) {
+        return orderItemMapper.selectList(new LambdaQueryWrapper<OrderItemEntity>()
+                .eq(OrderItemEntity::getOrderNo, orderNo));
+    }
+}

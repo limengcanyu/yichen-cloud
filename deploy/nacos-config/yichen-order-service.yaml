@@ -1,0 +1,22 @@
+# 服务级配置示例：Data ID = yichen-order-service.yaml，Group = YICHEN
+# 用于覆盖本地默认值，例如调整熔断阈值或限流参数而无需发版。
+
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        failure-rate-threshold: 60
+        wait-duration-in-open-state: 20s
+  timelimiter:
+    configs:
+      default:
+        timeout-duration: 3s
+
+spring:
+  kafka:
+    consumer:
+      max-poll-records: 100
+
+logging:
+  level:
+    com.yichen.order: debug

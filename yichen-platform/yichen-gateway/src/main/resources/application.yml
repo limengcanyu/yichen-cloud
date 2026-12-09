@@ -1,0 +1,121 @@
+server:
+  # 默认 8088：本机 8080 常被其它进程占用，换个默认值省得每次传环境变量
+  port: ${SERVER_PORT:8088}
+
+spring:
+  application:
+    name: yichen-gateway
+  config:
+    # optional: 表示 Nacos 上没有对应配置时仍可启动，本地开发不强制依赖配置中心
+    import:
+      - optional:nacos:yichen-common.yaml?group=YICHEN&refreshEnabled=true
+      - optional:nacos:${spring.application.name}.yaml?group=YICHEN&refreshEnabled=true
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      timeout: 2s
+  cloud:
+    nacos:
+      server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
+      discovery:
+        namespace: ${NACOS_NAMESPACE:public}
+        group: YICHEN
+      config:
+        namespace: ${NACOS_NAMESPACE:public}
+        group: YICHEN
+        file-extension: yaml
+    gateway:
+      server:
+        webflux:
+          httpclient:
+            connect-timeout: 3000
+            response-timeout: 15s
+          discovery:
+            locator:
+              enabled: false
+          routes:
+            - id: yichen-auth
+              uri: lb://yichen-auth
+              predicates:
+                - Path=/api/auth/**
+              filters:
+                - StripPrefix=1
+            - id: yichen-user-service
+              uri: lb://yichen-user-service
+              predicates:
+                - Path=/api/users/**
+              filters:
+                - StripPrefix=1
+            - id: yichen-product-service
+              uri: lb://yichen-product-service
+              predicates:
+                - Path=/api/products/**
+              filters:
+                - StripPrefix=1
+            - id: yichen-inventory-service
+              uri: lb://yichen-inventory-service
+              predicates:
+                - Path=/api/inventory/**
+              filters:
+                - StripPrefix=1
+            - id: yichen-order-service
+              uri: lb://yichen-order-service
+              predicates:
+                - Path=/api/orders/**
+              filters:
+                - StripPrefix=1
+            - id: yichen-payment-service
+              uri: lb://yichen-payment-service
+              predicates:
+                - Path=/api/payments/**
+              filters:
+                - StripPrefix=1
+    sentinel:
+      eager: false
+      transport:
+        dashboard: ${SENTINEL_DASHBOARD:127.0.0.1:8858}
+      scg:
+        fallback:
+          mode: response
+          response-status: 429
+          response-body: '{"code":429,"message":"触发网关限流，请稍后重试","data":null}'
+
+yichen:
+  security:
+    jwt:
+      secret: ${JWT_SECRET:eWljaGVuLWNsb3VkLWxvY2FsLWRldi1zZWNyZXQtMDE=}
+      issuer: yichen-cloud
+      access-token-ttl: 2h
+      refresh-token-ttl: 7d
+    internal:
+      key: ${INTERNAL_API_KEY:yichen-internal-dev-key}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: 1.0
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://127.0.0.1:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      # 打开 HTTP 直方图，Prometheus 才能算 P95（默认只导出 count/sum/max）
+      percentiles-histogram:
+        http.server.requests: true
+
+logging:
+  pattern:
+    correlation: "[${spring.application.name:-},%X{traceId:-},%X{spanId:-}] "
+  level:
+    org.springframework.cloud.gateway: info
+    com.alibaba.nacos: warn

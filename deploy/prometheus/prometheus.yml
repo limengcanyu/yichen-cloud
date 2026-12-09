@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+# 告警规则：服务存活、5xx 比例、429 持续、堆内存、下单 P95
+rule_files:
+  - /etc/prometheus/rules.yml
+
+scrape_configs:
+  - job_name: yichen-services
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          # 网关端口来自 yichen-gateway 的 server.port: ${SERVER_PORT:8088}
+          # （默认 8088，因为本机 8080 常被其它工程占用）；改端口时这里要同步
+          - host.docker.internal:8088   # gateway
+          - host.docker.internal:8200   # auth
+          - host.docker.internal:8201   # user
+          - host.docker.internal:8202   # product
+          - host.docker.internal:8203   # inventory
+          - host.docker.internal:8204   # order
+          - host.docker.internal:8205   # payment
+        labels:
+          env: local

@@ -1,0 +1,137 @@
+server:
+  port: 8204
+
+spring:
+  application:
+    name: yichen-order-service
+  config:
+    import:
+      - optional:nacos:yichen-common.yaml?group=YICHEN&refreshEnabled=true
+      - optional:nacos:${spring.application.name}.yaml?group=YICHEN&refreshEnabled=true
+  cloud:
+    nacos:
+      server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
+      discovery:
+        namespace: ${NACOS_NAMESPACE:public}
+        group: YICHEN
+      config:
+        namespace: ${NACOS_NAMESPACE:public}
+        group: YICHEN
+        file-extension: yaml
+    openfeign:
+      client:
+        config:
+          default:
+            connect-timeout: 2000
+            read-timeout: 5000
+      circuitbreaker:
+        enabled: true
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/yichen_order?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${MYSQL_USERNAME:root}
+    password: ${MYSQL_PASSWORD:yichen123456}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 3000
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      database: 0
+      timeout: 3s
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:29092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      retries: 3
+      properties:
+        # Broker 不可用时快速失败，避免阻塞业务线程占满请求
+        max.block.ms: 2000
+        request.timeout.ms: 3000
+        delivery.timeout.ms: 5000
+    consumer:
+      group-id: yichen-order-service
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      auto-offset-reset: earliest
+    listener:
+      ack-mode: record
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+    db-config:
+      id-type: assign_id
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        failure-rate-threshold: 50
+        wait-duration-in-open-state: 10s
+        permitted-number-of-calls-in-half-open-state: 5
+  timelimiter:
+    configs:
+      default:
+        timeout-duration: 5s
+
+yichen:
+  # 订单超时关单：待支付超过 timeout-minutes 分钟自动关闭并回补库存
+  order:
+    timeout-minutes: ${ORDER_TIMEOUT_MINUTES:15}
+    timeout-close:
+      enabled: true
+      initial-delay: 45s
+      interval: 60s
+  security:
+    jwt:
+      secret: ${JWT_SECRET:eWljaGVuLWNsb3VkLWxvY2FsLWRldi1zZWNyZXQtMDE=}
+      issuer: yichen-cloud
+      access-token-ttl: 2h
+      refresh-token-ttl: 7d
+    internal:
+      key: ${INTERNAL_API_KEY:yichen-internal-dev-key}
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: 1.0
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://127.0.0.1:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      # 打开 HTTP 直方图，Prometheus 才能算 P95（默认只导出 count/sum/max）
+      percentiles-histogram:
+        http.server.requests: true
+
+logging:
+  pattern:
+    correlation: "[${spring.application.name:-},%X{traceId:-},%X{spanId:-}] "
+  level:
+    com.alibaba.nacos: warn

@@ -1,0 +1,64 @@
+groups:
+  - name: yichen-service-availability
+    rules:
+      # 7 个实例里任何一个抓不到就报警；本地开发时关掉服务会触发，属预期
+      - alert: YichenServiceDown
+        expr: up{job="yichen-services"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} 已下线"
+          description: "服务 {{ $labels.instance }} 连续 1 分钟无法采集指标（进程挂了或端口不通）。"
+
+  - name: yichen-api-quality
+    rules:
+      # 5xx 占比超 5% 说明后端在批量失败，优先看 GlobalExceptionHandler 与下游依赖
+      - alert: YichenHttp5xxRateHigh
+        expr: |
+          sum by (application) (rate(http_server_requests_seconds_count{job="yichen-services", status=~"5.."}[5m]))
+            /
+          sum by (application) (rate(http_server_requests_seconds_count{job="yichen-services"}[5m]))
+            > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 5xx 比例超过 5%"
+          description: "近 5 分钟 5xx 占比 {{ $value | humanizePercentage }}，检查下游依赖与异常日志。"
+
+      # 网关 429 持续出现：要么被刷，要么 QPS 规则配得偏紧
+      - alert: YichenRateLimited
+        expr: sum by (application) (rate(http_server_requests_seconds_count{job="yichen-services", status="429"}[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 持续触发限流"
+          description: "近 5 分钟平均每秒超过 0.5 个 429，确认是攻击还是规则过紧（GatewayRateLimitConfiguration）。"
+
+      - alert: YichenJvmHeapHigh
+        expr: |
+          sum by (application) (jvm_memory_used_bytes{job="yichen-services", area="heap"})
+            /
+          sum by (application) (jvm_memory_max_bytes{job="yichen-services", area="heap"})
+            > 0.85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 堆内存使用率超过 85%"
+          description: "持续 10 分钟高于 85%，检查是否有大对象或内存泄漏（当前 -Xmx384m）。"
+
+      # 下单接口变慢通常意味着库存/支付下游在抖
+      - alert: YichenOrderSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_server_requests_seconds_bucket{job="yichen-services", uri=~"/orders.*"}[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "下单接口 P95 超过 1s"
+          description: "近 5 分钟 P95 = {{ $value }}s，检查库存扣减与支付建单的耗时（网关会剥掉 /api 前缀，故按 /orders 匹配）。"

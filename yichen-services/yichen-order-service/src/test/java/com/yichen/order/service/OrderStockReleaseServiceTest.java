@@ -1,0 +1,62 @@
+package com.yichen.order.service;
+
+import com.yichen.api.client.InventoryClient;
+import com.yichen.api.dto.InventoryDeductRequest;
+import com.yichen.common.core.api.Result;
+import com.yichen.order.entity.OrderItemEntity;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+/**
+ * 库存回补：成功才标记已回补；失败只计数等待重试；明细缺失属于数据异常，标记处理避免死循环。
+ */
+class OrderStockReleaseServiceTest {
+
+    private final OrderPersistService persistService = mock(OrderPersistService.class);
+    private final InventoryClient inventoryClient = mock(InventoryClient.class);
+    private final OrderStockReleaseService service = new OrderStockReleaseService(persistService, inventoryClient);
+
+    @Test
+    void should_mark_released_after_rollback_success() {
+        when(persistService.itemsOf("OD1")).thenReturn(List.of(item(1001L, 2)));
+        when(inventoryClient.rollback(any())).thenReturn(Result.ok());
+
+        assertThat(service.release("OD1")).isTrue();
+        verify(persistService).markStockReleased("OD1");
+    }
+
+    @Test
+    void should_count_attempt_when_rollback_fails() {
+        when(persistService.itemsOf("OD2")).thenReturn(List.of(item(1001L, 1)));
+        when(inventoryClient.rollback(any())).thenThrow(new IllegalStateException("inventory down"));
+
+        assertThat(service.release("OD2")).isFalse();
+        verify(persistService).increaseReleaseAttempts("OD2");
+        verify(persistService, never()).markStockReleased(anyString());
+    }
+
+    @Test
+    void should_mark_released_when_items_missing() {
+        when(persistService.itemsOf("OD3")).thenReturn(List.of());
+
+        assertThat(service.release("OD3")).isTrue();
+        verify(inventoryClient, never()).rollback(any(InventoryDeductRequest.class));
+        verify(persistService).markStockReleased("OD3");
+    }
+
+    private OrderItemEntity item(Long productId, int quantity) {
+        OrderItemEntity item = new OrderItemEntity();
+        item.setProductId(productId);
+        item.setQuantity(quantity);
+        return item;
+    }
+}

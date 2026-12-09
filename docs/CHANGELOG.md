@@ -1,0 +1,768 @@
+# 变更记录
+
+按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
+方便回溯为什么这么改。
+
+---
+
+## 2026-12-09（第十二轮）：一键启停
+
+前十一轮每次改完代码，都要手工 `jps` 取 pid → `kill -9` → 拼一长串 `nohup` → 轮询健康 → 记日志路径。
+这套动作重复了十几次，踩过的坑一个不少，全部固化进两个脚本。
+
+### 1. `scripts/start-all.sh`
+
+- 一次起 7 个服务，日志固定写 `/tmp/run-<jar 名>.log`，pid 落 `.run/<jar 名>.pid`；
+- **端口已在监听就跳过**，所以重复执行是安全的，不会起两份；
+- 起完逐个 `/actuator/health` 轮询（默认 90s），哪个没起来就打印它日志的尾部 20 行——不用再去 tail；
+- 启动前检查 MySQL/Redis/Nacos/Kafka 是否可达，缺了只警告不阻塞（有时只想单起某个服务）；
+- 支持只启指定服务：`scripts/start-all.sh order payment`；`JAVA_BIN`/`HEALTH_TIMEOUT`/`GATEWAY_PORT` 可覆盖。
+
+### 2. `scripts/stop-all.sh`
+
+- 优先按 pid 文件停，并校验该 pid 的命令行确实含目标 jar 名（防 pid 复用误杀）；pid 文件缺失时按 `jps` 兜底；
+- **先收集、再统一发信号**：原来逐个"停一个等一个"，7 个服务各等 20 秒就是两分半；改成一次性发完再统一等，8 秒停完。
+
+### 3. 网关默认端口从 8080 改成 8088
+
+`server.port: ${SERVER_PORT:8088}`。本机 8080 被另一套服务占着，原来每次启动都得记得传环境变量，
+忘了就撞端口。改默认值后 `java -jar` 直接起在 8088（已实跑确认 `Netty started on port 8088`）。
+`deploy/prometheus/prometheus.yml` 与 README 里的 curl 示例同步改到 8088。
+
+### 4. 一个意外发现：SIGTERM 在本机不生效
+
+停服务时发 SIGTERM，`kill` 返回 0，但进程既不退出、日志里也没有任何 shutdown 记录，等 40 秒依然活着。
+也就是说这些服务的关机钩子被卡住了（Kafka 消费者 / Nacos 注销最可疑），只能 KILL。
+所以 `stop-all.sh` 默认只等 3 秒就强杀；需要优雅停机可 `GRACE_TIMEOUT=30`。
+Kafka 消费端按 eventId 幂等，强杀后重投不会重复入账。
+
+### 验证（主路径 + 异常路径）
+
+主路径：
+
+- `start-all.sh` 全量：47～71 秒起完 7 个服务，全部 `[OK]`；
+- 重复执行：7 个全 `[SKIP]`，退出码 0；
+- `stop-all.sh` 全量：8.5 秒；单服务 `stop order` → `start order` 正常；
+- 未传 `SERVER_PORT` 直接 `java -jar` 网关，起在 8088；
+- 起完 `smoke.py` 26/26、`verify-refund.sh` 9/9、`verify-callback.sh` 9/9。
+
+启停循环压测（全停→全起→冒烟→全停→全起→复查）：
+
+| 轮次 | 结果 | 耗时 |
+| --- | --- | --- |
+| 全量停止 | 7 个 `[KILL]`、进程 0、端口全释放、pid 文件清空 | 19.2s → **优化后 7.4s** |
+| 全量启动 | 7 个 `[OK]`、7 端口全 200、7 个 pid 文件 | 1m20s |
+| `smoke.py` | 26/26 | — |
+| 全量停止（第二次） | 7 个 `[KILL]`、进程 0 | 7.4s |
+| 全量启动（第二次） | 7 个 `[OK]`、进程 7 | 1m35s |
+| 已运行时再执行 start | 7 个 `[SKIP]`，无误报 | — |
+
+停止慢的那 19 秒是 `jps` 拖的：它每次启动一个 JVM 约 0.5～1 秒，7 个服务"收集 + 复查"两轮就 14 次调用。
+改成进入收集阶段取一次快照、复查前再取一次，全程两次调用，耗时降到 7.4 秒。
+
+一个实跑出来的时序坑：order 重启后立刻跑冒烟，会出现"支付成功但订单仍是 PENDING_PAYMENT"，
+约 20～30 秒后重跑即全绿——Kafka 消费者 rebalance 还没完成，属于正常时序而非缺陷。
+脚本现在会在启动过 order 时主动提示这一点。
+
+异常路径（第一次只测了主路径，补测时挖出两个真 bug）：
+
+| 场景 | 构造方式 | 期望 | 结果 |
+| --- | --- | --- | --- |
+| pid 文件指向无关进程 | 起 `sleep 300`，把它的 pid 写进 `.run/yichen-order-service.pid` | 无关进程不能被误杀，真正的 order 要被停 | **失败 → 已修**（见踩坑 1） |
+| 端口被别的程序占用 | 用 `python3 -m http.server 8299` 占住，再 `GATEWAY_PORT=8299 start-all.sh gateway` | 报 `[CONFLICT]` 而不是"已运行" | **失败 → 已修**（见踩坑 2） |
+| 服务正在启动时重复调用 | 后台起 order，一等到 8204 开始监听就立刻再跑一次 `start-all.sh order` | 不能报成端口冲突，更不能起第二个进程 | **失败 → 已修**（见踩坑 3、4） |
+| 改了端口但旧进程还在 | gateway 跑在 8088 时执行 `GATEWAY_PORT=9999 start-all.sh gateway` | 立刻指出端口不一致，而不是白等 90 秒 | **失败 → 已修**（见踩坑 5） |
+| 进程起来就退出 | `JAVA_BIN=/tmp/fake-java`（一个 `exit 1` 的假 java） | 尽快报 `[DIED]`，不要空等满 90 秒 | **失败 → 已修**：原来要等 90 秒，现在 1.8 秒 |
+| 同名 jar 有两个进程 | 把 order 的 jar 拷成 `/tmp/yichen-order-service-dup.jar` 再起一个 | `stop-all.sh` 要两个都停 | **失败 → 已修**：原来只停第一个，第二个成孤儿 |
+| jar 不存在 | 临时挪走 product 的 jar | `[SKIP]` + 退出码 1 + 提示先 `mvn install` | 通过 |
+| 健康检查超时 | `HEALTH_TIMEOUT=1 start-all.sh order` | `[FAIL]` + 打印日志尾部 + 退出码 1 | 通过（日志为空时提示"进程可能起来就退出了"） |
+| 依赖不可达 | `MYSQL_PORT=13307 start-all.sh` | 警告缺 MySQL，但不阻塞 | 通过 |
+| 未知服务名 | `start-all.sh nosuch` | 报可选列表 + 退出码 1 | 通过 |
+| 参数非法 | `HEALTH_TIMEOUT=abc start-all.sh` | 明确报错 + 退出码 1 | 通过（新增校验） |
+| `.run/` 目录被删 | `rm -rf .run` 后再启动 | 自动重建并写 pid | 通过 |
+
+补测结论：**主路径基本一次就过，出问题的几乎全在异常路径**，其中"启动窗口内重复调用"会真的把本地环境搞乱
+（两个同名进程，其中一个抢不到端口、又不在 pid 文件里，`stop-all.sh` 原来的"只取第一个 pid"会让它永久残留）。
+
+### 踩坑
+
+- **用 `ps` 匹配命令行会误杀进程**。原来的"防误杀"是 `ps -p <pid> -o command= | grep -q <jar 名>`，
+  看起来严谨，实际是子串匹配：只要某进程的命令行里恰好含 `yichen-order-service`（在项目目录里跑的
+  shell、编辑器、grep 都算），就会被认作目标。补测时用一个伪造 pid 文件当场复现：无关的 `sleep` 被杀，
+  真正的 order 还活着。改成只按 `jps -l` 的第二列（jar 路径）匹配——jps 只列 JVM，shell 进不来。
+- **端口在监听 ≠ 服务在跑**。原来一看到端口占用就 `SKIP` 并当成"已运行"，本机 8080 被别的工程占着，
+  这样会一路绿灯然后冒烟全红。现在 `SKIP` 前先请求 `/actuator/health`，只有 200 才算自己的服务，
+  否则报 `[CONFLICT]` 并打印占用进程。
+- **端口"能连上"和"在内核监听表里"不是一回事**。原来用 `(exec 3<>/dev/tcp/127.0.0.1/$port)` 探端口，
+  在服务刚开始监听的那几秒会返回失败；于是判定链继续往下走，又拉起一个同名进程。改成 `lsof -iTCP:$port
+  -sTCP:LISTEN` 直接读监听表，不再自己发起连接。
+- **判定顺序要先认进程、再认端口**。只按端口判断注定会漏掉"进程已起、端口未开"的中间态。现在第一步就用
+  `jps -l` 按 jar 路径找自己的进程：找到且健康→`[SKIP]`，找到但不健康→`[WAIT]`（正在启动），
+  找不到且端口被占→才是 `[CONFLICT]`。
+- **停止只取第一个 pid 会留孤儿**。同一个 jar 被起两次时，`jps | awk '{print $1; exit}'` 只拿到一个，
+  另一个永远停不掉，还占着端口。改成列全部 pid 一起发信号，并打印"有多个进程（pid a b），一并清理"。
+- **改端口后被旧进程挡住**。`GATEWAY_PORT=9999 start-all.sh gateway` 在网关已跑在 8088 时，原来的逻辑会
+  走进"等健康"，白等 90 秒。现在用 `lsof -a -p <pid>` 看这个 pid 实际监听哪些端口，对不上就直接报
+  `[PORT] … 与期望端口不一致`，并提示先 stop。
+- **进程崩了要立刻知道**。`wait_health` 原来只会傻等到超时；现在每轮 `kill -0` 查进程还在不在，
+  已经退出就报 `[DIED]` 立即返回。实测从 90 秒缩到 1.8 秒。
+- **全角标点紧跟变量第五次出事**：`echo "$name：没有运行中"` 里全角冒号被当成变量名的一部分，
+  报 `pid: unbound variable`。脚本里凡是 `$var` 后面跟中文标点，一律写 `${var}`，
+  已用正则把两个脚本里的所有此类写法批量修掉。
+- 一条命令里 `JAVA=... && nohup $JAVA ... &` 之后 `$JAVA` 是空的：`&` 让整条 `&&` 链跑在子 shell 里，
+  赋值不会回到父 shell，于是变成 `nohup -Xms128m`（`illegal option -- X`）。脚本里直接写绝对路径。
+- macOS 的 `nohup` + 后台作业拿到的 `$!` 就是 java 进程本身（ppid 最终变 1），不用再往下找子进程。
+
+---
+
+## 2026-12-09（第十一轮）：库存侧的三个隐患
+
+钱链路走完之后回头看库存，发现一个**正在发生的资损 bug** 和两个"并发下才炸"的问题。
+
+### 1. 同一商品多行下单：金额按 3 件算，库存只扣 1 件（已修）
+
+复现（修复前，admin 下单 1001 两行 1 + 2）：
+
+```
+totalAmount = 1197.00   明细 [(1001, 1), (1001, 2)]
+库存 74 -> 73            只扣了 1 件
+```
+
+原因：库存流水以 `(order_no, product_id, type)` 做幂等闸门，第二行撞唯一键被当成"重试"跳过。
+订单侧循环不合并相同 `productId`，金额按所有行累加——**用户付 3 件的钱、只锁 1 件的货**。
+超卖就是这么来的，而且日志上完全看不出异常（"库存已扣减，跳过重复请求"看起来很正常）。
+
+修法两侧都做：
+
+- 订单侧 `OrderService.mergeItems()`：按 `productId` 合并数量，一单一行一商品；合并后再校验 999 上限
+  （否则两行 999 会绕过单行 `@Max(999)`）。
+- 库存侧 `InventoryService.normalize()`：同样聚合，作为最后一道防线——别的调用方踩同一个坑时也不会扣错。
+
+### 2. 交叉下单可能在行锁上死锁
+
+订单 A 买 [1001, 1002]、订单 B 买 [1002, 1001]，两个事务按各自顺序拿行锁，互相等对方释放。
+MySQL 会检测死锁并回滚一个，应用层看到的是普通 500，日志里只有 `Deadlock found`，很难联想到"顺序不一致"。
+
+修法：`normalize()` 用 `TreeMap` 聚合，顺带按 `productId` 升序处理，所有事务的加锁顺序一致。
+
+### 3. 缓存失效删得太早，可能把旧库存写回缓存
+
+原来在事务内直接 `delete` 库存缓存。窗口是这样的：删缓存 → 另一个读请求 miss 去查库（本事务未提交，
+读到旧值）→ 把旧值写回缓存 5 分钟 → 本事务提交。**缓存里挂着过期库存，比不缓存更糟**。
+
+修法：`evictCacheAfterCommit()` 注册 `TransactionSynchronization.afterCommit`，提交后再删。
+没有事务上下文时（单测、非事务调用）直接删，避免失效动作被悄悄丢掉。
+
+### 4. 库存流水可查
+
+新增 `GET /internal/inventory/logs/{orderNo}`，返回该订单的 `DEDUCT` / `ROLLBACK` 流水。
+排查"这单到底扣了几件、回补过没有"不用再进库翻 `t_inventory_log`。
+
+### 测试与验证
+
+- 单测：新增 `InventoryServiceTest` 5 个用例（合并、排序、流水、事务内外缓存删除）、
+  `OrderServiceMergeItemsTest` 3 个用例（合并金额/明细/库存请求、超限拒绝、不同商品不合并），
+  全量 **99 个单测通过**（上一轮 91）。
+- 实跑（修复后，同样的请求）：金额 1197、明细合并为 1 行 3 件、库存 74→71 扣 3 件；
+  流水 `DEDUCT 3`；取消后 `ROLLBACK 3`、库存回到 74。
+- `scripts/smoke.py` 新增 `[7] 库存一致性` 2 项，实跑 **26/26**（上一轮 24）。
+- `verify-refund.sh` 9/9、`verify-callback.sh` 9/9 无回归。
+
+### 踩坑
+
+- 一条命令里 `JAVA=... && nohup $JAVA ... &` 之后再用 `$JAVA` 是空的：`&` 让整条 `&&` 链跑在子 shell 里，
+  赋值没有回到父 shell，于是 `nohup -Xms128m` 报 `illegal option -- X`。启动脚本里一律写绝对路径。
+- `unwrap()` 把 `Result.ok(null)` 当失败处理（data 为 null 抛兜底错误码），单测 mock 库存扣减时要返回
+  带 `data` 的 `Result.ok(new InventoryDeductResponse(...))`，否则看起来像"库存不足"。
+- 订单侧 `ProductDTO` 的状态是字符串 `"ON_SALE"`（`onSale()` 内部判断），不是 boolean；
+  `PaymentCreateResponse` 是 `(paymentNo, payUrl, status)` 三字段。
+
+---
+
+## 2026-12-09（第十轮）：退款对用户可见
+
+前面九轮把钱链路做到了"自动退得掉"，但**用户看不见**：付了钱、订单被关、退款在跑，前端点开订单只有
+一个 `CANCELLED`。用户只能打客服问"我的钱呢"。这一轮补展示侧——花钱的事，用户必须自己能查到。
+
+### 1. `OrderResponse` 增加 `refund` 字段
+
+`refund` 复用 `com.yichen.api.dto.RefundInfoDTO`（`refundNo / status / attempts / amount / refundTime`），
+订单侧不复制支付侧实体，跨服务只认快照 DTO。
+
+### 2. `OrderService.refundOf()`：只对"可能付过钱"的订单问一次
+
+- `PENDING_PAYMENT` → 恒为 null，不打远程调用（这是绝大多数查询，别浪费）；
+- `CANCELLED` → 对应"关单后支付成功"的自动退款；
+- `PAID` → 对应客服/售后退款。
+
+退款查询包在 try/catch 里，**任何失败都降级成 null**：退款是附加展示，不能让支付服务抖动把订单详情整体打成 500。
+`RefundClientFallbackFactory` 查询侧本来就在基础设施失败时返回 `Result.ok(null)`，两层兜底方向一致。
+
+### 3. 列表刻意不查退款
+
+`GET /api/orders` 每页 10 单，逐单调支付服务就是 N+1，页大小一放大就线性变慢。要看待退款进度是"点开某一单"的动作，
+走详情接口。这个取舍写在了 `OrderResponse` 的类注释里，避免下一个人"顺手补全"把它变成 N+1。
+
+### 4. 越权不因退款而放松
+
+退款信息跟着订单走，权限判断仍在最前面：他人订单在查退款之前就 403，`refundClient` 一次都不会被调用（有单测钉住）。
+
+### 测试与验证
+
+- 单测：新增 `OrderServiceRefundViewTest`（8），全量 **91 个单测通过**（上一轮 83）。覆盖：
+  - 已关闭订单带出 `REFUNDING` / `REFUNDED` 与 `refundTime`；
+  - 待支付订单不发起远程调用（`never()`）；
+  - 已支付订单查一次但允许为空；
+  - 支付服务抛异常时订单详情照常返回、`refund` 为 null；
+  - 列表页零退款调用（防 N+1 回归）；
+  - 越权时先 403、不碰退款接口。
+- `scripts/smoke.py` 新增 `[6] 退款对用户可见` 3 项，实跑 **24/24**（上一轮 21）：
+  下单 → 支付 → 内部建退款单 → 详情见 `REQUIRED` → 执行退款 → 详情变 `REFUNDED` 且 `refundTime` 落库 → 他人访问 403。
+- `scripts/verify-refund.sh` 新增第 6 节 `用户可见性`，实跑 **9/9**（上一轮 8）：
+  走真实"关单后支付成功"链路，断言详情返回 `CANCELLED|REFUNDED`。
+- `verify-callback.sh` 9/9 无回归。
+
+### 踩坑
+
+- Python 里 `default=INTERNAL_BASE` 与函数内 `global INTERNAL_BASE` 冲突（`NameError: used prior to global declaration`）：
+  `global` 必须放在函数体第一行，读取才允许出现在参数默认值里。
+- 内部接口不走网关（`/internal/**` 不在路由里），smoke 要直连 8205 并带 `X-Internal-Key`，
+  因此新增 `--internal-base` 参数而不是复用 `--base`。
+
+---
+
+## 2026-12-09（第九轮）：主动查单兜底
+
+回调是"渠道来告诉你"，它可能不来：对方重试耗尽、网络断、对方自己故障。这时我们库里一直是
+`WAIT_PAY`，订单超时后还会被关掉、库存回补——**钱收了，货没发，订单还显示关闭**。这一轮补最后一道：
+
+### 1. `PaymentQueryJob`（每 60 秒）
+
+捞"建单超过 `stale-minutes`（默认 2 分钟）仍待支付"的支付单，调 `ChannelQueryGateway.queryPaid`
+问渠道真实结果：
+
+- 渠道没这笔交易 → 什么都不做（用户可能压根没去付）；
+- 渠道已收款且**金额一致** → 复用回调那条路径（`applyChannelPaid`），条件更新保证和真回调撞车时只生效一次、只发一次事件；
+- 渠道金额与支付单不一致 → 只打 ERROR 跳过，绝不给订单判已支付。
+
+配置：`yichen.payment.query.enabled / stale-minutes / interval / batch-size / default-channel`。
+
+### 2. `ChannelQueryGateway` 抽象
+
+真实实现是调渠道查单接口（微信 `/pay/orderquery`、支付宝 `/trade/query`），本项目给 `MockChannelQueryGateway`：
+一张内存表模拟"渠道侧商户后台"，`POST /internal/mock-channel/trades/{paymentNo}?amount=x`
+相当于**用户在渠道里付了钱但没有回调**——正好用来复现最坏情况。
+
+### 3. 和订单侧对账任务的分工
+
+- `PaymentReconcileJob`（订单侧）：捞"建单超时仍未支付"的订单，问**支付服务**状态——它看到的是我们自己的库；
+- `PaymentQueryJob`（支付侧）：问**渠道**状态——它看到的是真实世界的钱。
+
+两者都不可省：前者处理"事件丢了但我们知道付了"，后者处理"事件丢了而且我们根本不知道付了"。
+查单补成 PAID 后事件照常发出，订单侧消费时若发现订单已被关单，会自动建退款单（第六轮的链路），三件事正好闭环。
+
+### 测试与验证
+
+- 单测：新增 `PaymentQueryJobTest`（7），全量 **83 个单测通过**（上一轮 76）。
+- `scripts/verify-query.sh` 实跑 **7/7**（支付服务以 `YICHEN_PAYMENT_QUERY_STALE_MINUTES=0`、
+  `INTERVAL=15s` 启动）：
+  - 渠道记收款、不发回调 → 40 秒内支付单转 PAID、渠道流水号 `MOCKQ...` 落库、订单转 PAID；
+  - 渠道没付款 → 过一轮仍是 `WAIT_PAY`（不误判）；
+  - 渠道金额 0.01 与支付单 399 不符 → 保持 `WAIT_PAY`（不按错金额入账）。
+- 恢复默认参数后 `smoke.py` 21/21、`verify-callback.sh` 9/9、`verify-refund.sh` 8/8。
+
+### 踩坑
+
+- bash 里 `"... $AMOUNT（..."` 又把全角括号吃进变量名（`AMOUNT（: unbound variable`），
+  统一写 `${AMOUNT}`；同理别在双引号里嵌 `$(cmd "arg")`，先算到变量再拼。
+- 查单任务不能查"刚建的"支付单：`stale-minutes=0` 只用于验证，生产用默认 2 分钟，
+  否则用户在收银台输密码时会被反复查单。
+
+---
+
+## 2026-12-09（第八轮）：关闭模拟支付入口
+
+上一轮把回调做成了正路，但 `mock-pay` 还开着——它是**一条绕过验签、点一下就能把订单判成已支付**的路径。
+本地方便，放到任何有人能访问的环境里都是资损口子。这一轮给它装开关。
+
+### 1. 开关 `yichen.payment.mock-pay-enabled`
+
+- 默认 `true`（本地/测试仍可一键跑通），生产置 `false`；
+- 关闭后 `mock-pay` 直接返回 403 + `模拟支付入口已关闭，请通过支付渠道回调完成支付`，
+  **在任何数据读写之前拒绝**，不是"读出来再判断"；
+- 启动时若开关处于开启状态，打一条 WARN 提醒——避免"以为关了其实没关"。
+
+### 2. 回归脚本两种模式都能跑
+
+`scripts/smoke.py` 原来硬依赖 `mock-pay`，开关一关就整段红。现在：
+
+- 先正常调 `mock-pay`；
+- 若返回 403/403，自动改用带签名的渠道回调（`pay_by_callback`，用标准库 `hmac` 现算签名），
+  打印 `mock-pay 已关闭，改用支付回调通道` 后继续断言同一条业务结果（订单变 PAID）。
+
+也就是说：**支付链路在"生产模式"下同样被回归覆盖**，不是靠跳过。
+
+### 测试与验证
+
+- 单测：新增 `MockPayToggleTest`（2），全量 **76 个单测通过**（上一轮 74）。
+- 关闭模式实跑（`YICHEN_PAYMENT_MOCK_PAY_ENABLED=false` 启动支付服务）：
+  - `mock-pay` → HTTP 403，`code=403`，文案正确；
+  - `scripts/verify-callback.sh` **9/9**（回调是唯一入口，且照常把订单推到 PAID）；
+  - `scripts/smoke.py` **21/21**（自动切换到回调通道）。
+- 恢复默认后再跑 `smoke.py` **21/21**，两种模式都绿。
+
+### 踩坑
+
+- `PaymentService` 是被单测直接 `new` 出来的，加构造参数会连带改一堆测试；
+  用 `@Value` 字段注入 + 测试里 `ReflectionTestUtils.setField` 更省事，也更贴近"配置项"的语义。
+- Mockito 的 `anyString()` **不匹配 `null`**：`mockPay` 传 `channelTradeNo=null`，
+  桩要写 `any()` 否则会走成"未变更"分支，测试里表现为状态仍是 `WAIT_PAY`。
+
+---
+
+## 2026-12-09（第七轮）：支付回调验签
+
+`mock-pay` 是本地点一下就支付成功，真实渠道恰恰相反：**回调是外部世界主动打进来的请求**，
+没有 JWT、没有我们的会话，谁都能构造。这一轮把它做成能对外的样子。
+
+### 1. 回调入口（`POST /api/payments/callback/{channel}`）
+
+网关白名单放行、支付服务 `permit-paths` 放行，但安全性由**请求头签名**保证，不是"开个后门"。
+
+处理顺序是刻意固定的：
+
+1. 验签（含时间戳窗口 ±5 分钟），失败一律 5006；
+2. 非 `SUCCESS` 状态直接确认收到，不推进（支付失败/关闭也会通知）；
+3. `nonce` 去重（Redis `SET NX`，TTL 10 分钟），重复即 5008；
+4. **金额核对**：与支付单金额不一致直接 5007——签名合法但金额不对，只可能是串单或被改包；
+5. 条件更新 `WAIT_PAY → PAID`，成功后提交事务再发 `PAYMENT_SUCCEEDED`。
+
+### 2. 签名协议（对方渠道要照着实现）
+
+待签串字段顺序固定，用 `\n` 连接，金额统一两位小数：
+
+```
+channel \n paymentNo \n channelTradeNo \n amount \n status \n timestamp \n nonce
+```
+
+HMAC-SHA256 + 渠道共享密钥，十六进制小写放 `X-Pay-Signature`。金额归一是必要的：
+`399.0` 和 `399.00` 直接拼串会签出两个不同结果，渠道用 BigDecimal 序列化时很容易踩。
+
+### 3. 支付单落渠道流水号
+
+`t_payment` 新增 `channel`、`channel_trade_no`，并加 `uk_channel_trade_no(channel, channel_trade_no)`：
+同一渠道流水只能落一次，挡住渠道侧重发。`mock-pay` 记为 `MOCK_MANUAL`，便于区分"人点的"和"渠道通知的"。
+
+### 4. 新增错误码
+
+| 码 | 枚举 | HTTP |
+| --- | --- | --- |
+| 5006 | `PAYMENT_CALLBACK_INVALID` | 401 |
+| 5007 | `PAYMENT_AMOUNT_MISMATCH` | 409 |
+| 5008 | `PAYMENT_CALLBACK_REPLAY` | 409 |
+
+### 测试与验证
+
+- 单测：新增 `PaymentCallbackSignerTest`（8）、`PaymentCallbackServiceTest`（5）、
+  `PaymentChannelPaidTest`（5），全量 **74 个单测通过**（上一轮 56）。
+- `scripts/verify-callback.sh` 实跑 **9/9**：不带 JWT 调网关回调 → 支付单转 PAID → 订单转 PAID；
+  同 nonce 重放 409/5008、新 nonce 重复通知 `duplicated=true`、坏签名 401/5006、
+  金额改小 409/5007、10 分钟前旧通知 401/5006。
+- `scripts/smoke.py` 21/21、`scripts/verify-refund.sh` 8/8 均无退化。
+
+### 升级步骤
+
+```sql
+-- yichen_payment 库执行（deploy/sql/01-schema.sql 已同步）
+ALTER TABLE t_payment
+    ADD COLUMN channel VARCHAR(20) DEFAULT NULL COMMENT '支付渠道' AFTER pay_time,
+    ADD COLUMN channel_trade_no VARCHAR(64) DEFAULT NULL COMMENT '渠道流水号' AFTER channel,
+    ADD UNIQUE KEY uk_channel_trade_no (channel, channel_trade_no);
+```
+
+### 踩坑
+
+- 网关放行了不代表能进：业务服务的 `WebSecurityAutoConfiguration` 还有一层 JWT 校验，
+  必须在 `yichen.security.permit-paths` 里也放行 `/payments/callback/**`，否则网关放过去、服务返回 401。
+- 回调里**先验签再解析业务**，不要用 `@RequestBody Map` 随手取值；字段缺失应该在验签之前就被
+  参数校验拦下（本项目用 record + `@NotBlank`），否则验签串可能拼出 `null` 字符串。
+
+---
+
+## 2026-12-09（第六轮）：退款闭环
+
+第四轮把"关单后用户才付款"识别成 ERROR 日志留人工，这是整条钱链路上最后一个真空：
+钱在支付侧、货已经回补，日志一滚就没人记得。这一轮把它做成真实链路。
+
+### 1. 退款单表 `t_refund`（yichen_payment）
+
+状态机 `REQUIRED → REFUNDING → REFUNDED`，失败到上限转 `FAILED` 等人工。
+
+关键约束是 `uk_order_no`：**一个订单最多一笔退款**。支付事件可能重复投递、消费端可能重放，
+靠唯一键兜住比靠代码里"先查后插"可靠。
+
+### 2. 支付侧三个内部接口（`InternalRefundController`）
+
+- `POST /internal/refunds`：建单。校验支付单必须是 `PAID`、订单号必须与支付单一致（否则可以拿去退别人的钱）；
+  已存在则复用，并发撞 `uk_order_no` 时换新事务重试。
+- `POST /internal/refunds/{refundNo}/mock-refund`：执行退款。已退款直接返回（幂等），
+  `FAILED` 拒绝再次执行；渠道失败累加 `attempts`，未到 3 次保持 `REFUNDING`，到 3 次置 `FAILED`。
+- `GET /internal/refunds/by-order/{orderNo}`：运维排查用。
+
+退款渠道抽成 `RefundGateway`，默认实现 `MockRefundGateway`（`yichen.refund.mock-fail-times=N`
+可以让前 N 次调用失败，用来验证重试链真的能跑）。
+
+### 3. 订单侧迟到支付改为自动建退款单
+
+`PaymentSucceededListener` 原来只打 ERROR，现在调 `RefundClient.create(...)`。
+调用失败仍只记 ERROR 不抛异常——抛了会触发 Kafka 重投，而重投解决不了"支付服务不可用"，
+只会把分区堵住。正式方案应改成本地消息表 + 定时补发（已写进 `docs/architecture.md` 扩展点）。
+
+### 4. `RefundRetryJob`
+
+每 60 秒捞 `REQUIRED/REFUNDING` 且 `attempts < 3` 的退款单重试，单笔失败不影响整批。
+`yichen.refund.retry.enabled=false` 可整体关掉，`interval`/`initial-delay` 可调。
+
+### 5. 新增错误码
+
+| 码 | 枚举 | HTTP |
+| --- | --- | --- |
+| 5003 | `REFUND_NOT_FOUND` | 404 |
+| 5004 | `REFUND_STATUS_INVALID` | 409 |
+| 5005 | `REFUND_FAILED` | 502 |
+
+### 测试与验证
+
+- 单测：新增 `RefundServiceTest`（9）、`RefundRetryJobTest`（3），全量 **56 个单测通过**（上一轮 44）。
+- `scripts/verify-refund.sh` 实跑 **8/8 通过**：下单 → 取消回补 → 伪造迟到支付 → 自动建退款单 → 退款完成 → 幂等复验。
+- 失败重试链单独实跑：以 `YICHEN_REFUND_MOCK_FAIL_TIMES=1` 启动支付服务，
+  首次退款失败落 `attempts=1 / REFUNDING`，20 秒后定时任务重试成功转 `REFUNDED`，`refund_time` 正常写入。
+- `scripts/smoke.py` 复跑 **21/21**，无退化。
+
+### 升级步骤
+
+```sql
+-- yichen_payment 库执行（deploy/sql/01-schema.sql 已同步）
+CREATE TABLE IF NOT EXISTS t_refund (...);  -- 见 schema，含 uk_refund_no / uk_order_no
+```
+
+### 踩坑
+
+- bash 里 `"$(mysql_q "select ... where x='$VAR';")"` 这种嵌套双引号会让变量名把后面的分号吃进去，
+  报 `REFUND_NO；: unbound variable`。把 SQL 结果先赋给变量再拼提示语，别在 `$( )` 里套引号。
+- 订单侧拿到的 `Result` 是 record，取值是 `data()` 不是 `getData()`，编译期才发现。
+
+---
+
+## 2026-12-09（第五轮）：回归脚本、取消订单、死信重放、告警规则
+
+前四轮的验证全靠手工 curl，回归成本高；业务上也还缺"用户主动取消"和"死信没人管"。这一轮把这四件事补齐。
+
+### 1. 一键回归脚本（`scripts/smoke.py`）
+
+只依赖 python3 标准库，按 HTTP 断言真实行为，21 项覆盖：7 个端口健康、admin/demo 登录、
+错误密码 401/1002、无效令牌 401、未知路径 404、下单扣库存、支付后 3 秒内 `PAID`、
+他人订单 403、普通用户查列表 403、商品不存在 404/2001、超量下单 409/3001、重复幂等键 409/4003、
+取消订单并回补库存、已支付不可取消 409/4002、不能取消他人订单 403。
+
+失败项打印实际响应体，退出码非 0，可直接接 CI。
+
+### 2. 用户主动取消订单（功能缺口）
+
+原来只有系统超时关单，用户没有取消入口。新增 `POST /api/orders/{orderNo}/cancel`：
+
+- 只能取消自己的单（管理员可代操作），已支付返回 409/4002，重复取消幂等返回 `CANCELLED`。
+- 关单同样走条件更新，更新 0 行按"已支付"处理，绝不回补已支付订单的库存。
+- 库存回补逻辑从 job 里抽成 `OrderStockReleaseService`，超时关单和主动取消共用一份。
+
+配套：`OrderPersistService#closeTimeout` 改名 `markCancelled`（语义不再局限于超时）。
+
+### 3. 死信重放（`scripts/replay-dlt.sh`）
+
+消息进 `<topic>.DLT` 之前没有任何处理手段。脚本用 `kafka-console-consumer` 读 DLT、
+`kafka-console-producer` 投回原 topic，支持 `--dry-run` 和限制条数。
+消费端按 eventId 幂等，重复重放不会重复入账；Kafka 不会自动清 DLT，脚本会提示这一点。
+
+实测：往 `yichen-payment-succeeded.DLT` 放一条 `orderNo` 不存在的消息，`--dry-run` 统计 1 条，
+正式重放后订单服务消费并记录 `支付事件无法推进订单，已确认消费 … code=4001`，只出现一次。
+
+### 4. Prometheus 告警规则
+
+`deploy/prometheus/` 之前只有抓取配置，`rule_files` 都没配。新增 `rules.yml` 并挂进 compose：
+
+| 告警 | 条件 |
+| --- | --- |
+| `YichenServiceDown` | `up{job="yichen-services"} == 0`，1 分钟 |
+| `YichenHttp5xxRateHigh` | 5xx 占比 > 5%，5 分钟 |
+| `YichenRateLimited` | 429 速率 > 0.5/s，5 分钟 |
+| `YichenJvmHeapHigh` | 堆使用率 > 85%，10 分钟 |
+| `YichenOrderSlow` | 下单接口 P95 > 1s，5 分钟 |
+
+### 测试与验证
+
+- 单测：新增 `OrderServiceCancelTest`（5）、`OrderStockReleaseServiceTest`（3），全量 **44 个单测通过**（上一轮 36）。
+- `scripts/smoke.py` 实跑 **21/21 通过**；用新取消接口清掉了 7 笔测试遗留的待支付订单。
+- Prometheus 规则 5 条全部加载成功（`/api/v1/rules`）；造 5 笔下单流量后 P95 查询返回 `0.1063s`。
+- 7 个服务重启后健康，主链路复测通过。
+
+### 踩坑
+
+- **网关会剥掉 `/api` 前缀**：Prometheus 里的 `uri` 标签是 `/orders` 不是 `/api/orders`，
+  告警正则按 `/api/orders.*` 写永远匹配不到，一开始就是这样静默为空的。
+- **Boot 4 默认不导出 HTTP 直方图桶**：`http_server_requests_seconds_bucket` 不存在，
+  `histogram_quantile` 只能拿到 NaN。要在各服务 `management.metrics.distribution.percentiles-histogram`
+  里显式打开 `http.server.requests`。
+- **shell 里 `$VAR，` 会被当成变量名的一部分**：中文全角逗号紧跟变量时 bash 报
+  `TOPIC: unbound variable`，必须写 `${VAR}，`。
+
+---
+
+## 2026-12-09（第四轮）：订单超时关单与库存回补
+
+第三轮的对账只解决"用户付了钱、事件丢了"，剩下另一半：用户一直不付钱，订单和库存就永远挂在半空。
+
+### 1. 待支付订单永不关闭（缺陷 → 补功能）
+
+**修复**：新增 `OrderTimeoutCloseJob`（订单服务，60 秒一轮，批量 50），扫
+`create_time` 超过 `yichen.order.timeout-minutes`（默认 15 分钟，可用 `ORDER_TIMEOUT_MINUTES` 覆盖）的
+`PENDING_PAYMENT` 订单，关单并回补库存。
+
+关单本身用条件更新 `WHERE status='PENDING_PAYMENT'`，影响 1 行才继续回补——并发或支付已经推进的单直接跳过，
+不会出现"支付成功之后又被关掉"。
+
+配套表结构：`t_order` 加 `stock_released`（库存是否已回补）、`release_attempts`（回补失败次数）
+和 `idx_status_create(status, create_time)`。
+
+### 2. 关单最容易出的资损：把已付款的订单关掉
+
+**做法**：关单前必查一次支付服务。
+
+- 状态是 `PAID` → 直接 `markPaid` 推进订单，不关单（顺带把关单和对账合成一步）。
+- 有支付单号但查不到状态（支付服务降级返回空）→ 跳过本轮。宁可晚关，也不误关。
+- 没有支付单号的订单不可能付过钱 → 直接关。
+
+### 3. 库存回补的幂等与重试
+
+回补走库存服务的 `/internal/inventory/rollback`，靠 `(order_no, product_id, type)` 唯一索引幂等。
+这次实测正好命中：`OD202612091326492217` 下单时失败已经回滚过一次，关单再补时被流水拦住，
+库存只加一次（7 单关单共 9 件，实际回补 5 件，另 2 件早前已补、2 件被幂等挡住）。
+
+回补失败累加 `release_attempts`，由 `retryStockRelease()` 单独一轮重试；超过 5 次不再自动重试并留 ERROR 给人工。
+
+### 4. 关单之后用户才付款（迟到支付）
+
+`PaymentSucceededListener` 遇到 4002 时回查订单：状态是 `CANCELLED` 就打
+`订单已超时关闭但收到支付成功，需要退款`，只记一次并确认消费，不进重试循环。
+
+实测：向 `yichen-payment-succeeded` 注入一笔已关单订单的支付事件，日志出现该 ERROR，无重试。
+接真实渠道前这块仍需退款接口，已写进 `architecture.md` 扩展点。
+
+### 测试与验证
+
+- 新增 `OrderTimeoutCloseJobTest`（6）：已付不关单、未付关单+回补、支付状态未知跳过、无支付单号直接关、
+  回补失败计数、关单后单独一轮补回补。全量 **36 个单测通过**（上一轮 30）。
+- 实测关单：重启后 7 笔历史待支付订单全部关闭，`status=CANCELLED, stock_released=1`，
+  库存 1001 93→95、1002 42→43、1003 6→8。
+- 实测安全分支：把已支付订单改回 `PENDING_PAYMENT`、`create_time` 提前 20 分钟（同时临时关掉对账任务避免它抢先），
+  下一轮日志 `超时关单完成 扫描=1 关闭=0 补付=1`，订单回到 `PAID`，没有新增 ROLLBACK 流水。
+- 主链路复测：下单商品 1002 库存 43→42，支付后 3 秒内 `PAID`，已关单订单查询返回 `CANCELLED`。
+
+### 踩坑
+
+`application.yml` 里已经有顶层 `yichen:` 键，新配置又写了一个，SnakeYAML 直接 `found duplicate key yichen`
+导致订单服务起不来——同一文件里加配置要并到已有块下面。
+
+---
+
+## 2026-12-09（第三轮）：消息可靠性与网关限流
+
+### 1. 网关限流只有配置、没有规则（缺陷）
+
+`spring.cloud.sentinel.scg.fallback` 配了 429 兜底，但没有任何 `GatewayFlowRule`，
+实际完全不限流——README 里的"限流"是空头支票。
+
+**修复**：新增 `yichen-platform/yichen-gateway/.../config/GatewayRateLimitConfiguration.java`，
+启动时加载路由级规则（auth 10 QPS、order 50、payment 30）。实测 30 并发打登录接口：
+18 个 401 + 12 个 429，429 响应体 `{"code":429,"message":"触发网关限流，请稍后重试"}`。
+
+### 2. 支付事件在事务内发送（双写不一致）
+
+`PaymentService#mockPay` 整个方法带 `@Transactional`，事件在提交前就发出去了：
+事务回滚时订单已被置为 PAID，支付单却还是 WAIT_PAY。
+
+**修复**：拆出 `PaymentPersistService`（只做短事务），`mockPay` 不再带事务，
+条件更新成功提交后才发事件；顺带把"读写两次"改成
+`UPDATE ... WHERE status='WAIT_PAY'`，并发回调只有一个能成功，事件也只发一次。
+
+### 3. 并发建支付单会多插一行 / 返回 500（缺陷）
+
+同一订单 4 个并发建单请求，原来会插多行待支付单，或有一个请求 500"系统繁忙"。
+
+**修复**：
+
+- `deploy/sql/01-schema.sql`：`t_payment` 由 `KEY idx_order_no` 改为 `UNIQUE KEY uk_order_status(order_no, status)`。
+- `PaymentPersistService#createOrReuse` 不再在事务内吞掉 `DuplicateKeyException`（同事务回查可能读不到对方未提交的行），
+  改由 `PaymentService#create` 在新事务里重试最多 3 次。
+- 实测 4 并发 → 全部返回同一个 `paymentNo`，库里只落一行。
+
+### 4. 消费失败没有重试策略，毒消息会反复重投（缺陷）
+
+`PaymentSucceededListener` 里业务异常（订单不存在 4001、状态非法 4002）会一路抛给 Spring Kafka，
+默认重试 9 次后跳过，日志里全是重复堆栈，消息还会被静默丢弃。
+
+**修复**：
+
+- 新增 `yichen-order-service/.../config/KafkaConsumerConfiguration.java`：`DefaultErrorHandler` +
+  `DeadLetterPublishingRecoverer`，固定间隔重试 2 次后投递 `<topic>.DLT`。
+- `PaymentSucceededListener` 捕获 `BizException`：记 error 日志、写消费标记、确认消费，不参与重试。
+- 实测：往 `yichen-payment-succeeded` 注入一条 `orderNo` 不存在的消息，日志只出现 1 次
+  `支付事件无法推进订单，已确认消费 … code=4001`，没有重试风暴。
+
+### 5. 事件丢了就永远停在待支付（缺陷 → 补功能）
+
+Kafka 抖动或消息进 DLT 后，订单会一直挂在 `PENDING_PAYMENT`，没有任何兜底。
+
+**修复**：新增 `PaymentReconcileJob`（订单服务，`@EnableScheduling`）每 60 秒扫一批
+"已建支付单、超过 2 分钟仍未支付"的订单，按订单号查询支付服务真实状态，已支付则补 `markPaid`。
+配套新增 `PaymentClient#getByOrderNo`、`/internal/payments/by-order/{orderNo}`、
+`PaymentInfoDTO`；降级工厂里这个查询返回空（对账跳过本轮，不抛异常）。
+
+实测：把已支付订单手工改回 `PENDING_PAYMENT` 并改老 `create_time`，50 秒内被对账任务补齐为 `PAID`，
+日志 `对账补偿：支付成功事件缺失，订单状态已补齐`。
+
+### 6. `markPaid` 读后写
+
+`OrderPersistService#markPaid` 原来是"查状态 → 改状态"，并发消费可能双写。
+改为 `UPDATE ... WHERE status='PENDING_PAYMENT'`，受影响行数为 0 再回查区分"已支付/状态非法/订单不存在"。
+
+### 测试与验证
+
+- 新增 `PaymentPersistServiceTest`（4）、`PaymentServiceTest`（2）、`OrderPersistServiceTest`（3）、
+  `PaymentReconcileJobTest`（3），全量 **30 个单测通过**（上一轮 25）。
+- 主链路复测：下单库存 44→42、支付后 3 秒内 `PAID`、支付单 `payTime` 正常。
+
+---
+
+## 2026-12-09（第二轮）：错误契约与降级语义
+
+### 1. 全站错误响应统一为 HTTP 200（缺陷）
+
+**现象**：`POST /api/auth/refresh` 用无效令牌、`PUT /users/{otherId}` 越权，HTTP 状态都是 200，真实语义藏在
+body 的 `code` 里。网关、Prometheus、客户端、浏览器都把这当成成功。
+
+**修复**：
+
+- `yichen-common/yichen-common-core/.../enums/ErrorCode.java`：新增 `getHttpStatus()`，4xx/5xx 段直接沿用，
+  业务码按语义映射（1001/2001/3002/4001/5001 → 404，1002/1003 → 401，其余冲突类 → 409）。
+- `yichen-common/yichen-common-web/.../exception/GlobalExceptionHandler.java`：所有分支改返回
+  `ResponseEntity<Result<Void>>`，状态码取自错误码；响应体结构不变，前端仍按 `code` 分支。
+
+### 2. Feign 把业务码压成 400（缺陷）
+
+**现象**：改成真实状态码后，库存不足 3001 经 Feign 变成 `400 请求参数不合法`——`FeignErrorDecoder` 原实现
+把 4xx 一律 `mapStatus` 成 400，丢弃了响应体里的 `code`。
+
+**修复**：`yichen-common/yichen-common-openfeign/.../decoder/FeignErrorDecoder.java`
+优先解析 body 的 `code` 并保留 `message`；body 为空时按 HTTP 状态兜底，兜底文案取错误码自带文案，
+不再出现"401 却提示请求参数不合法"。
+
+### 3. 熔断降级把业务错误也降级了（缺陷）
+
+**现象**：`fallbackFactory` 拿到的是包装异常，原实现无差别抛"服务暂不可用"，
+导致库存不足这类业务结论被 503 覆盖。
+
+**修复**：
+
+- 新增 `yichen-common/yichen-common-core/.../exception/BizExceptions.java`：`find(Throwable)` 沿 cause 链找
+  `BizException`，`isBusiness(Throwable)` 判断是否为业务码（≥1000）。
+- `yichen-api/.../client/InventoryClientFallbackFactory.java`、`PaymentClientFallbackFactory.java`、
+  `ProductClientFallbackFactory.java`：只有基础设施失败才降级；业务错误原样上抛。
+
+### 4. 未知路径被兜底成 500（缺陷）
+
+`POST /api/payments/{no}/pay`（真实路径是 `/mock-pay`）返回 `500 系统繁忙`。现在
+`GlobalExceptionHandler` 单独处理 `NoResourceFoundException` / `NoHandlerFoundException` → `404 请求的接口不存在`。
+
+### 5. 补偿回滚会掩盖原始异常（缺陷）
+
+`yichen-services/yichen-order-service/.../service/OrderService.java`：下单后续步骤失败时调用
+`inventoryClient.rollback()`，回滚自身再失败会把真正的失败原因顶掉。现在回滚包 try/catch，
+失败只记 error 日志（含 orderNo 与 items，便于补偿任务介入）。
+
+### 6. 登录失败提示被下游细节污染
+
+`yichen-platform/yichen-auth/.../service/AuthService.java`：Feign 现在会直接抛业务异常，
+登录入口统一收敛成"用户名或密码错误"，只有账号禁用/不存在原样透出，避免暴露内部错误码。
+
+### 测试与验证
+
+- 新增 `FeignErrorDecoderTest`（业务码保留、空 body 兜底、5xx 映射）4 个用例；
+  新增 `BizExceptionsTest`（cause 链查找、业务码判定）3 个用例；`yichen-common-openfeign/pom.xml` 加测试依赖。
+- 全量 **25 个单测通过**（上一轮 18）。
+- 实跑：错误密码 401/1002、无效刷新令牌 401、越权 403、重复注册 409/1004、弱密码 400、
+  超量下单 409/3001、商品不存在 404/2001、下架商品 409/2002、幂等键重复 409/4003、
+  未知路径 404、停库存服务下单 503"库存服务暂不可用"。
+
+**已知小坑**：下游返回 401 时 Feign 侧读到的是空 body（404/409 正常带体），解码器因此走状态兜底，
+登录链路另在 `AuthService` 里收敛提示，语义不受影响。
+
+---
+
+## 2026-12-09（第一轮）：一致性与越权
+
+### 1. 库存回滚不幂等（缺陷）
+
+**现象**：`InventoryService.rollback()` 是增量回补，Feign 超时重试或重复调用会把库存加两次；
+且不校验是否存在对应的扣减流水，理论上可被伪造回补。
+
+**修复**：
+
+- `yichen-services/yichen-inventory-service/.../service/InventoryService.java`：改为"流水先行"——
+  `tryRecordFlow(orderNo, item, type)` 先插 `t_inventory_log`，靠唯一索引做闸门，捕获
+  `DuplicateKeyException` 即视为已处理；`rollback()` 先 `hasDeductFlow()` 校验必须有 DEDUCT 流水，
+  再写 ROLLBACK 流水，两条都过才 `increaseOne`；`deduct()` 同样先记 DEDUCT 流水，超时重试不会双扣。
+- `deploy/sql/01-schema.sql`：`t_inventory_log` 由 `idx_order_no` 改为
+  `UNIQUE KEY uk_order_product_type (order_no, product_id, type)`。
+- `InventoryServiceTest` 由 2 个用例扩到 5 个（重复扣减跳过、重复回滚只生效一次、无扣减流水不回补）。
+- 老库升级 SQL 见 README「已有库升级要补唯一索引」。
+
+### 2. 用户资料越权（IDOR，缺陷）
+
+`UserService.getById/update` 无归属校验，任何登录用户可查看/修改他人资料（含手机号、邮箱）。
+
+**修复**：`yichen-services/yichen-user-service/.../service/UserService.java` 增加
+`requireSelfOrAdmin(targetId, action)`，在查看与修改入口调用，管理员不受限；
+新增 `UserServiceTest` 3 个用例（改他人 403、查他人 403、管理员查他人 200）。
+
+### 3. 新用户无法注册（缺陷）
+
+网关白名单只有 `/api/auth/login`、`/api/auth/refresh`，而服务侧已放行 `/users/register`，
+导致 `POST /api/users/register` 经网关永远 401。
+
+**修复**：`yichen-platform/yichen-gateway/.../config/GatewaySecurityConfiguration.java` 增加
+`POST /api/users/register`（含 `/actuator/prometheus`）白名单项。
+
+### 4. compose 端口与本地环境冲突
+
+`docker compose start` 因 `127.0.0.1:3306 already allocated` 失败（本机已有 `yichen-mall-mysql`）。
+不删用户容器，改为端口参数化：`${MYSQL_PORT:-3306}`、`${REDIS_PORT:-6379}`、`${NACOS_PORT:-8848}`、
+`${KAFKA_PORT:-29092}`，默认值不变，需要时用环境变量顶掉。
+
+### 验证
+
+- 回滚幂等：同订单连续调用回滚两次，库存只加一次，流水 DEDUCT×1 + ROLLBACK×1；
+  伪造回滚（无 DEDUCT 流水）库存不动。
+- 权限：demo 改/查 admin → 403，改自己 → 200，admin 查 demo → 200。
+- 注册：新账号可注册、可登录；重复注册 1004；弱密码 400。
+
+---
+
+## 2026-12-08（骨架搭建）
+
+17 个模块一次性落地并跑通全链路，关键取舍记录在 `docs/architecture.md`：
+
+- 版本矩阵锁定 Boot 4.0.10 / Cloud 2025.1.5 / SCA 2025.1.0.0，避开三方组件错位。
+- 一致性用"短事务 + 同步补偿 + Kafka 事件最终一致"，不引 Seata。
+- 踩坑：Nacos 3.x 必须配 `NACOS_AUTH_TOKEN`；初始化 SQL 必须 `SET NAMES utf8mb4`；
+  Kafka 生产者要设 `max.block.ms` 否则拖死下单；Boot 4 的 tracing 必须引 `spring-boot-starter-zipkin`；
+  Gateway 5.x 换了坐标与配置前缀。

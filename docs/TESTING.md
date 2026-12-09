@@ -1,0 +1,168 @@
+# 测试规范
+
+## 分层
+
+| 层次 | 范围 | 工具 | 要求 |
+| --- | --- | --- | --- |
+| 单元测试 | 纯逻辑：金额计算、状态机、转换器、幂等判断 | JUnit 5 + AssertJ + Mockito | 毫秒级，无 Spring 上下文 |
+| 切片测试 | Controller 参数校验与异常映射 | `@WebMvcTest` / `MockMvc` | Mock 掉 Service |
+| 集成测试 | Mapper + 事务 + 乐观锁 | Testcontainers(MySQL) 或 H2 | 覆盖并发扣减、逻辑删除 |
+| 契约测试 | Feign 接口与提供方一致性 | 提供方 `@WebMvcTest` 校验路径/字段 | 接口变更必须同时改两边 |
+
+## 命名与结构
+
+- 类名：`{被测类}Test`，放在与被测类相同的包下。
+- 方法名：`should_{期望行为}_when_{条件}`，例如 `should_throw_when_stock_not_enough`。
+- 每个测试只断言一个行为点；异常断言用 `assertThatThrownBy`。
+
+## 必须覆盖的场景
+
+1. 库存扣减：不足、并发冲突重试、回滚。
+2. 下单：重复幂等键、商品下架、任一远程调用失败后的补偿。
+3. 支付回调：重复消费幂等、状态非法。
+4. 鉴权：无 token、过期 token、角色不足。
+5. 全局异常：参数校验失败返回 400，业务异常返回业务码 + 对应 HTTP 状态（409/404 等）。
+6. 错误契约：`FeignErrorDecoder` 保留下游业务码、响应体为空时按状态兜底；`BizExceptions.isBusiness` 只上抛业务码。
+7. 消息可靠性：消费幂等（`markPaid` 条件更新）、业务异常不重试、重试耗尽进 DLT、对账补偿能补齐丢失的事件。
+8. 支付并发：唯一键冲突后重试返回同一支付单，不出现 500。
+9. 超时关单：待支付超时后关单并回补库存；已付款的订单不能被关；支付状态查不到时宁可不关。
+
+## 运行
+
+```bash
+mvn test                        # 单测全量（当前 99 个）
+mvn -pl yichen-services/yichen-inventory-service test   # 单模块
+```
+
+## 起停服务
+
+改完代码要重启受影响的服务才有意义（`mvn install` 只覆盖 jar，运行中的进程仍持旧代码）。
+别再手敲 `jps` + `kill` + `nohup`，用脚本：
+
+```bash
+scripts/stop-all.sh                     # 全部停（约 8 秒）
+scripts/start-all.sh                    # 全部起（约 47 秒，含健康等待）
+scripts/stop-all.sh order payment       # 只停这两个
+scripts/start-all.sh order payment      # 只起这两个
+```
+
+脚本的行为约定，写测试/写文档时都按这个来：
+
+- 日志固定在 `/tmp/run-<jar 名>.log`，pid 在 `.run/`；查问题先看日志尾部，脚本失败时它自己会打；
+- 判定顺序是**先认进程、再认端口**：用 `jps -l` 按 jar 路径找自己的进程，找到且健康→`[SKIP]`、
+  找到但不健康→`[WAIT]`（当作正在启动，继续等）、找不到且端口被占→`[CONFLICT]`（打印占用进程）。
+  这样"服务正在启动、端口刚开"的窗口里重复执行不会拉起第二个进程；
+- 端口用 `lsof -iTCP:<port> -sTCP:LISTEN` 判断，不用 `/dev/tcp` 自己去连——后者在刚监听的瞬间会误判；
+- 已有进程实际监听的端口与期望不一致时（例如改了 `GATEWAY_PORT` 但旧网关还在），直接报 `[PORT]`
+  并提示先 stop，不会白等到超时；
+- `stop-all.sh` 会列出**全部**同名 jar 进程一起停，多个时打印"有多个进程（pid a b），一并清理"；
+- 健康检查看 `/actuator/health` 是否为 200，不看日志里有没有 "Started Application"——
+  日志出现 Started 之后仍可能因为 Nacos/Kafka 注册失败而不可用；
+- 停服务默认 3 秒后强杀：这套服务在本机对 SIGTERM 无响应（`kill` 返回 0 但进程不退、
+  日志无 shutdown 记录），想等优雅停机用 `GRACE_TIMEOUT=30`。
+
+## 集成测试建议
+
+依赖外部中间件的测试不要放进默认 `test` 阶段，使用 `@Tag("integration")` 隔离：
+
+```bash
+mvn test -Dgroups=integration
+```
+
+MySQL 用 Testcontainers（`mysql:8.4`）与 `deploy/sql/01-schema.sql` 初始化，避免测试依赖本地环境。
+
+## 接口级回归
+
+单元测试只覆盖到类，跨服务的真实行为靠 `scripts/smoke.py`：
+
+```bash
+python3 scripts/smoke.py
+```
+
+26 项断言，覆盖 7 个端口健康、登录/错误密码/无效令牌、下单扣库存、支付后转 PAID、
+他人订单 403、普通用户查列表 403、商品不存在 404/2001、超量下单 409/3001、
+重复幂等键 409/4003、取消订单与库存回补、已支付不能取消、不能取消他人订单、
+退款可见性，以及库存一致性（同一商品多行合并扣减 + 流水可查）。
+
+库存那两项是回归防线：**同一商品两行 1+2，金额按 3 件算、库存必须也扣 3 件**。
+这条曾经真的错过（流水幂等键把第二行当重试跳过），日志上看不出任何异常，
+只有断言"库存差额 == 明细数量"才抓得到。
+
+退款三项的前置状态用内部接口 `POST /internal/refunds` 在"已支付"订单上造一笔售后单——
+内部接口不走网关（`/internal/**` 无路由），脚本直连 8205 并带 `X-Internal-Key`，
+可用 `--internal-base` 覆盖；断言本身全部走用户态接口，不碰数据库。
+
+改动接口契约后必须重跑；新增接口时在同一脚本里加断言，不要只靠手工 curl。
+
+## 两种支付模式都要跑一遍
+
+本地默认 `yichen.payment.mock-pay-enabled=true`，`scripts/smoke.py` 用它把订单点成已支付。
+上线前必须验证关闭后仍然跑得通：
+
+```bash
+YICHEN_PAYMENT_MOCK_PAY_ENABLED=false \
+  MYSQL_PORT=3307 java -jar yichen-services/yichen-payment-service/target/*.jar
+```
+
+此时 `mock-pay` 返回 403/403，`smoke.py` 会自动改用带签名的回调通道，仍然是 26/26；
+`verify-callback.sh` 也仍然 9/9。**如果关掉开关后回归开始变红，说明某条链路的支付依赖了 mock-pay，
+属于必须修的耦合。**
+
+## 主动查单怎么验
+
+回调丢失是"必然会发生"的故障，不是边缘情况。验证要构造"付了钱但回调没来"：
+
+```bash
+# 支付服务用短周期启动，否则要等默认 2 分钟 + 60 秒
+YICHEN_PAYMENT_QUERY_STALE_MINUTES=0 YICHEN_PAYMENT_QUERY_INTERVAL=15s \
+  YICHEN_PAYMENT_QUERY_INITIAL_DELAY=10s MYSQL_PORT=3307 java -jar yichen-services/yichen-payment-service/target/*.jar
+bash scripts/verify-query.sh
+```
+
+7 项断言：下单不支付 → 调 `POST /internal/mock-channel/trades/{paymentNo}` 模拟"渠道已收款但不回调" →
+40 秒内支付单转 PAID、渠道流水号落库、订单转 PAID；另外两笔分别验证"渠道没付款"和"渠道金额不符"
+都保持 `WAIT_PAY`，不会被查单误判。
+
+验证完记得恢复默认参数重启，否则 `stale-minutes=0` 会让所有待支付单每 15 秒被查一次。
+
+## 支付回调怎么验
+
+回调是外部可以随意构造的请求，光有单测不够，要真发一次请求看它拒绝什么：
+
+```bash
+scripts/verify-callback.sh          # 默认商品 1001
+```
+
+9 项断言：下单（不支付）→ 用模拟渠道密钥做 HMAC-SHA256 签名 → 不带 JWT 打网关回调接口 →
+支付单转 `PAID`、渠道流水号落库 → 订单 15 秒内转 `PAID` →
+同 nonce 重放 409/5008、新 nonce 重复通知 `duplicated=true`、坏签名 401/5006、
+金额改小 409/5007、10 分钟前旧通知 401/5006。
+
+签名口径（渠道侧照着实现）：`channel\npaymentNo\nchannelTradeNo\namount\nstatus\ntimestamp\nnonce`，
+金额固定两位小数，密钥取 `PAY_CALLBACK_SECRET_MOCK`（默认 `yichen-callback-secret-mock`）。
+
+## 退款闭环怎么验
+
+退款涉及"订单已关、钱已到账"这种反直觉状态，靠单测只能验证分支，链路要用脚本跑：
+
+```bash
+scripts/verify-refund.sh            # 默认商品 1001
+scripts/verify-refund.sh 1003       # 指定商品
+```
+
+9 项断言：登录 → 下单 → 取消（库存回补）→ 把支付单改成 `PAID` 模拟渠道已扣款 →
+投递 `PAYMENT_SUCCEEDED` → 等订单侧自动建退款单 → 调 `mock-refund` → 再调一次验证幂等 →
+**断言用户视角能看到退款**（`GET /api/orders/{orderNo}` 返回 `CANCELLED` 且 `refund.status=REFUNDED`）。
+脚本会直接读写 `t_payment` / `t_refund`，只用于本地环境。
+
+最后那条断言是刻意加的：前面几条都在验"系统内部状态对"，只有这条能证明**用户查得到**。
+内部全绿而详情页空白，是最容易被漏掉的一类缺陷。
+
+验证失败重试链要单独起支付服务：
+
+```bash
+YICHEN_REFUND_MOCK_FAIL_TIMES=1 YICHEN_REFUND_RETRY_INTERVAL=20s \
+  java -jar yichen-services/yichen-payment-service/target/*.jar
+```
+
+首次退款失败会落 `attempts=1 / REFUNDING`，一个周期后自动转 `REFUNDED`。

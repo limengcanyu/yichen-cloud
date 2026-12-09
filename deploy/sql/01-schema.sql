@@ -1,0 +1,198 @@
+-- ============================================================
+-- yichen-cloud 初始化脚本（按库隔离，服务之间不共享数据库）
+-- 由 docker-entrypoint-initdb.d 在 MySQL 首次启动时自动执行
+-- ============================================================
+
+SET NAMES utf8mb4;
+
+CREATE DATABASE IF NOT EXISTS yichen_user DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE DATABASE IF NOT EXISTS yichen_product DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE DATABASE IF NOT EXISTS yichen_inventory DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE DATABASE IF NOT EXISTS yichen_order DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+CREATE DATABASE IF NOT EXISTS yichen_payment DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci;
+
+-- ---------------- 用户库 ----------------
+USE yichen_user;
+
+CREATE TABLE IF NOT EXISTS t_user
+(
+    id          BIGINT       NOT NULL COMMENT '主键（雪花 ID）',
+    username    VARCHAR(32)  NOT NULL COMMENT '登录名',
+    password    VARCHAR(100) NOT NULL COMMENT 'BCrypt 散列',
+    nickname    VARCHAR(32)           DEFAULT NULL COMMENT '昵称',
+    phone       VARCHAR(20)           DEFAULT NULL COMMENT '手机号',
+    email       VARCHAR(64)           DEFAULT NULL COMMENT '邮箱',
+    roles       VARCHAR(64)  NOT NULL DEFAULT 'USER' COMMENT '角色，逗号分隔',
+    status      TINYINT      NOT NULL DEFAULT 1 COMMENT '1 启用 0 禁用',
+    create_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by   BIGINT                DEFAULT NULL,
+    update_by   BIGINT                DEFAULT NULL,
+    deleted     TINYINT      NOT NULL DEFAULT 0 COMMENT '逻辑删除',
+    version     INT          NOT NULL DEFAULT 0 COMMENT '乐观锁',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_username (username)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='用户表';
+
+-- ---------------- 商品库 ----------------
+USE yichen_product;
+
+CREATE TABLE IF NOT EXISTS t_product
+(
+    id          BIGINT         NOT NULL COMMENT '主键',
+    name        VARCHAR(64)    NOT NULL COMMENT '商品名称',
+    category    VARCHAR(32)             DEFAULT NULL COMMENT '分类',
+    price       DECIMAL(12, 2) NOT NULL COMMENT '售价（元）',
+    description VARCHAR(500)            DEFAULT NULL COMMENT '描述',
+    status      VARCHAR(16)    NOT NULL DEFAULT 'ON_SALE' COMMENT 'ON_SALE / OFF_SALE',
+    create_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by   BIGINT                  DEFAULT NULL,
+    update_by   BIGINT                  DEFAULT NULL,
+    deleted     TINYINT        NOT NULL DEFAULT 0,
+    version     INT            NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    KEY idx_name (name)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='商品表';
+
+-- ---------------- 库存库 ----------------
+USE yichen_inventory;
+
+CREATE TABLE IF NOT EXISTS t_inventory
+(
+    id          BIGINT   NOT NULL COMMENT '主键',
+    product_id  BIGINT   NOT NULL COMMENT '商品 ID',
+    available   INT      NOT NULL DEFAULT 0 COMMENT '可售库存',
+    locked      INT      NOT NULL DEFAULT 0 COMMENT '锁定库存',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by   BIGINT            DEFAULT NULL,
+    update_by   BIGINT            DEFAULT NULL,
+    deleted     TINYINT  NOT NULL DEFAULT 0,
+    version     INT      NOT NULL DEFAULT 0 COMMENT '乐观锁，扣减并发控制',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_product_id (product_id)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='库存表';
+
+CREATE TABLE IF NOT EXISTS t_inventory_log
+(
+    id          BIGINT      NOT NULL COMMENT '主键',
+    order_no    VARCHAR(32) NOT NULL COMMENT '订单号',
+    product_id  BIGINT      NOT NULL COMMENT '商品 ID',
+    quantity    INT         NOT NULL COMMENT '数量',
+    type        VARCHAR(16) NOT NULL COMMENT 'DEDUCT / ROLLBACK',
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by   BIGINT               DEFAULT NULL,
+    update_by   BIGINT               DEFAULT NULL,
+    deleted     TINYINT     NOT NULL DEFAULT 0,
+    version     INT         NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    -- 同一订单同一商品同一类型只允许一条流水：既是台账，也是扣减/回滚的幂等闸门
+    UNIQUE KEY uk_order_product_type (order_no, product_id, type)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='库存流水表';
+
+-- ---------------- 订单库 ----------------
+USE yichen_order;
+
+CREATE TABLE IF NOT EXISTS t_order
+(
+    id           BIGINT         NOT NULL COMMENT '主键',
+    order_no     VARCHAR(32)    NOT NULL COMMENT '订单号',
+    user_id      BIGINT         NOT NULL COMMENT '下单用户',
+    total_amount DECIMAL(12, 2) NOT NULL COMMENT '订单总额',
+    status       VARCHAR(20)    NOT NULL COMMENT 'PENDING_PAYMENT / PAID / CANCELLED（超时关闭）',
+    payment_no   VARCHAR(40)             DEFAULT NULL COMMENT '支付单号',
+    remark       VARCHAR(200)            DEFAULT NULL COMMENT '备注',
+    stock_released    TINYINT      NOT NULL DEFAULT 0 COMMENT '库存是否已回补：0-否 1-是',
+    release_attempts  INT          NOT NULL DEFAULT 0 COMMENT '库存回补失败次数，超过阈值转人工',
+    create_time  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by    BIGINT                  DEFAULT NULL,
+    update_by    BIGINT                  DEFAULT NULL,
+    deleted      TINYINT        NOT NULL DEFAULT 0,
+    version      INT            NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_order_no (order_no),
+    KEY idx_user_id (user_id),
+    KEY idx_status_create (status, create_time)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='订单表';
+
+CREATE TABLE IF NOT EXISTS t_order_item
+(
+    id           BIGINT         NOT NULL COMMENT '主键',
+    order_no     VARCHAR(32)    NOT NULL COMMENT '订单号',
+    product_id   BIGINT         NOT NULL COMMENT '商品 ID',
+    product_name VARCHAR(64)    NOT NULL COMMENT '下单时商品名快照',
+    price        DECIMAL(12, 2) NOT NULL COMMENT '下单时单价快照',
+    quantity     INT            NOT NULL COMMENT '数量',
+    create_time  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time  DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by    BIGINT                  DEFAULT NULL,
+    update_by    BIGINT                  DEFAULT NULL,
+    deleted      TINYINT        NOT NULL DEFAULT 0,
+    version      INT            NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    KEY idx_order_no (order_no)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='订单明细表';
+
+-- ---------------- 支付库 ----------------
+USE yichen_payment;
+
+CREATE TABLE IF NOT EXISTS t_refund
+(
+    id          BIGINT         NOT NULL COMMENT '主键',
+    refund_no   VARCHAR(40)    NOT NULL COMMENT '退款单号',
+    order_no    VARCHAR(32)    NOT NULL COMMENT '订单号',
+    payment_no  VARCHAR(40)    NOT NULL COMMENT '原支付单号',
+    amount      DECIMAL(12, 2) NOT NULL COMMENT '退款金额',
+    status      VARCHAR(20)    NOT NULL COMMENT 'REQUIRED 待退款 / REFUNDING 退款中 / REFUNDED 已退款 / FAILED 转人工',
+    reason      VARCHAR(200)            DEFAULT NULL COMMENT '退款原因',
+    attempts    INT            NOT NULL DEFAULT 0 COMMENT '已尝试次数',
+    fail_reason VARCHAR(200)            DEFAULT NULL COMMENT '最后一次失败原因',
+    refund_time DATETIME                DEFAULT NULL COMMENT '退款完成时间',
+    create_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by   BIGINT                  DEFAULT NULL,
+    update_by   BIGINT                  DEFAULT NULL,
+    deleted     TINYINT        NOT NULL DEFAULT 0,
+    version     INT            NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_refund_no (refund_no),
+    -- 一个订单最多一笔退款：重复的支付事件由它兜住，不会退两次
+    UNIQUE KEY uk_order_no (order_no),
+    KEY idx_status (status)
+) ENGINE = InnoDB
+DEFAULT CHARSET = utf8mb4 COMMENT ='退款单';
+
+CREATE TABLE IF NOT EXISTS t_payment
+(
+    id          BIGINT         NOT NULL COMMENT '主键',
+    payment_no  VARCHAR(40)    NOT NULL COMMENT '支付单号',
+    order_no    VARCHAR(32)    NOT NULL COMMENT '订单号',
+    user_id     BIGINT         NOT NULL COMMENT '付款用户',
+    amount      DECIMAL(12, 2) NOT NULL COMMENT '支付金额',
+    status      VARCHAR(20)    NOT NULL COMMENT 'WAIT_PAY / PAID / CLOSED',
+    pay_time    DATETIME                DEFAULT NULL COMMENT '支付完成时间',
+    channel     VARCHAR(20)             DEFAULT NULL COMMENT '支付渠道：mock / wechat / alipay',
+    channel_trade_no VARCHAR(64)        DEFAULT NULL COMMENT '渠道流水号，对账与查重用',
+    create_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by   BIGINT                  DEFAULT NULL,
+    update_by   BIGINT                  DEFAULT NULL,
+    deleted     TINYINT        NOT NULL DEFAULT 0,
+    version     INT            NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_payment_no (payment_no),
+    -- 同一订单最多一个待支付单：并发建单由它兜底，抢输的线程回查复用
+    UNIQUE KEY uk_order_status (order_no, status),
+    -- 同一渠道流水号只允许落一次，挡住渠道侧的重复通知
+    UNIQUE KEY uk_channel_trade_no (channel, channel_trade_no)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='支付单表';

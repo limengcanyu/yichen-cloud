@@ -1,0 +1,296 @@
+package com.yichen.order.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.yichen.api.client.InventoryClient;
+import com.yichen.api.client.PaymentClient;
+import com.yichen.api.client.ProductClient;
+import com.yichen.api.client.RefundClient;
+import com.yichen.api.dto.InventoryDeductRequest;
+import com.yichen.api.dto.InventoryItemRequest;
+import com.yichen.api.dto.PaymentCreateRequest;
+import com.yichen.api.dto.PaymentCreateResponse;
+import com.yichen.api.dto.ProductDTO;
+import com.yichen.api.dto.RefundInfoDTO;
+import com.yichen.api.event.OrderCreatedPayload;
+import com.yichen.api.event.OrderItemPayload;
+import com.yichen.common.cache.CacheKeys;
+import com.yichen.common.cache.RedisCacheHelper;
+import com.yichen.common.core.api.PageQuery;
+import com.yichen.common.core.api.PageResult;
+import com.yichen.common.core.api.Result;
+import com.yichen.common.core.context.UserContext;
+import com.yichen.common.core.enums.ErrorCode;
+import com.yichen.common.core.exception.BizException;
+import com.yichen.common.data.support.PageConverter;
+import com.yichen.common.mq.event.EventEnvelope;
+import com.yichen.common.mq.event.KafkaTopics;
+import com.yichen.common.mq.publisher.DomainEventPublisher;
+import com.yichen.order.dto.CreateOrderRequest;
+import com.yichen.order.dto.OrderItemRequest;
+import com.yichen.order.dto.OrderItemResponse;
+import com.yichen.order.dto.OrderResponse;
+import com.yichen.order.entity.OrderEntity;
+import com.yichen.order.entity.OrderItemEntity;
+import com.yichen.order.mapper.OrderMapper;
+import com.yichen.order.support.OrderNoGenerator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * 下单编排。一致性问题用"扣库存 -> 落单 -> 建支付单"的正向流程 + 失败补偿（回滚库存）解决，
+ * 不引入 Seata 这类强依赖；对账/定时补偿任务可作为二期增强。
+ */
+@Service
+public class OrderService {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderService.class);
+    private static final Duration IDEMPOTENT_TTL = Duration.ofMinutes(10);
+    private static final String STATUS_PENDING_PAYMENT = "PENDING_PAYMENT";
+    private static final String STATUS_PAID = "PAID";
+    private static final String STATUS_CANCELLED = "CANCELLED";
+    private static final int MAX_ITEM_QUANTITY = 999;
+
+    private final OrderMapper orderMapper;
+    private final OrderPersistService persistService;
+    private final OrderStockReleaseService stockReleaseService;
+    private final ProductClient productClient;
+    private final InventoryClient inventoryClient;
+    private final PaymentClient paymentClient;
+    private final RefundClient refundClient;
+    private final DomainEventPublisher eventPublisher;
+    private final RedisCacheHelper cacheHelper;
+
+    public OrderService(OrderMapper orderMapper, OrderPersistService persistService,
+                        OrderStockReleaseService stockReleaseService, ProductClient productClient,
+                        InventoryClient inventoryClient, PaymentClient paymentClient, RefundClient refundClient,
+                        DomainEventPublisher eventPublisher, RedisCacheHelper cacheHelper) {
+        this.orderMapper = orderMapper;
+        this.persistService = persistService;
+        this.stockReleaseService = stockReleaseService;
+        this.productClient = productClient;
+        this.inventoryClient = inventoryClient;
+        this.paymentClient = paymentClient;
+        this.refundClient = refundClient;
+        this.eventPublisher = eventPublisher;
+        this.cacheHelper = cacheHelper;
+    }
+
+    public OrderResponse create(CreateOrderRequest request, String idempotencyKey) {
+        Long userId = UserContext.requireUserId();
+        boolean idempotentLocked = acquireIdempotentLock(idempotencyKey);
+        List<OrderItemRequest> mergedItems = mergeItems(request.items());
+        try {
+            String orderNo = OrderNoGenerator.next();
+
+            List<OrderItemEntity> items = new ArrayList<>(mergedItems.size());
+            List<InventoryItemRequest> inventoryItems = new ArrayList<>(mergedItems.size());
+            BigDecimal totalAmount = BigDecimal.ZERO;
+
+            for (OrderItemRequest itemRequest : mergedItems) {
+                ProductDTO product = unwrap(productClient.getProduct(itemRequest.productId()),
+                        ErrorCode.PRODUCT_NOT_FOUND);
+                if (product == null) {
+                    throw new BizException(ErrorCode.PRODUCT_NOT_FOUND);
+                }
+                if (!product.onSale()) {
+                    throw new BizException(ErrorCode.PRODUCT_OFF_SALE, "商品 " + product.name() + " 已下架");
+                }
+                OrderItemEntity item = new OrderItemEntity();
+                item.setOrderNo(orderNo);
+                item.setProductId(product.id());
+                item.setProductName(product.name());
+                item.setPrice(product.price());
+                item.setQuantity(itemRequest.quantity());
+                items.add(item);
+
+                totalAmount = totalAmount.add(product.price()
+                        .multiply(BigDecimal.valueOf(itemRequest.quantity())));
+                inventoryItems.add(new InventoryItemRequest(product.id(), itemRequest.quantity()));
+            }
+
+            InventoryDeductRequest deductRequest = new InventoryDeductRequest(orderNo, inventoryItems);
+            unwrap(inventoryClient.deduct(deductRequest), ErrorCode.INVENTORY_NOT_ENOUGH);
+
+            try {
+                OrderEntity order = persistService.save(orderNo, userId, totalAmount, request.remark(), items);
+
+                PaymentCreateResponse payment = unwrap(
+                        paymentClient.create(new PaymentCreateRequest(orderNo, totalAmount, userId)),
+                        ErrorCode.SERVICE_UNAVAILABLE);
+                persistService.attachPayment(orderNo, payment.paymentNo());
+
+                publishOrderCreated(orderNo, userId, totalAmount, items);
+                log.info("下单成功 orderNo={} userId={} amount={}", orderNo, userId, totalAmount);
+                return new OrderResponse(orderNo, STATUS_PENDING_PAYMENT, totalAmount, payment.paymentNo(),
+                        order.getCreateTime(), toItemResponses(items), null);
+            } catch (RuntimeException ex) {
+                // 库存已扣但后续步骤失败：立即回滚库存，避免"少卖"。
+                // 回滚本身也要兜住异常，否则下游再抖一下会把真正的失败原因盖掉
+                log.warn("下单后续步骤失败，触发库存回滚 orderNo={}", orderNo, ex);
+                try {
+                    inventoryClient.rollback(deductRequest);
+                } catch (RuntimeException rollbackEx) {
+                    log.error("库存回滚失败，需要补偿任务介入 orderNo={} items={}", orderNo, inventoryItems, rollbackEx);
+                }
+                throw ex;
+            }
+        } catch (RuntimeException ex) {
+            releaseIdempotentLock(idempotencyKey, idempotentLocked);
+            throw ex;
+        }
+    }
+
+    /**
+     * 用户主动取消待支付订单。
+     *
+     * <p>只能取消自己的单；已支付的单不允许取消（要走退款），重复取消是幂等的、直接返回当前状态。
+     * 关单用条件更新兜住并发：如果这一瞬间支付事件先落地，更新 0 行，按"已支付"处理，绝不回补库存。
+     * 回补库存失败不影响取消结果——订单已是 {@code CANCELLED}，补偿任务会按 {@code stock_released=0} 继续补。
+     */
+    public OrderResponse cancel(String orderNo) {
+        OrderEntity order = persistService.requireByOrderNo(orderNo);
+        Long userId = UserContext.requireUserId();
+        if (!order.getUserId().equals(userId) && !UserContext.require().isAdmin()) {
+            throw new BizException(ErrorCode.FORBIDDEN, "无权取消他人订单");
+        }
+        if (STATUS_CANCELLED.equals(order.getStatus())) {
+            return toResponse(order, persistService.itemsOf(orderNo));
+        }
+        if (STATUS_PAID.equals(order.getStatus()) || !persistService.markCancelled(orderNo)) {
+            throw new BizException(ErrorCode.ORDER_STATUS_INVALID, "订单已支付，不能取消");
+        }
+        stockReleaseService.release(orderNo);
+        log.info("用户取消订单 orderNo={} userId={}", orderNo, userId);
+        return toResponse(persistService.requireByOrderNo(orderNo), persistService.itemsOf(orderNo));
+    }
+
+    public OrderResponse detail(String orderNo) {
+        OrderEntity order = persistService.requireByOrderNo(orderNo);
+        Long currentUserId = UserContext.requireUserId();
+        if (!order.getUserId().equals(currentUserId) && !UserContext.require().isAdmin()) {
+            throw new BizException(ErrorCode.FORBIDDEN, "无权查看他人订单");
+        }
+        return toResponse(order, persistService.itemsOf(orderNo));
+    }
+
+    public PageResult<OrderResponse> myOrders(PageQuery query) {
+        Long userId = UserContext.requireUserId();
+        Page<OrderEntity> page = orderMapper.selectPage(new Page<>(query.pageNum(), query.pageSize()),
+                new LambdaQueryWrapper<OrderEntity>()
+                        .eq(OrderEntity::getUserId, userId)
+                        .orderByDesc(OrderEntity::getId));
+        // 列表刻意不查退款：每单一次远程调用会让"我的订单"随页大小线性变慢，
+        // 需要看退款进度的场景是用户点开某一单，走详情接口
+        return PageConverter.toPageResult(page, order ->
+                toResponse(order, persistService.itemsOf(order.getOrderNo()), null));
+    }
+
+    private void publishOrderCreated(String orderNo, Long userId, BigDecimal totalAmount, List<OrderItemEntity> items) {
+        List<OrderItemPayload> payloads = items.stream()
+                .map(item -> new OrderItemPayload(item.getProductId(), item.getProductName(),
+                        item.getQuantity(), item.getPrice()))
+                .toList();
+        OrderCreatedPayload payload = new OrderCreatedPayload(orderNo, userId, totalAmount, payloads);
+        try {
+            eventPublisher.publish(KafkaTopics.ORDER_CREATED, EventEnvelope.of("ORDER_CREATED", orderNo, payload));
+        } catch (RuntimeException ex) {
+            // 消息发送失败不影响下单主流程，由订单状态对账任务兜底
+            log.error("订单创建事件发送失败 orderNo={}", orderNo, ex);
+        }
+    }
+
+    /**
+     * 同一商品在一单里出现多行时必须合并数量。库存侧以 {@code (order_no, product_id, type)} 唯一索引做幂等闸门，
+     * 拆成多行只会扣掉第一行，而金额按所有行累加——用户付 3 件的钱、只锁 1 件的货，是实打实的超卖。
+     * 合并后仍受单商品 999 件上限约束，否则两行 999 会绕过参数校验。
+     */
+    private List<OrderItemRequest> mergeItems(List<OrderItemRequest> items) {
+        Map<Long, Integer> merged = new LinkedHashMap<>();
+        for (OrderItemRequest item : items) {
+            merged.merge(item.productId(), item.quantity(), Integer::sum);
+        }
+        List<OrderItemRequest> result = new ArrayList<>(merged.size());
+        merged.forEach((productId, quantity) -> {
+            if (quantity > MAX_ITEM_QUANTITY) {
+                throw new BizException(ErrorCode.BAD_REQUEST,
+                        "单个商品最多购买 " + MAX_ITEM_QUANTITY + " 件");
+            }
+            result.add(new OrderItemRequest(productId, quantity));
+        });
+        return result;
+    }
+
+    private boolean acquireIdempotentLock(String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            return false;
+        }
+        boolean locked = cacheHelper.markIfAbsent(CacheKeys.orderIdempotent(idempotencyKey), IDEMPOTENT_TTL);
+        if (!locked) {
+            throw new BizException(ErrorCode.ORDER_DUPLICATE_SUBMIT);
+        }
+        return true;
+    }
+
+    private void releaseIdempotentLock(String idempotencyKey, boolean locked) {
+        if (locked && idempotencyKey != null) {
+            cacheHelper.delete(CacheKeys.orderIdempotent(idempotencyKey));
+        }
+    }
+
+    private <T> T unwrap(Result<T> result, ErrorCode fallback) {
+        if (result == null) {
+            throw new BizException(fallback);
+        }
+        if (!result.isSuccess()) {
+            throw new BizException(result.code(), result.message());
+        }
+        if (result.data() == null) {
+            throw new BizException(fallback);
+        }
+        return result.data();
+    }
+
+    private OrderResponse toResponse(OrderEntity order, List<OrderItemEntity> items) {
+        return toResponse(order, items, refundOf(order));
+    }
+
+    private OrderResponse toResponse(OrderEntity order, List<OrderItemEntity> items, RefundInfoDTO refund) {
+        return new OrderResponse(order.getOrderNo(), order.getStatus(), order.getTotalAmount(),
+                order.getPaymentNo(), order.getCreateTime(),
+                items.stream().map(item -> new OrderItemResponse(item.getProductId(), item.getProductName(),
+                        item.getPrice(), item.getQuantity())).toList(),
+                refund);
+    }
+
+    /**
+     * 只有"曾经付过钱"的订单才可能有退款：待支付的单必然没有，其余状态都问一次。
+     * 已关闭订单对应"关单后支付成功"的自动退款，已支付订单对应客服/售后退款。
+     * 退款查询是纯展示信息，失败一律降级成 null——订单详情不能因为支付服务抖动而打不开。
+     */
+    private RefundInfoDTO refundOf(OrderEntity order) {
+        if (STATUS_PENDING_PAYMENT.equals(order.getStatus())) {
+            return null;
+        }
+        try {
+            Result<RefundInfoDTO> result = refundClient.getByOrderNo(order.getOrderNo());
+            return result == null ? null : result.data();
+        } catch (RuntimeException ex) {
+            log.warn("订单详情查询退款信息失败，降级为不展示 orderNo={}", order.getOrderNo(), ex);
+            return null;
+        }
+    }
+
+    private List<OrderItemResponse> toItemResponses(List<OrderItemEntity> items) {
+        return items.stream().map(item -> new OrderItemResponse(item.getProductId(), item.getProductName(),
+                item.getPrice(), item.getQuantity())).toList();
+    }
+}

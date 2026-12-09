@@ -1,0 +1,213 @@
+package com.yichen.payment.service;
+
+import com.yichen.api.dto.PaymentCreateRequest;
+import com.yichen.api.dto.PaymentCreateResponse;
+import com.yichen.api.dto.PaymentInfoDTO;
+import com.yichen.api.event.PaymentSucceededPayload;
+import com.yichen.common.core.context.UserContext;
+import com.yichen.common.core.enums.ErrorCode;
+import com.yichen.common.core.exception.BizException;
+import com.yichen.common.mq.event.EventEnvelope;
+import com.yichen.common.mq.event.KafkaTopics;
+import com.yichen.common.mq.publisher.DomainEventPublisher;
+import com.yichen.payment.callback.PaymentCallbackAck;
+import com.yichen.payment.dto.PaymentResponse;
+import com.yichen.payment.entity.PaymentEntity;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.stereotype.Service;
+
+import jakarta.annotation.PostConstruct;
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.util.UUID;
+import java.util.concurrent.locks.LockSupport;
+
+/**
+ * 支付单。真实场景由第三方支付渠道下发支付链接，这里用模拟链接代替，
+ * 支付结果通过回调接口推进状态并发送事件，订单服务消费后置为已支付。
+ *
+ * <p>注意：类上不加 {@code @Transactional}。事务在 {@code PaymentPersistService} 里，
+ * 事件在事务提交后发送，避免"消息发了、事务回滚"导致订单变成已支付而支付单没落库。
+ */
+@Service
+public class PaymentService {
+
+    private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
+    private static final String STATUS_WAIT_PAY = "WAIT_PAY";
+    private static final String STATUS_PAID = "PAID";
+    private static final String CHANNEL_MANUAL = "MOCK_MANUAL";
+    private static final int CREATE_MAX_ATTEMPTS = 3;
+    private static final long CREATE_RETRY_PAUSE_MS = 50L;
+
+    private final PaymentPersistService persistService;
+    private final DomainEventPublisher eventPublisher;
+
+    /**
+     * 模拟支付开关。默认开启是为了本地一键跑通，生产必须置 false：
+     * 关掉之后支付结果只能来自渠道回调（带签名），谁也点不出一个已支付订单。
+     */
+    @Value("${yichen.payment.mock-pay-enabled:true}")
+    private boolean mockPayEnabled = true;
+
+    public PaymentService(PaymentPersistService persistService, DomainEventPublisher eventPublisher) {
+        this.persistService = persistService;
+        this.eventPublisher = eventPublisher;
+    }
+
+    /**
+     * 创建支付单。同一订单重复创建时复用未支付单，并发下由唯一索引兜底。
+     */
+    public PaymentCreateResponse create(PaymentCreateRequest request) {
+        PaymentEntity payment = new PaymentEntity();
+        payment.setPaymentNo("PAY" + UUID.randomUUID().toString().replace("-", "").substring(0, 20).toUpperCase());
+        payment.setOrderNo(request.orderNo());
+        payment.setUserId(request.userId());
+        payment.setAmount(request.amount());
+        payment.setStatus(STATUS_WAIT_PAY);
+
+        PaymentEntity saved = createWithRetry(payment);
+        if (!saved.getPaymentNo().equals(payment.getPaymentNo())) {
+            log.info("复用未支付单 paymentNo={} orderNo={}", saved.getPaymentNo(), saved.getOrderNo());
+        } else {
+            log.info("支付单创建成功 paymentNo={} orderNo={}", saved.getPaymentNo(), saved.getOrderNo());
+        }
+        return new PaymentCreateResponse(saved.getPaymentNo(), payUrl(saved.getPaymentNo()), saved.getStatus());
+    }
+
+    @PostConstruct
+    void warnIfMockPayEnabled() {
+        if (mockPayEnabled) {
+            log.warn("模拟支付入口已开启（yichen.payment.mock-pay-enabled=true）：仅限本地/测试环境，生产环境务必关闭");
+        }
+    }
+
+    /**
+     * 模拟支付。真实项目这里是渠道异步回调入口，本地用它替代"用户完成付款"这一步，
+     * 因此必须能被关掉——否则任何人都能把自己的订单点成已支付。
+     * 幂等：条件更新只对 WAIT_PAY 生效，重复回调不会重复发事件。
+     */
+    public PaymentResponse mockPay(String paymentNo) {
+        if (!mockPayEnabled) {
+            throw new BizException(ErrorCode.FORBIDDEN, "模拟支付入口已关闭，请通过支付渠道回调完成支付");
+        }
+        PaymentEntity payment = persistService.requireByPaymentNo(paymentNo);
+        Long currentUserId = UserContext.requireUserId();
+        if (!payment.getUserId().equals(currentUserId) && !UserContext.require().isAdmin()) {
+            throw new BizException(ErrorCode.FORBIDDEN, "无权操作他人支付单");
+        }
+        if (STATUS_PAID.equals(payment.getStatus())) {
+            return toResponse(payment);
+        }
+        if (!STATUS_WAIT_PAY.equals(payment.getStatus())) {
+            throw new BizException(ErrorCode.PAYMENT_STATUS_INVALID);
+        }
+
+        LocalDateTime payTime = LocalDateTime.now();
+        boolean changed = persistService.markPaidIfWaiting(paymentNo, payTime, CHANNEL_MANUAL, null);
+        if (!changed) {
+            // 并发回调已经处理过：直接返回最新状态，不重复发事件
+            log.info("支付回调重复，跳过事件发送 paymentNo={}", paymentNo);
+            return toResponse(persistService.requireByPaymentNo(paymentNo));
+        }
+
+        payment.setStatus(STATUS_PAID);
+        payment.setPayTime(payTime);
+        publishSucceeded(payment);
+        log.info("支付成功 paymentNo={} orderNo={}", paymentNo, payment.getOrderNo());
+        return toResponse(payment);
+    }
+
+    /**
+     * 渠道回调推进支付成功。调用方（{@code PaymentCallbackService}）已完成验签，
+     * 这里只负责：金额核对 → 状态幂等 → 条件更新 → 事务提交后发事件。
+     */
+    public PaymentCallbackAck applyChannelPaid(String channel, String paymentNo, String channelTradeNo,
+                                               BigDecimal amount) {
+        PaymentEntity payment = persistService.requireByPaymentNo(paymentNo);
+        if (payment.getAmount().compareTo(amount) != 0) {
+            throw new BizException(ErrorCode.PAYMENT_AMOUNT_MISMATCH,
+                    "回调金额与支付单不一致：支付单 " + payment.getAmount() + "，通知 " + amount);
+        }
+        if (STATUS_PAID.equals(payment.getStatus())) {
+            // 渠道重试的正常表现：已经处理过，不再发事件
+            log.info("支付单已支付，回调幂等返回 paymentNo={} channel={}", paymentNo, channel);
+            return ack(payment, true);
+        }
+        if (!STATUS_WAIT_PAY.equals(payment.getStatus())) {
+            throw new BizException(ErrorCode.PAYMENT_STATUS_INVALID);
+        }
+
+        LocalDateTime payTime = LocalDateTime.now();
+        boolean changed = persistService.markPaidIfWaiting(paymentNo, payTime, channel, channelTradeNo);
+        if (!changed) {
+            log.info("支付单已被并发回调处理 paymentNo={}", paymentNo);
+            return ack(persistService.requireByPaymentNo(paymentNo), true);
+        }
+        payment.setStatus(STATUS_PAID);
+        payment.setPayTime(payTime);
+        payment.setChannel(channel);
+        payment.setChannelTradeNo(channelTradeNo);
+        publishSucceeded(payment);
+        log.info("渠道回调置为已支付 paymentNo={} orderNo={} channel={} channelTradeNo={}", paymentNo,
+                payment.getOrderNo(), channel, channelTradeNo);
+        return ack(payment, false);
+    }
+
+    public PaymentResponse getByPaymentNo(String paymentNo) {
+        return toResponse(persistService.requireByPaymentNo(paymentNo));
+    }
+
+    /** 对账查询：按订单号取支付单（同一订单非 CLOSED 的只有一条） */
+    public PaymentInfoDTO getInfoByOrderNo(String orderNo) {
+        PaymentEntity payment = persistService.findByOrderNo(orderNo);
+        if (payment == null) {
+            return null;
+        }
+        return new PaymentInfoDTO(payment.getPaymentNo(), payment.getOrderNo(), payment.getAmount(),
+                payment.getStatus(), payment.getPayTime() == null ? null
+                        : payment.getPayTime().atZone(ZoneId.systemDefault()).toInstant());
+    }
+
+    /**
+     * 唯一键冲突说明有并发建单：每次重试都是新事务，第二次进来就能查到对方已提交的单据。
+     * 冲突本身是正常的并发结果，不该让用户看到 500。
+     */
+    private PaymentEntity createWithRetry(PaymentEntity payment) {
+        DuplicateKeyException conflict = null;
+        for (int attempt = 1; attempt <= CREATE_MAX_ATTEMPTS; attempt++) {
+            try {
+                return persistService.createOrReuse(payment);
+            } catch (DuplicateKeyException ex) {
+                conflict = ex;
+                log.info("建单并发冲突，重试 attempt={} orderNo={}", attempt, payment.getOrderNo());
+                LockSupport.parkNanos(CREATE_RETRY_PAUSE_MS * 1_000_000L);
+            }
+        }
+        throw conflict;
+    }
+
+    private void publishSucceeded(PaymentEntity payment) {
+        PaymentSucceededPayload payload = new PaymentSucceededPayload(payment.getPaymentNo(), payment.getOrderNo(),
+                payment.getAmount(), payment.getPayTime().atZone(ZoneId.systemDefault()).toInstant());
+        eventPublisher.publish(KafkaTopics.PAYMENT_SUCCEEDED,
+                EventEnvelope.of("PAYMENT_SUCCEEDED", payment.getOrderNo(), payload));
+    }
+
+    private PaymentCallbackAck ack(PaymentEntity payment, boolean duplicated) {
+        return new PaymentCallbackAck(payment.getPaymentNo(), payment.getOrderNo(), payment.getAmount(),
+                payment.getStatus(), true, duplicated);
+    }
+
+    private String payUrl(String paymentNo) {
+        return "https://pay.mock.local/cashier?paymentNo=" + paymentNo;
+    }
+
+    private PaymentResponse toResponse(PaymentEntity payment) {
+        return new PaymentResponse(payment.getPaymentNo(), payment.getOrderNo(), payment.getAmount(),
+                payment.getStatus(), payment.getPayTime());
+    }
+}

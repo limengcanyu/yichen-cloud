@@ -1,0 +1,320 @@
+# yichen-cloud
+
+基于 **Spring Cloud 2025.1.5（Oakwood）+ Spring Boot 4.0.10 + Spring Cloud Alibaba 2025.1.0.0** 的电商域微服务骨架，
+JDK 21、Maven 多模块。跑通的不只是"能启动"，而是完整链路：登录 → 下单 → 扣库存 → 建支付单 → 支付回调 → 订单变已支付。
+
+## 技术栈
+
+| 能力 | 选型 | 版本/说明 |
+| --- | --- | --- |
+| 基础框架 | Spring Boot | 4.0.10（Jackson 3、Spring Security 7、Spring Framework 7） |
+| 微服务 | Spring Cloud | 2025.1.5（Oakwood，组件全线 5.0.x） |
+| 注册/配置 | Nacos | Spring Cloud Alibaba 2025.1.0.0 + Nacos 3.1.1 |
+| 网关 | Spring Cloud Gateway | `spring-cloud-starter-gateway-server-webflux`（5.x 新坐标） |
+| 服务调用 | OpenFeign + LoadBalancer | 配合 Resilience4j 熔断降级 |
+| 容错 | Resilience4j | Feign `fallbackFactory` 降级 |
+| 限流 | Sentinel（网关侧） | 内置路由级 QPS 规则（10/50/30），可接 Nacos 数据源动态覆盖 |
+| 消息 | Kafka | Spring for Apache Kafka，消费幂等 + 3 次重试 + DLT + 定时对账补偿 |
+| 持久层 | MyBatis-Plus | 3.5.17（`mybatis-plus-spring-boot4-starter`）+ 乐观锁 |
+| 缓存/锁 | Redis | StringRedisTemplate + JSON，附轻量分布式锁 |
+| 鉴权 | JWT（HS256） | Spring Security 7 资源服务器，网关统一验签 |
+| 可观测 | Micrometer Tracing + Zipkin + Prometheus + Grafana | traceId 贯通网关与全部服务 |
+| 文档 | springdoc-openapi 3.0.3 | 各服务 `/swagger-ui.html` |
+
+## 目录结构
+
+```
+yichen-cloud
+├── yichen-common                  # 公共能力，只放技术能力，不放业务
+│   ├── yichen-common-core         # 统一响应、错误码、登录上下文、常量
+│   ├── yichen-common-web          # 全局异常、链路 ID、接口文档
+│   ├── yichen-common-security     # JWT 签发/校验内核（无 Web 依赖，网关与服务共用）
+│   ├── yichen-common-security-web # Servlet 侧安全装配：资源服务器、内部密钥、上下文还原
+│   ├── yichen-common-data         # MyBatis-Plus 插件、审计字段、分页转换
+│   ├── yichen-common-cache        # Redis 读写、缓存键规范、幂等/锁
+│   ├── yichen-common-mq           # 事件信封、主题常量、Kafka 发布器
+│   └── yichen-common-openfeign    # 上下文透传、统一错误解码
+├── yichen-api                     # 服务间契约：Feign 客户端 + DTO + 事件负载 + 降级工厂
+├── yichen-platform                # 平台层（与业务无关）
+│   ├── yichen-gateway             # 8088 入口：路由、JWT 验签、登出黑名单、CORS、限流、熔断
+│   └── yichen-auth                # 8200 登录、刷新令牌、登出
+├── yichen-services                # 业务层（按领域独立部署、独立数据库）
+│   ├── yichen-user-service        # 8201
+│   ├── yichen-product-service     # 8202
+│   ├── yichen-inventory-service   # 8203
+│   ├── yichen-order-service       # 8204
+│   └── yichen-payment-service     # 8205
+├── scripts                        # 运维/回归脚本（不参与构建）
+│   ├── start-all.sh               # 一键启动 7 个服务（跳过已监听端口 + 健康等待 + 失败打日志）
+│   ├── stop-all.sh                # 一键停止（pid 文件优先，缺失时按 jps 兜底）
+│   ├── smoke.py                   # 接口级回归：主链路 + 越权 + 错误契约 + 取消 + 退款 + 库存
+│   ├── verify-refund.sh           # 退款闭环端到端验证（迟到支付 → 自动退款）
+│   ├── verify-callback.sh         # 支付回调验签验证（签名/重放/金额篡改）
+│   ├── verify-query.sh            # 主动查单验证（回调丢失时反查渠道补单）
+│   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
+├── deploy                         # 基础设施编排
+│   ├── docker-compose.yml         # MySQL / Redis / Nacos / Kafka / Zipkin / Prometheus / Grafana
+│   ├── sql/                       # 建库建表 + 演示数据（首次启动自动执行）
+│   ├── nacos-config/              # 配置中心示例（可选）
+│   └── prometheus/                # 采集配置 + 告警规则（rules.yml）
+└── docs                           # 架构说明、测试规范
+```
+
+## 快速开始
+
+### 1. 启动基础设施
+
+```bash
+cd deploy
+docker compose up -d
+docker compose ps          # 等待 mysql / nacos / kafka 均为 healthy 或 running
+```
+
+compose 里没有写死 `container_name`，容器名由项目名生成（`yichen-cloud-mysql-1` 这类），
+避免和本机其它项目的同名容器（`yichen-redis`、`yichen-mysql`）冲突；也正因如此，请用
+`docker compose exec mysql ...` 而不是 `docker exec yichen-mysql ...` 进入容器。
+
+| 组件 | 地址 | 说明 |
+| --- | --- | --- |
+| Nacos | http://127.0.0.1:8848/nacos | 本地已关闭鉴权 |
+| Zipkin | http://127.0.0.1:9411 | 链路查询 |
+| Prometheus | http://127.0.0.1:9090 | 指标 |
+| Grafana | http://127.0.0.1:3000 | admin / admin |
+| MySQL | 127.0.0.1:3306 | root / yichen123456 |
+| Kafka | 127.0.0.1:29092 | 宿主机入口 |
+
+### 2. 编译并启动服务
+
+```bash
+# 根目录：先编译
+mvn -DskipTests install
+
+# 再一键启动 7 个服务（已监听的端口会跳过，起完自动做健康检查）
+scripts/start-all.sh
+
+# 只重启某几个
+scripts/stop-all.sh order payment
+scripts/start-all.sh order payment
+```
+
+脚本做的事，就是以前手工敲的那一长串：按 `MYSQL_PORT=3307` 起 jar、把日志写到
+`/tmp/run-<jar 名>.log`、pid 落到 `.run/`，然后逐个 `/actuator/health` 等到 200；
+有服务起不来会打印它的日志尾部 20 行，不用再去翻文件。
+
+```text
+项目根：/Users/rock/IdeaProjects/yichen-cloud
+java：.../jdk-21.0.13+9/Contents/Home/bin/java（openjdk version "21.0.13"）
+== 启动 ==
+  [START] auth 端口 8200  pid 84033  日志 /tmp/run-yichen-auth.log
+  ...
+== 等待健康（最多 90s） ==
+  [OK]   auth :8200
+  ...
+全部就绪。网关 http://127.0.0.1:8088 ，冒烟：python3 scripts/smoke.py
+```
+
+常用覆盖：`JAVA_BIN` 指定 java、`HEALTH_TIMEOUT=120` 放慢等待、`GATEWAY_PORT` 换网关端口。
+停服务默认只等 3 秒就强杀（`GRACE_TIMEOUT` 可调）——实测这套服务在本机对 SIGTERM 不响应，
+不这样处理，停一次要两分半。
+
+也可以直接在 IDEA 里各模块运行 `*Application` 主类，但端口要和脚本里的一致（网关 8088）。
+
+端口被占用时不必改代码，直接覆盖：
+
+```bash
+SERVER_PORT=8088 java -jar yichen-platform/yichen-gateway/target/yichen-gateway-1.0.0-SNAPSHOT.jar
+```
+
+各服务的数据源、Nacos、Kafka、Redis 地址同样全部支持环境变量覆盖
+（`MYSQL_HOST/PORT/USERNAME/PASSWORD`、`NACOS_SERVER_ADDR`、`KAFKA_BOOTSTRAP_SERVERS`、`REDIS_HOST/PORT`）。
+
+### 3. 验证全链路
+
+演示账号：`admin / admin123`（管理员）、`demo / admin123`（普通用户）。
+
+```bash
+# 登录，拿 token
+TOKEN=$(curl -s -X POST http://127.0.0.1:8088/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"demo","password":"admin123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['accessToken'])")
+
+# 下单（X-Idempotency-Key 防重复提交，重复提交会返回 4003）
+ORDER=$(curl -s -X POST http://127.0.0.1:8088/api/orders \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H 'X-Idempotency-Key: demo-001' \
+  -d '{"items":[{"productId":1001,"quantity":2}],"remark":"第一次下单"}')
+echo $ORDER
+ORDER_NO=$(echo $ORDER | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['orderNo'])")
+PAY_NO=$(echo $ORDER | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['paymentNo'])")
+
+# 模拟支付成功（本地调试用；生产置 yichen.payment.mock-pay-enabled=false 后此接口返回 403）
+curl -s -X POST "http://127.0.0.1:8088/api/payments/$PAY_NO/mock-pay" -H "Authorization: Bearer $TOKEN"
+
+# 渠道异步回调（无 JWT，靠 X-Pay-Signature 验签；待签串与算法见 docs/CHANGELOG.md 第七轮）
+# POST /api/payments/callback/{channel}
+
+# 查询订单：状态应在 1 秒内由 PENDING_PAYMENT 变为 PAID（Kafka 事件驱动）
+curl -s "http://127.0.0.1:8088/api/orders/$ORDER_NO" -H "Authorization: Bearer $TOKEN"
+```
+
+幂等与缓存验证：
+
+```bash
+# 同一个幂等键再下一次单 -> HTTP 409 + {"code":4003,"message":"订单重复提交"}
+# 库存校验：把 quantity 调大 -> HTTP 409 + {"code":3001,"message":"商品 1001 库存不足，剩余 100"}
+# 未带 token 访问 -> 网关直接 401
+curl -i http://127.0.0.1:8088/api/orders
+# 普通用户访问管理接口 -> 403（@PreAuthorize 与全局异常处理都已对齐）
+DEMO=$(curl -s -X POST http://127.0.0.1:8088/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"demo","password":"admin123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['accessToken'])")
+curl -i "http://127.0.0.1:8088/api/users?pageNum=1&pageSize=10" -H "Authorization: Bearer $DEMO"
+# 登出后用旧 token 再访问 -> 401（jti 已进 Redis 黑名单）
+curl -s -X POST http://127.0.0.1:8088/api/auth/logout -H "Authorization: Bearer $DEMO"
+curl -i http://127.0.0.1:8088/api/auth/me -H "Authorization: Bearer $DEMO"
+# 网关限流：登录路由 10 QPS，压 30 个并发 -> 一部分 429 + {"code":429,"message":"触发网关限流，请稍后重试"}
+seq 1 30 | xargs -P 30 -I{} curl -s -o /dev/null -w "%{http_code}\n" \
+  -X POST http://127.0.0.1:8088/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"x"}' | sort | uniq -c
+```
+
+本机已按上述脚本实跑通过：登录 200 → 下单 200（`PENDING_PAYMENT`，返回 `paymentNo`）→
+支付 200 → 1 秒内订单变 `PAID` 且库存从 100 扣到 98；重复幂等键返回 409/4003；
+超量下单返回 409/3001 且库存未被扣减；无 token 401、普通用户访问管理接口 403、登出后 401。
+
+### 4. 一键回归（改完代码先跑这个）
+
+前面那些 curl 已经固化成一个脚本，只依赖 python3 标准库，断言的是真实 HTTP 行为：
+
+```bash
+python3 scripts/smoke.py                 # 26 项：健康 + 鉴权 + 主链路 + 越权 + 取消 + 退款可见 + 库存一致性
+python3 scripts/smoke.py --skip-health   # 只跑业务断言
+bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见
+bash scripts/verify-callback.sh          # 支付回调：签名通过→PAID，拒伪造/重放/金额篡改
+# 主动查单需要支付服务以短周期启动，见 docs/TESTING.md
+bash scripts/verify-query.sh             # 回调丢失 → 反查渠道 → 补成 PAID（金额不符不认）
+
+# 生产模式（关闭模拟支付）：支付只能走渠道回调，回归脚本会自动切换通道
+# YICHEN_PAYMENT_MOCK_PAY_ENABLED=false 启动支付服务后，smoke.py 依然 26/26
+```
+
+失败项会打印实际响应体，退出码非 0，可直接接 CI。当前实跑 **26/26 通过**。
+
+错误响应约定：响应体始终是 `Result`，HTTP 状态码与业务 `code` 语义一致——
+参数类 400、未认证 401、越权 403、资源不存在 404、状态冲突 409（重复提交/已下架/库存不足）、
+下游不可用 503。错误码与状态的映射集中在 `ErrorCode.getHttpStatus()`，
+Feign 侧由 `FeignErrorDecoder` 优先保留下游业务码，不会把"库存不足 3001"降级成 400。
+
+## 关键设计
+
+### 鉴权链路
+
+1. 前端 → 网关 `/api/auth/login`（白名单）→ 认证服务。
+2. 认证服务通过 Feign 调用户服务 `/internal/users/authenticate` 校验凭证（密码散列不出用户服务）。
+3. 签发 HS256 JWT（subject=userId，claims 含 username、roles），刷新令牌存 Redis，支持轮换与登出吊销。
+4. 后续请求带 `Authorization: Bearer <token>`，网关先查 Redis 吊销名单（命中即 401），再验签；
+   验签失败同样直接 401，不进入路由。
+5. 网关把 `X-User-Id / X-Username / X-User-Roles` 下发给业务服务；业务服务同时作为资源服务器二次验签，
+   并通过 `UserContextFilter` 还原 `UserContext`，业务代码不直接依赖 Spring Security。
+6. 登出：删除刷新令牌，并把访问令牌的 `jti` 写入 Redis（TTL = 令牌剩余有效期），
+   旧访问令牌在网关层立即失效，黑名单随过期自动清理。
+
+### 内部接口保护
+
+`/internal/**` 不经过网关暴露，且必须携带 `X-Internal-Key`（`InternalApiKeyFilter` 校验，常量时间比较）。
+Feign 拦截器自动携带，同时透传用户令牌与 traceId。
+
+### 一致性方案（不使用 Seata 的取舍）
+
+下单采用"**短事务 + 补偿**"：
+
+1. 查商品快照、计算金额（价格以服务端为准，不信任前端）。
+2. 调用库存服务整单扣减（库存侧乐观锁 + 重试，宁可失败也不超卖）。
+3. 本地短事务落订单与明细（`OrderPersistService`，远程调用不放在事务里）。
+4. 创建支付单；任一步失败 → 立即调用库存回滚，并释放幂等键。
+5. 支付成功后支付服务发 `payment-succeeded` 事件，订单服务幂等消费后置为 `PAID`。
+6. 待支付超过 `yichen.order.timeout-minutes`（默认 15 分钟）由 `OrderTimeoutCloseJob` 关单并回补库存；
+   关单前先查支付服务，用户已付款的单会推进成 `PAID` 而不是关掉。
+7. 用户也可以主动 `POST /api/orders/{orderNo}/cancel`：只能取消自己的待支付订单，
+   已支付返回 409/4002，重复取消幂等；关单与库存回补复用同一套逻辑（`OrderStockReleaseService`）。
+8. 支付结果来自渠道回调 `POST /api/payments/callback/{channel}`：验签 + 时间戳窗口 + nonce 去重 +
+   金额核对，条件更新 `WAIT_PAY→PAID` 后发事件；渠道流水号落 `uk_channel_trade_no` 防重发。
+9. 回调可能丢失：`PaymentQueryJob` 每 60 秒反查渠道，`WAIT_PAY` 且建单超 2 分钟、渠道已收款且金额一致的
+   支付单会被补成 `PAID`（与真回调撞车靠条件更新保证只生效一次）。
+10. 关单后用户才付款（迟到支付）：订单服务调 `POST /internal/refunds` 建退款单，
+   `t_refund` 的 `uk_order_no` 保证一单最多一笔；渠道失败由 `RefundRetryJob` 每 60 秒重试，
+   3 次仍失败置 `FAILED` 转人工。验证用 `scripts/verify-refund.sh`。
+11. 退款进度对用户可见：`GET /api/orders/{orderNo}` 的 `refund` 字段带出 `refundNo/status/attempts/refundTime`
+   （待支付订单恒为 null，不打远程调用；列表接口为防 N+1 不查退款）。
+   退款查询失败一律降级为 null，订单详情不因支付服务抖动而打不开。
+12. 同一商品在一单里出现多行时，订单侧与库存侧都按 `productId` 聚合：流水以 `(order_no, product_id, type)`
+   做幂等键，不聚合就会"金额按多行算、库存只扣第一行"（超卖）。聚合后按 `productId` 升序处理，
+   固定加锁顺序，避免两笔交叉订单互相等锁死锁。
+13. 库存缓存失效放在事务提交后（`TransactionSynchronization.afterCommit`），
+   避免"删缓存 → 别的事务读到旧值写回"导致缓存挂着过期库存。
+
+需要强一致（跨库事务）时再引入 Seata AT：`com.alibaba.cloud:spring-cloud-starter-alibaba-seata`，
+在 `createOrder` 上加 `@GlobalTransactional`，并把库存/支付数据源登记为分支事务即可。
+
+### 可观测性
+
+- 全链路 traceId：Micrometer Tracing + `spring-boot-starter-zipkin`（Boot 4 把 tracing 自动配置拆成了独立模块，
+  只引 `micrometer-tracing-bridge-otel` 不会创建上报器），Zipkin 中已能看到 7 个服务的 span。
+- 每个服务暴露 `/actuator/prometheus`，Prometheus 采集后用 Grafana 看 QPS/延迟/错误率；
+  本机验证时 7 个 target 全部 `up`（网关跑在 8088，`deploy/prometheus/prometheus.yml` 已按此配置）。
+- 日志 pattern 已带 `traceId/spanId`，响应体里的 `traceId` 与 Zipkin 里的 trace 一致，可直接对照排查。
+- 告警规则在 `deploy/prometheus/rules.yml`（随 compose 挂载）：实例掉线、5xx 占比 > 5%、
+  429 持续、堆内存 > 85%、下单 P95 > 1s。HTTP 直方图已在各服务开启（`percentiles-histogram`），
+  否则 Prometheus 只有 count/sum/max，算不出 P95。
+
+## 版本与升级注意
+
+- **Gateway 5.x 换了坐标与配置前缀**：`spring-cloud-starter-gateway-server-webflux`，
+  配置树为 `spring.cloud.gateway.server.webflux.*`，旧的 `spring.cloud.gateway.routes` 不生效。
+- **Boot 4 默认 Jackson 3**：包名 `tools.jackson.databind`，不要误引 Jackson 2 的 `ObjectMapper`。
+- **三方库需与 Boot 4.0 基线对齐**：MyBatis-Plus 用 `mybatis-plus-spring-boot4-starter`（3.5.17），
+  springdoc 用 3.0.x；升到 Boot 4.1+ 时同步换 3.1.x / MP 3.5.18+。
+- **Spring Cloud Alibaba 2025.1.0.0 官方基线是 Boot 4.0.0**，因此本工程整体锁定 Boot 4.0.10，
+  与 Cloud 2025.1.5 的"支持版本"一致，避免三方组件错位。
+- **Nacos 3.x 即使关闭鉴权也要求 `NACOS_AUTH_TOKEN`**，否则容器启动即退出（compose 已填开发用固定值）。
+- **初始化 SQL 必须显式 `SET NAMES utf8mb4`**：MySQL 官方镜像的 entrypoint 用默认字符集导入，
+  脚本里不声明会把中文写成双重编码（库里存成 `æœºæ¢°é”®ç›˜`）。改表字符集没用，要从导入端修。
+- **Kafka 生产者要设 `max.block.ms`**：Broker 不可用时 `send()` 默认会阻塞到 60s 才失败，
+  下单接口会被拖成网关 504。样例配置设成 2s，失败只丢事件、不影响主流程。
+- **Boot 4 的 tracing 需要 `spring-boot-starter-zipkin`**：`micrometer-tracing-bridge-otel` +
+  `opentelemetry-exporter-zipkin` 在老版本够用，Boot 4 拆模块后不引 starter 就没有上报器，Zipkin 里会一直是空的。
+- **已有库升级要补唯一索引**：`t_inventory_log` 由 `idx_order_no` 改为 `uk_order_product_type(order_no, product_id, type)`，
+  这是扣减/回滚幂等的闸门；老库需手工执行：
+
+  ```sql
+  ALTER TABLE t_inventory_log
+      ADD UNIQUE KEY uk_order_product_type (order_no, product_id, type),
+      DROP INDEX idx_order_no;
+  ```
+
+  执行前先确认没有重复数据：`SELECT order_no, product_id, type, COUNT(*) c FROM t_inventory_log GROUP BY 1,2,3 HAVING c > 1;`
+
+- **支付单表也要补唯一索引**：`t_payment` 由 `KEY idx_order_no` 改为 `UNIQUE KEY uk_order_status(order_no, status)`，
+  保证"一个订单最多一个待支付单"，并发建单靠它兜底（应用层只重试，不抢锁）：
+
+  ```sql
+  ALTER TABLE t_payment
+      ADD UNIQUE KEY uk_order_status (order_no, status),
+      DROP INDEX idx_order_no;
+  ```
+
+- **订单表要加关单字段**：超时关单用 `stock_released` 记录库存是否已回补，`release_attempts` 限制重试次数：
+
+  ```sql
+  ALTER TABLE t_order
+      ADD COLUMN stock_released   TINYINT NOT NULL DEFAULT 0 COMMENT '库存是否已回补：0-否 1-是' AFTER remark,
+      ADD COLUMN release_attempts INT     NOT NULL DEFAULT 0 COMMENT '库存回补失败次数，超过阈值转人工' AFTER stock_released,
+      ADD KEY idx_status_create (status, create_time);
+  ```
+
+  加完建议重启订单服务：`ORDER_TIMEOUT_MINUTES` 可覆盖默认 15 分钟超时。
+
+## 文档
+
+- `docs/architecture.md`：分层规则、依赖方向、错误契约、扩展点、生产化清单
+- `docs/TESTING.md`：测试分层与写法约定
+- `docs/CHANGELOG.md`：按轮次记录的缺陷与修复（含升级 SQL、验证方式）

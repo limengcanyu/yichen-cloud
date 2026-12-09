@@ -1,0 +1,128 @@
+package com.yichen.order.job;
+
+import com.yichen.api.client.PaymentClient;
+import com.yichen.api.dto.PaymentInfoDTO;
+import com.yichen.common.core.api.Result;
+import com.yichen.order.entity.OrderEntity;
+import com.yichen.order.service.OrderPersistService;
+import com.yichen.order.service.OrderStockReleaseService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+
+import java.time.LocalDateTime;
+import java.util.List;
+
+/**
+ * 订单超时关单 + 库存回补。
+ *
+ * <p>待支付订单超过 {@code yichen.order.timeout-minutes} 分钟未支付，自动关单并回补库存。
+ * 关单前必查一次支付服务：用户可能已经付了钱、只是事件还没到，这种单要推进成 PAID 而不是关掉。
+ * 只有确实拿不到支付状态、且订单本身有支付单号时才跳过本轮——宁可晚关，也不能把已付款的单关掉。
+ *
+ * <p>回补库存复用库存服务的 {@code /internal/inventory/rollback}，它按 (订单号, 商品, 类型) 唯一索引幂等，
+ * 重复调用不会多加库存。回补失败记到 {@code release_attempts}，下一轮重试，超过阈值留给人工。
+ */
+@Component
+@ConditionalOnProperty(prefix = "yichen.order.timeout-close", name = "enabled", havingValue = "true",
+        matchIfMissing = true)
+public class OrderTimeoutCloseJob {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderTimeoutCloseJob.class);
+    private static final int BATCH_SIZE = 50;
+    private static final int MAX_RELEASE_ATTEMPTS = 5;
+    private static final String STATUS_PAID = "PAID";
+
+    private final OrderPersistService persistService;
+    private final PaymentClient paymentClient;
+    private final OrderStockReleaseService stockReleaseService;
+    private final long timeoutMinutes;
+
+    public OrderTimeoutCloseJob(OrderPersistService persistService, PaymentClient paymentClient,
+                                OrderStockReleaseService stockReleaseService,
+                                @Value("${yichen.order.timeout-minutes:15}") long timeoutMinutes) {
+        this.persistService = persistService;
+        this.paymentClient = paymentClient;
+        this.stockReleaseService = stockReleaseService;
+        this.timeoutMinutes = timeoutMinutes;
+    }
+
+    @Scheduled(initialDelayString = "${yichen.order.timeout-close.initial-delay:45s}",
+            fixedDelayString = "${yichen.order.timeout-close.interval:60s}")
+    public void closeTimeoutOrders() {
+        LocalDateTime deadline = LocalDateTime.now().minusMinutes(timeoutMinutes);
+        List<OrderEntity> candidates = persistService.findTimeoutUnpaid(deadline, BATCH_SIZE);
+        if (candidates.isEmpty()) {
+            return;
+        }
+        int closed = 0;
+        int paidLate = 0;
+        for (OrderEntity order : candidates) {
+            try {
+                PaymentInfoDTO payment = queryPayment(order.getOrderNo());
+                if (payment != null && STATUS_PAID.equals(payment.status())) {
+                    // 付了钱只是事件没送到：推进成 PAID，不关单
+                    if (persistService.markPaid(order.getOrderNo(), payment.paymentNo())) {
+                        paidLate++;
+                        log.warn("关单前发现已支付，订单已补齐为 PAID orderNo={}", order.getOrderNo());
+                    }
+                    continue;
+                }
+                if (payment == null && hasPaymentNo(order)) {
+                    log.warn("无法确认支付状态，本轮跳过该订单 orderNo={}", order.getOrderNo());
+                    continue;
+                }
+                if (persistService.markCancelled(order.getOrderNo())) {
+                    closed++;
+                    log.info("订单超时关闭 orderNo={} 超时阈值={}分钟", order.getOrderNo(), timeoutMinutes);
+                    stockReleaseService.release(order.getOrderNo());
+                }
+            } catch (RuntimeException ex) {
+                // 单笔失败不影响整批，下一轮还会捞到
+                log.warn("超时关单处理失败 orderNo={}", order.getOrderNo(), ex);
+            }
+        }
+        if (closed > 0 || paidLate > 0) {
+            log.info("超时关单完成 扫描={} 关闭={} 补付={}", candidates.size(), closed, paidLate);
+        }
+    }
+
+    /** 已关单但库存没补上的，重试回补。单独一轮任务，避免回补失败拖慢关单 */
+    @Scheduled(initialDelayString = "${yichen.order.timeout-close.initial-delay:45s}",
+            fixedDelayString = "${yichen.order.timeout-close.interval:60s}")
+    public void retryStockRelease() {
+        List<OrderEntity> pending = persistService.findStockReleasePending(MAX_RELEASE_ATTEMPTS, BATCH_SIZE);
+        if (pending.isEmpty()) {
+            return;
+        }
+        int released = 0;
+        for (OrderEntity order : pending) {
+            try {
+                if (stockReleaseService.release(order.getOrderNo())) {
+                    released++;
+                }
+            } catch (RuntimeException ex) {
+                log.warn("库存回补重试失败 orderNo={}", order.getOrderNo(), ex);
+            }
+        }
+        log.info("库存回补重试完成 扫描={} 成功={}", pending.size(), released);
+    }
+
+    /** 有支付单号的订单，才可能已经付过钱 */
+    private boolean hasPaymentNo(OrderEntity order) {
+        return order.getPaymentNo() != null && !order.getPaymentNo().isBlank();
+    }
+
+    private PaymentInfoDTO queryPayment(String orderNo) {
+        try {
+            Result<PaymentInfoDTO> result = paymentClient.getByOrderNo(orderNo);
+            return result == null ? null : result.data();
+        } catch (RuntimeException ex) {
+            log.warn("查询支付状态失败 orderNo={}", orderNo, ex);
+            return null;
+        }
+    }
+}

@@ -1,0 +1,53 @@
+package com.yichen.order.service;
+
+import com.yichen.api.client.InventoryClient;
+import com.yichen.api.dto.InventoryDeductRequest;
+import com.yichen.api.dto.InventoryItemRequest;
+import com.yichen.order.entity.OrderItemEntity;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.util.List;
+
+/**
+ * 关单后的库存回补。超时关单和用户主动取消共用一份实现：
+ * 回补走库存服务的 {@code /internal/inventory/rollback}，靠 (订单号, 商品, 类型) 唯一索引幂等，
+ * 重复调用不会多加库存。失败只累加 {@code release_attempts}，由补偿任务重试，超阈值留给人工。
+ */
+@Service
+public class OrderStockReleaseService {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderStockReleaseService.class);
+
+    private final OrderPersistService persistService;
+    private final InventoryClient inventoryClient;
+
+    public OrderStockReleaseService(OrderPersistService persistService, InventoryClient inventoryClient) {
+        this.persistService = persistService;
+        this.inventoryClient = inventoryClient;
+    }
+
+    public boolean release(String orderNo) {
+        List<OrderItemEntity> items = persistService.itemsOf(orderNo);
+        if (items.isEmpty()) {
+            // 订单明细缺失属于数据异常，回补无从下手，标记已处理避免无限重试
+            log.error("订单明细缺失，跳过库存回补 orderNo={}", orderNo);
+            persistService.markStockReleased(orderNo);
+            return true;
+        }
+        List<InventoryItemRequest> requests = items.stream()
+                .map(item -> new InventoryItemRequest(item.getProductId(), item.getQuantity()))
+                .toList();
+        try {
+            inventoryClient.rollback(new InventoryDeductRequest(orderNo, requests));
+            persistService.markStockReleased(orderNo);
+            log.info("库存已回补 orderNo={} items={}", orderNo, requests.size());
+            return true;
+        } catch (RuntimeException ex) {
+            persistService.increaseReleaseAttempts(orderNo);
+            log.error("库存回补失败，等待重试 orderNo={} items={}", orderNo, requests.size(), ex);
+            return false;
+        }
+    }
+}

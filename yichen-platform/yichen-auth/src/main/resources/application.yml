@@ -1,0 +1,82 @@
+server:
+  port: 8200
+
+spring:
+  application:
+    name: yichen-auth
+  config:
+    import:
+      - optional:nacos:yichen-common.yaml?group=YICHEN&refreshEnabled=true
+      - optional:nacos:${spring.application.name}.yaml?group=YICHEN&refreshEnabled=true
+  cloud:
+    nacos:
+      server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
+      discovery:
+        namespace: ${NACOS_NAMESPACE:public}
+        group: YICHEN
+      config:
+        namespace: ${NACOS_NAMESPACE:public}
+        group: YICHEN
+        file-extension: yaml
+    openfeign:
+      client:
+        config:
+          default:
+            connect-timeout: 2000
+            read-timeout: 5000
+      circuitbreaker:
+        enabled: true
+  data:
+    redis:
+      host: ${REDIS_HOST:127.0.0.1}
+      port: ${REDIS_PORT:6379}
+      database: 0
+      timeout: 3s
+
+yichen:
+  security:
+    jwt:
+      secret: ${JWT_SECRET:eWljaGVuLWNsb3VkLWxvY2FsLWRldi1zZWNyZXQtMDE=}
+      issuer: yichen-cloud
+      access-token-ttl: 2h
+      refresh-token-ttl: 7d
+    internal:
+      key: ${INTERNAL_API_KEY:yichen-internal-dev-key}
+    # 登录、刷新接口必须免登录
+    permit-paths:
+      - /auth/login
+      - /auth/refresh
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: always
+  tracing:
+    sampling:
+      probability: 1.0
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_ENDPOINT:http://127.0.0.1:9411/api/v2/spans}
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      # 打开 HTTP 直方图，Prometheus 才能算 P95（默认只导出 count/sum/max）
+      percentiles-histogram:
+        http.server.requests: true
+
+logging:
+  pattern:
+    correlation: "[${spring.application.name:-},%X{traceId:-},%X{spanId:-}] "
+  level:
+    com.alibaba.nacos: warn

@@ -1,0 +1,23 @@
+# 公共配置：Data ID = yichen-common.yaml，Group = YICHEN
+# 所有服务都会导入该配置，改动会影响全链路，谨慎发布。
+
+yichen:
+  security:
+    # 服务间内部调用密钥，所有服务必须一致
+    internal:
+      key: ${INTERNAL_API_KEY:yichen-internal-dev-key}
+  # 业务公共开关（示例）
+  feature:
+    order:
+      # 下单是否强校验库存，灰度期可关掉改为后置扣减
+      strict-inventory: true
+
+logging:
+  level:
+    com.yichen: info
+
+management:
+  tracing:
+    sampling:
+      # 生产建议 0.05 ~ 0.1，避免链路数据打爆存储
+      probability: 1.0
