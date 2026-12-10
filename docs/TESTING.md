@@ -172,6 +172,60 @@ YICHEN_REFUND_MOCK_FAIL_TIMES=1 YICHEN_REFUND_RETRY_INTERVAL=20s \
 
 首次退款失败会落 `attempts=1 / REFUNDING`，一个周期后自动转 `REFUNDED`。
 
+## 退款金额上限怎么验
+
+`verify-refund.sh` 走的是"订单已关、钱已到账"那条路，它自己会构造退款金额，
+所以**看不出"金额传大了会怎样"**——而这正是最容易漏的地方。
+
+```bash
+python3 scripts/verify-refund.py                    # 默认 1001
+python3 scripts/verify-refund.py --product 1002
+```
+
+13 项断言，5 组场景：
+
+| 场景 | 断言 |
+| --- | --- |
+| 对 399 的支付单退 499 | 409，且 `by-order` 查不到退款单（不能先建再拦） |
+| 全额退款 | 200 → `REQUIRED` → 手动 `mock-refund` → `REFUNDED` |
+| 同一订单重复建 | 200 且返回同一个 `refundNo` |
+| 部分退款 0.01 | 200 → `REFUNDED`，金额仍是 0.01 |
+| 金额 0 / -5 | 400（`@Valid` 拦住，不落到业务层） |
+
+脚本用 `mock-refund` 手动推进状态机，不等 `RefundRetryJob` 的 60 秒，整个跑完二十来秒。
+
+### 这条用例证明过什么
+
+加之前，对一笔 399.00 的支付单请求退 499.00 返回 **200**，退款单被建出来；
+`RefundRetryJob` 下一轮把它推进到 `REFUNDED`，`MockRefundGateway` 还记了"渠道退款成功"。
+也就是说少这道校验，多退的钱会真的出账。
+
+加之后同一个请求返回 409，消息里带两边金额：`退款金额 499.0 超过支付金额 399.00`。
+
+### 只守上界，不守"必须全额"
+
+部分退款（`0.01` 对 `399.00`）是合法路径，用例单独覆盖了它。
+之所以不需要处理"多次部分退款累加超退"，是因为退款单按 `order_no` 唯一，
+一个订单最多一张退款单，重复调用是复用而不是新建。
+
+## 支付回调在 Kafka 挂掉时怎么验
+
+这不是一个独立脚本，做对照实验即可：
+
+```bash
+cd deploy && MYSQL_PORT=3307 docker compose stop kafka
+# 此时下单 + 发一次支付回调（下单/回调怎么拼见 verify-refund.py 里的 create_paid_order）
+cd deploy && MYSQL_PORT=3307 docker compose start kafka
+```
+
+连做两次的原因：producer 缓存着元数据时第一次 `send()` 可能直接进累加器，
+第二次才会真等 `max.block.ms`。两次都 200 才算稳。
+
+修复前这里返回 **500**（`TimeoutException` 冒到全局异常处理），修复后 200、0.55s。
+支付单状态仍是 `PAID`，日志里出现"支付成功事件发送失败"——事件丢了，但这次支付是成功的。
+
+判断标准很明确：**回调只要 200 就说明渠道不用重试**；返回 500 会让渠道无限重试一个早已处理完的支付。
+
 ## 告警怎么验
 
 告警"规则写好"不等于能用，要看它真的推到接收端。整条链路：

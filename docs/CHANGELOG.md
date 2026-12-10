@@ -5,6 +5,89 @@
 
 ---
 
+## 2026-12-10（第二十七轮）：退款能退超支付金额，而且真的退出去过
+
+这轮验退款链路，验出两个缺陷，其中一个已经造成了实际资金损失。
+
+### 缺陷一：退款金额没有上限，399 的支付单退 499 也照建
+
+`RefundService.create` 只校验三件事：支付单存在、状态是 PAID、`orderNo` 和 `paymentNo` 对得上。
+**`request.amount()` 一次都没被比较过**。金额下限（>0）由 `@Valid` 上的 `@DecimalMin` 挡住，
+上限是空的。
+
+实测（修复前）：
+
+| 请求 | 结果 |
+| --- | --- |
+| 对 399.00 的支付单退 499.00 | **200，建出退款单** |
+| 退 0 / 退 -5 | 400，被参数校验拦住 |
+
+更关键的是**这张超退单后来真的被退掉了**：`RefundRetryJob` 每 60 秒扫一次 `REQUIRED`，
+把 499 元的退款单推进到 `REFUNDED`，`MockRefundGateway` 记了"渠道退款成功"。
+也就是说这不是理论风险——不拦的话钱就是会出去。
+
+### 修法一
+
+在 `RefundService.create` 里加一道上界校验：`request.amount() > payment.getAmount()` 直接抛
+`REFUND_STATUS_INVALID`，消息里带上两边金额。下限不动（`@Valid` 已覆盖）。
+
+允许 `amount < 支付金额` 的部分退款：退款单按 `order_no` 唯一，同一订单最多一张退款单，
+不存在"多次部分退款累加超退"。
+
+### 缺陷二：Kafka 一挂，支付回调直接 500
+
+排查上面那单的支付回调时，回调返回了 500。日志里是 `java.net.UnknownHostException: kafka`，
+再查容器，`yichen-cloud-kafka-1` **24 分钟前就因为 OOM 被 SIGKILL 了**（退出码 137）。
+
+根因：`PaymentService.publishSucceeded` 直接调 `eventPublisher.publish`，外面没有 try-catch。
+Kafka 不可用时 producer 抛 `TimeoutException`，一路冒到 `GlobalExceptionHandler`，回调变成 500。
+而订单侧的 `publishOrderCreated` 一直是有 try-catch 的——两边不一致，是漏写不是设计。
+
+这件事的后果：渠道收到 500 会认为回调没送达，不断重试。而支付单其实已经是 PAID 了，
+每次重试都幂等返回，等于白挨一轮又一轮的无效请求。
+
+### 修法二
+
+给 `publishSucceeded` 套上 try-catch，失败只 `log.error`。支付单在发事件之前就已经提交成 PAID，
+事件发不出去不代表这笔支付没成功；事件丢了由订单侧的 `PaymentReconcileJob` 对账兜底。
+
+对照实测（停掉 Kafka）：
+
+| 版本 | 支付回调 |
+| --- | --- |
+| 修复前 | **500** |
+| 修复后 | 200，0.55s（≈ `max.block.ms` 500ms + 开销） |
+
+两次连续回调都是 200，日志里两条"支付成功事件发送失败"，支付单状态仍是 PAID。
+
+### 动到的文件
+
+- `yichen-services/yichen-payment-service/src/main/java/com/yichen/payment/service/RefundService.java`：
+  `create` 加金额上界校验
+- `yichen-services/yichen-payment-service/src/main/java/com/yichen/payment/service/PaymentService.java`：
+  `publishSucceeded` 加 try-catch
+- `yichen-services/yichen-payment-service/src/test/java/com/yichen/payment/service/RefundServiceTest.java`：
+  加 `createRejectsAmountOverPayment`、`createAllowsPartialRefundBelowPaymentAmount`
+- `yichen-services/yichen-payment-service/src/test/java/com/yichen/payment/service/PaymentChannelPaidTest.java`：
+  加 `keepsCallbackSuccessfulWhenEventPublishFails`
+- `scripts/verify-refund.py`（新建）：5 组场景 13 项断言
+- `.github/workflows/build.yml`：集成 job 新增退款步骤
+- `docs/TESTING.md`、`README.md`：同步
+
+### 验证
+
+单测 payment 45 → **48**，全仓库 **132**。脚本 `verify-refund.py` 本地 13/13 通过：
+
+| 场景 | 断言 |
+| --- | --- |
+| 超退 100 元 | 409，且订单下没有生成退款单 |
+| 全额退款 | 200 → REQUIRED → 手动执行 → REFUNDED |
+| 同单重复建 | 200 且复用同一 refundNo |
+| 部分退款 0.01 | 200 → REFUNDED，金额没被放大 |
+| 金额 0 / -5 | 400 |
+
+---
+
 ## 2026-12-10（第二十六轮）：幂等锁的加锁顺序错了，修掉
 
 这轮本来只打算"验证幂等"，结果验出了一个真缺陷。
