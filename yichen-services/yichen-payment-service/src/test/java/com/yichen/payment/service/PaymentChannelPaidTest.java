@@ -1,14 +1,5 @@
 package com.yichen.payment.service;
 
-import com.yichen.common.core.enums.ErrorCode;
-import com.yichen.common.core.exception.BizException;
-import com.yichen.common.mq.publisher.DomainEventPublisher;
-import com.yichen.payment.callback.PaymentCallbackAck;
-import com.yichen.payment.entity.PaymentEntity;
-import org.junit.jupiter.api.Test;
-
-import java.math.BigDecimal;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -17,6 +8,14 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import com.yichen.common.core.enums.ErrorCode;
+import com.yichen.common.core.exception.BizException;
+import com.yichen.common.mq.publisher.DomainEventPublisher;
+import com.yichen.payment.callback.PaymentCallbackAck;
+import com.yichen.payment.entity.PaymentEntity;
+import java.math.BigDecimal;
+import org.junit.jupiter.api.Test;
 
 /**
  * 渠道回调推进支付单：金额必须一致，已支付幂等不发事件，条件更新失败也算重复。
@@ -41,8 +40,7 @@ class PaymentChannelPaidTest {
     void rejectsAmountMismatch() {
         when(persistService.requireByPaymentNo("PAY-1")).thenReturn(payment("WAIT_PAY"));
 
-        assertThatThrownBy(() -> paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1",
-                new BigDecimal("0.01")))
+        assertThatThrownBy(() -> paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("0.01")))
                 .isInstanceOf(BizException.class)
                 .extracting(ex -> ((BizException) ex).getCode())
                 .isEqualTo(ErrorCode.PAYMENT_AMOUNT_MISMATCH.getCode());
@@ -53,8 +51,7 @@ class PaymentChannelPaidTest {
     void returnsDuplicatedWhenAlreadyPaid() {
         when(persistService.requireByPaymentNo("PAY-1")).thenReturn(payment("PAID"));
 
-        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1",
-                new BigDecimal("399.00"));
+        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("399.00"));
 
         assertThat(ack.duplicated()).isTrue();
         verify(eventPublisher, never()).publish(anyString(), any());
@@ -64,10 +61,10 @@ class PaymentChannelPaidTest {
     void publishesEventOnlyWhenStateActuallyChanges() {
         PaymentEntity waiting = payment("WAIT_PAY");
         when(persistService.requireByPaymentNo("PAY-1")).thenReturn(waiting);
-        when(persistService.markPaidIfWaiting(anyString(), any(), anyString(), anyString())).thenReturn(true);
+        when(persistService.markPaidIfWaiting(anyString(), any(), anyString(), anyString()))
+                .thenReturn(true);
 
-        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1",
-                new BigDecimal("399"));
+        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("399"));
 
         assertThat(ack.duplicated()).isFalse();
         assertThat(ack.status()).isEqualTo("PAID");
@@ -79,10 +76,10 @@ class PaymentChannelPaidTest {
         when(persistService.requireByPaymentNo("PAY-1"))
                 .thenReturn(payment("WAIT_PAY"))
                 .thenReturn(payment("PAID"));
-        when(persistService.markPaidIfWaiting(anyString(), any(), anyString(), anyString())).thenReturn(false);
+        when(persistService.markPaidIfWaiting(anyString(), any(), anyString(), anyString()))
+                .thenReturn(false);
 
-        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1",
-                new BigDecimal("399"));
+        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("399"));
 
         assertThat(ack.duplicated()).isTrue();
         verify(eventPublisher, never()).publish(anyString(), any());
@@ -92,8 +89,7 @@ class PaymentChannelPaidTest {
     void rejectsClosedPayment() {
         when(persistService.requireByPaymentNo("PAY-1")).thenReturn(payment("CLOSED"));
 
-        assertThatThrownBy(() -> paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1",
-                new BigDecimal("399")))
+        assertThatThrownBy(() -> paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("399")))
                 .isInstanceOf(BizException.class)
                 .extracting(ex -> ((BizException) ex).getCode())
                 .isEqualTo(ErrorCode.PAYMENT_STATUS_INVALID.getCode());

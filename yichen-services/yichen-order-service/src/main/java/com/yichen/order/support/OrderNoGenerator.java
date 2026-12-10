@@ -12,8 +12,7 @@ public final class OrderNoGenerator {
 
     private static final DateTimeFormatter FORMATTER = DateTimeFormatter.ofPattern("yyyyMMddHHmmss");
 
-    private OrderNoGenerator() {
-    }
+    private OrderNoGenerator() {}
 
     public static String next() {
         return "OD" + FORMATTER.format(LocalDateTime.now())

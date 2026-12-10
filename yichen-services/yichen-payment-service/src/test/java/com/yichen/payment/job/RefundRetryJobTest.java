@@ -1,13 +1,5 @@
 package com.yichen.payment.job;
 
-import com.yichen.payment.entity.RefundEntity;
-import com.yichen.payment.service.RefundPersistService;
-import com.yichen.payment.service.RefundService;
-import org.junit.jupiter.api.Test;
-
-import java.math.BigDecimal;
-import java.util.List;
-
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doThrow;
@@ -16,6 +8,13 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import com.yichen.payment.entity.RefundEntity;
+import com.yichen.payment.service.RefundPersistService;
+import com.yichen.payment.service.RefundService;
+import java.math.BigDecimal;
+import java.util.List;
+import org.junit.jupiter.api.Test;
 
 /**
  * 退款重试任务：没单子就不调用；单笔失败不能拖垮整批。
@@ -47,8 +46,7 @@ class RefundRetryJobTest {
 
     @Test
     void continuesBatchWhenOneRefundFails() {
-        when(persistService.findRetryable(anyInt(), anyInt()))
-                .thenReturn(List.of(refund("REF-1"), refund("REF-2")));
+        when(persistService.findRetryable(anyInt(), anyInt())).thenReturn(List.of(refund("REF-1"), refund("REF-2")));
         doThrow(new IllegalStateException("渠道仍失败")).when(refundService).execute("REF-1");
 
         job.retryPendingRefunds();

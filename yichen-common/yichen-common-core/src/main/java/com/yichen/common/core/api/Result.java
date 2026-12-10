@@ -11,8 +11,12 @@ import org.slf4j.MDC;
 public record Result<T>(int code, String message, T data, String traceId, long timestamp) {
 
     public static <T> Result<T> ok(T data) {
-        return new Result<>(ErrorCode.SUCCESS.getCode(), ErrorCode.SUCCESS.getMessage(),
-                data, currentTraceId(), System.currentTimeMillis());
+        return new Result<>(
+                ErrorCode.SUCCESS.getCode(),
+                ErrorCode.SUCCESS.getMessage(),
+                data,
+                currentTraceId(),
+                System.currentTimeMillis());
     }
 
     public static Result<Void> ok() {

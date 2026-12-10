@@ -8,7 +8,6 @@ package com.yichen.common.core.enums;
  * 1xxx~5xxx  业务错误码，按服务号段划分，便于日志检索与前端分支处理
  */
 public enum ErrorCode {
-
     SUCCESS(200, "成功"),
 
     BAD_REQUEST(400, "请求参数不合法"),

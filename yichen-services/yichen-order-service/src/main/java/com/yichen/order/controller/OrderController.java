@@ -32,9 +32,9 @@ public class OrderController {
 
     @Operation(summary = "下单（建议携带 X-Idempotency-Key 防重复提交）")
     @PostMapping
-    public Result<OrderResponse> create(@Valid @RequestBody CreateOrderRequest request,
-                                        @RequestHeader(value = CommonConstants.HEADER_IDEMPOTENCY_KEY,
-                                                required = false) String idempotencyKey) {
+    public Result<OrderResponse> create(
+            @Valid @RequestBody CreateOrderRequest request,
+            @RequestHeader(value = CommonConstants.HEADER_IDEMPOTENCY_KEY, required = false) String idempotencyKey) {
         return Result.ok(orderService.create(request, idempotencyKey));
     }
 
@@ -52,8 +52,8 @@ public class OrderController {
 
     @Operation(summary = "我的订单")
     @GetMapping
-    public Result<PageResult<OrderResponse>> myOrders(@RequestParam(defaultValue = "1") Integer pageNum,
-                                                      @RequestParam(defaultValue = "10") Integer pageSize) {
+    public Result<PageResult<OrderResponse>> myOrders(
+            @RequestParam(defaultValue = "1") Integer pageNum, @RequestParam(defaultValue = "10") Integer pageSize) {
         return Result.ok(orderService.myOrders(PageQuery.of(pageNum, pageSize)));
     }
 }

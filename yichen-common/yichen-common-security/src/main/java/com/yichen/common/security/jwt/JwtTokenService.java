@@ -3,6 +3,11 @@ package com.yichen.common.security.jwt;
 import com.nimbusds.jose.jwk.source.ImmutableSecret;
 import com.yichen.common.core.context.LoginUser;
 import com.yichen.common.security.config.JwtProperties;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.SecretKeySpec;
 import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
 import org.springframework.security.oauth2.jwt.JwsHeader;
 import org.springframework.security.oauth2.jwt.Jwt;
@@ -13,12 +18,6 @@ import org.springframework.security.oauth2.jwt.JwtEncoderParameters;
 import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.jwt.NimbusJwtEncoder;
-
-import javax.crypto.SecretKey;
-import javax.crypto.spec.SecretKeySpec;
-import java.time.Instant;
-import java.util.List;
-import java.util.UUID;
 
 /**
  * JWT 签发/解析的唯一入口。网关、认证服务、业务服务统一使用，保证算法与 claims 结构一致。

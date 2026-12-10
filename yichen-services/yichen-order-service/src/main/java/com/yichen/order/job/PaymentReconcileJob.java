@@ -7,14 +7,13 @@ import com.yichen.common.core.api.Result;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.mapper.OrderMapper;
 import com.yichen.order.service.OrderPersistService;
+import java.time.LocalDateTime;
+import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-
-import java.time.LocalDateTime;
-import java.util.List;
 
 /**
  * 支付结果对账补偿。
@@ -26,7 +25,10 @@ import java.util.List;
  * <p>只做补偿、不做关单：超时未支付是否关单涉及库存释放策略，留给业务确认后单独实现。
  */
 @Component
-@ConditionalOnProperty(prefix = "yichen.reconcile.payment", name = "enabled", havingValue = "true",
+@ConditionalOnProperty(
+        prefix = "yichen.reconcile.payment",
+        name = "enabled",
+        havingValue = "true",
         matchIfMissing = true)
 public class PaymentReconcileJob {
 
@@ -38,14 +40,15 @@ public class PaymentReconcileJob {
     private final OrderPersistService persistService;
     private final PaymentClient paymentClient;
 
-    public PaymentReconcileJob(OrderMapper orderMapper, OrderPersistService persistService,
-                               PaymentClient paymentClient) {
+    public PaymentReconcileJob(
+            OrderMapper orderMapper, OrderPersistService persistService, PaymentClient paymentClient) {
         this.orderMapper = orderMapper;
         this.persistService = persistService;
         this.paymentClient = paymentClient;
     }
 
-    @Scheduled(initialDelayString = "${yichen.reconcile.payment.initial-delay:30s}",
+    @Scheduled(
+            initialDelayString = "${yichen.reconcile.payment.initial-delay:30s}",
             fixedDelayString = "${yichen.reconcile.payment.interval:60s}")
     public void reconcilePaymentStatus() {
         List<OrderEntity> candidates = orderMapper.selectList(new LambdaQueryWrapper<OrderEntity>()
@@ -67,8 +70,7 @@ public class PaymentReconcileJob {
                 }
                 if (persistService.markPaid(order.getOrderNo(), payment.paymentNo())) {
                     fixed++;
-                    log.warn("对账补偿：支付成功事件缺失，订单状态已补齐 orderNo={} paymentNo={}",
-                            order.getOrderNo(), payment.paymentNo());
+                    log.warn("对账补偿：支付成功事件缺失，订单状态已补齐 orderNo={} paymentNo={}", order.getOrderNo(), payment.paymentNo());
                 }
             } catch (RuntimeException ex) {
                 // 单笔失败不影响整批，下一轮还会捞到

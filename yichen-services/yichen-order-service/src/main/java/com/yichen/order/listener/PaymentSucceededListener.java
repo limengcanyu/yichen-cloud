@@ -14,12 +14,11 @@ import com.yichen.common.mq.event.EventEnvelope;
 import com.yichen.common.mq.event.KafkaTopics;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.service.OrderPersistService;
+import java.time.Duration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.stereotype.Component;
-
-import java.time.Duration;
 
 /**
  * 支付成功事件消费者。
@@ -36,8 +35,11 @@ public class PaymentSucceededListener {
     private final OrderPersistService persistService;
     private final RefundClient refundClient;
 
-    public PaymentSucceededListener(EventEnvelopeCodec codec, RedisCacheHelper cacheHelper,
-                                    OrderPersistService persistService, RefundClient refundClient) {
+    public PaymentSucceededListener(
+            EventEnvelopeCodec codec,
+            RedisCacheHelper cacheHelper,
+            OrderPersistService persistService,
+            RefundClient refundClient) {
         this.codec = codec;
         this.cacheHelper = cacheHelper;
         this.persistService = persistService;
@@ -63,8 +65,12 @@ public class PaymentSucceededListener {
                 // 用户付了钱、订单却已经被超时关单：库存已回补，只能把钱退回去
                 createRefund(envelope.eventId(), payload);
             } else {
-                log.error("支付事件无法推进订单，已确认消费 eventId={} orderNo={} code={} message={}",
-                        envelope.eventId(), payload.orderNo(), ex.getCode(), ex.getMessage());
+                log.error(
+                        "支付事件无法推进订单，已确认消费 eventId={} orderNo={} code={} message={}",
+                        envelope.eventId(),
+                        payload.orderNo(),
+                        ex.getCode(),
+                        ex.getMessage());
             }
             cacheHelper.markIfAbsent(consumedKey, CONSUMED_TTL);
             return;
@@ -80,19 +86,32 @@ public class PaymentSucceededListener {
      */
     private void createRefund(String eventId, PaymentSucceededPayload payload) {
         try {
-            Result<RefundInfoDTO> result = refundClient.create(new RefundCreateRequest(payload.orderNo(),
-                    payload.paymentNo(), payload.amount(), "订单已关闭但支付成功，自动退款"));
+            Result<RefundInfoDTO> result = refundClient.create(new RefundCreateRequest(
+                    payload.orderNo(), payload.paymentNo(), payload.amount(), "订单已关闭但支付成功，自动退款"));
             RefundInfoDTO refund = result == null ? null : result.data();
             if (refund == null) {
-                log.error("退款建单返回空，需要人工处理 eventId={} orderNo={} paymentNo={} amount={}",
-                        eventId, payload.orderNo(), payload.paymentNo(), payload.amount());
+                log.error(
+                        "退款建单返回空，需要人工处理 eventId={} orderNo={} paymentNo={} amount={}",
+                        eventId,
+                        payload.orderNo(),
+                        payload.paymentNo(),
+                        payload.amount());
                 return;
             }
-            log.warn("订单已关闭但收到支付成功，已建退款单 eventId={} orderNo={} refundNo={} status={}",
-                    eventId, payload.orderNo(), refund.refundNo(), refund.status());
+            log.warn(
+                    "订单已关闭但收到支付成功，已建退款单 eventId={} orderNo={} refundNo={} status={}",
+                    eventId,
+                    payload.orderNo(),
+                    refund.refundNo(),
+                    refund.status());
         } catch (RuntimeException refundEx) {
-            log.error("退款建单失败，需要人工处理 eventId={} orderNo={} paymentNo={} amount={}",
-                    eventId, payload.orderNo(), payload.paymentNo(), payload.amount(), refundEx);
+            log.error(
+                    "退款建单失败，需要人工处理 eventId={} orderNo={} paymentNo={} amount={}",
+                    eventId,
+                    payload.orderNo(),
+                    payload.paymentNo(),
+                    payload.amount(),
+                    refundEx);
         }
     }
 

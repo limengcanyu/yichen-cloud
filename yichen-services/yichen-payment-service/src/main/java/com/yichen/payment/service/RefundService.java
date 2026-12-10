@@ -6,15 +6,14 @@ import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.entity.RefundEntity;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.dao.DuplicateKeyException;
-import org.springframework.stereotype.Service;
-
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.UUID;
 import java.util.concurrent.locks.LockSupport;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.stereotype.Service;
 
 /**
  * 退款。典型触发场景：订单已超时关闭，用户却支付成功了——钱在支付侧、货已经回补，
@@ -37,8 +36,10 @@ public class RefundService {
     private final PaymentPersistService paymentPersistService;
     private final RefundGateway refundGateway;
 
-    public RefundService(RefundPersistService persistService, PaymentPersistService paymentPersistService,
-                         RefundGateway refundGateway) {
+    public RefundService(
+            RefundPersistService persistService,
+            PaymentPersistService paymentPersistService,
+            RefundGateway refundGateway) {
         this.persistService = persistService;
         this.paymentPersistService = paymentPersistService;
         this.refundGateway = refundGateway;
@@ -58,7 +59,8 @@ public class RefundService {
         }
 
         RefundEntity refund = new RefundEntity();
-        refund.setRefundNo("REF" + UUID.randomUUID().toString().replace("-", "").substring(0, 20).toUpperCase());
+        refund.setRefundNo("REF"
+                + UUID.randomUUID().toString().replace("-", "").substring(0, 20).toUpperCase());
         refund.setOrderNo(request.orderNo());
         refund.setPaymentNo(request.paymentNo());
         refund.setAmount(request.amount());
@@ -68,8 +70,11 @@ public class RefundService {
 
         RefundEntity saved = createWithRetry(refund);
         if (saved.getRefundNo().equals(refund.getRefundNo())) {
-            log.info("退款单创建成功 refundNo={} orderNo={} amount={}", saved.getRefundNo(),
-                    saved.getOrderNo(), saved.getAmount());
+            log.info(
+                    "退款单创建成功 refundNo={} orderNo={} amount={}",
+                    saved.getRefundNo(),
+                    saved.getOrderNo(),
+                    saved.getAmount());
         } else {
             log.info("退款单已存在，复用 refundNo={} orderNo={}", saved.getRefundNo(), saved.getOrderNo());
         }
@@ -134,9 +139,15 @@ public class RefundService {
     }
 
     private RefundInfoDTO toDto(RefundEntity refund) {
-        return new RefundInfoDTO(refund.getRefundNo(), refund.getOrderNo(), refund.getPaymentNo(),
-                refund.getAmount(), refund.getStatus(), refund.getAttempts(),
-                refund.getRefundTime() == null ? null
+        return new RefundInfoDTO(
+                refund.getRefundNo(),
+                refund.getOrderNo(),
+                refund.getPaymentNo(),
+                refund.getAmount(),
+                refund.getStatus(),
+                refund.getAttempts(),
+                refund.getRefundTime() == null
+                        ? null
                         : refund.getRefundTime().atZone(ZoneId.systemDefault()).toInstant());
     }
 }

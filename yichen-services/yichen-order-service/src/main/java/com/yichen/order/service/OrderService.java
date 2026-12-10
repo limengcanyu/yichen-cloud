@@ -34,16 +34,15 @@ import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.entity.OrderItemEntity;
 import com.yichen.order.mapper.OrderMapper;
 import com.yichen.order.support.OrderNoGenerator;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Service;
-
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
 
 /**
  * 下单编排。一致性问题用"扣库存 -> 落单 -> 建支付单"的正向流程 + 失败补偿（回滚库存）解决，
@@ -69,10 +68,16 @@ public class OrderService {
     private final DomainEventPublisher eventPublisher;
     private final RedisCacheHelper cacheHelper;
 
-    public OrderService(OrderMapper orderMapper, OrderPersistService persistService,
-                        OrderStockReleaseService stockReleaseService, ProductClient productClient,
-                        InventoryClient inventoryClient, PaymentClient paymentClient, RefundClient refundClient,
-                        DomainEventPublisher eventPublisher, RedisCacheHelper cacheHelper) {
+    public OrderService(
+            OrderMapper orderMapper,
+            OrderPersistService persistService,
+            OrderStockReleaseService stockReleaseService,
+            ProductClient productClient,
+            InventoryClient inventoryClient,
+            PaymentClient paymentClient,
+            RefundClient refundClient,
+            DomainEventPublisher eventPublisher,
+            RedisCacheHelper cacheHelper) {
         this.orderMapper = orderMapper;
         this.persistService = persistService;
         this.stockReleaseService = stockReleaseService;
@@ -96,8 +101,8 @@ public class OrderService {
             BigDecimal totalAmount = BigDecimal.ZERO;
 
             for (OrderItemRequest itemRequest : mergedItems) {
-                ProductDTO product = unwrap(productClient.getProduct(itemRequest.productId()),
-                        ErrorCode.PRODUCT_NOT_FOUND);
+                ProductDTO product =
+                        unwrap(productClient.getProduct(itemRequest.productId()), ErrorCode.PRODUCT_NOT_FOUND);
                 if (product == null) {
                     throw new BizException(ErrorCode.PRODUCT_NOT_FOUND);
                 }
@@ -112,8 +117,7 @@ public class OrderService {
                 item.setQuantity(itemRequest.quantity());
                 items.add(item);
 
-                totalAmount = totalAmount.add(product.price()
-                        .multiply(BigDecimal.valueOf(itemRequest.quantity())));
+                totalAmount = totalAmount.add(product.price().multiply(BigDecimal.valueOf(itemRequest.quantity())));
                 inventoryItems.add(new InventoryItemRequest(product.id(), itemRequest.quantity()));
             }
 
@@ -130,8 +134,14 @@ public class OrderService {
 
                 publishOrderCreated(orderNo, userId, totalAmount, items);
                 log.info("下单成功 orderNo={} userId={} amount={}", orderNo, userId, totalAmount);
-                return new OrderResponse(orderNo, STATUS_PENDING_PAYMENT, totalAmount, payment.paymentNo(),
-                        order.getCreateTime(), toItemResponses(items), null);
+                return new OrderResponse(
+                        orderNo,
+                        STATUS_PENDING_PAYMENT,
+                        totalAmount,
+                        payment.paymentNo(),
+                        order.getCreateTime(),
+                        toItemResponses(items),
+                        null);
             } catch (RuntimeException ex) {
                 // 库存已扣但后续步骤失败：立即回滚库存，避免"少卖"。
                 // 回滚本身也要兜住异常，否则下游再抖一下会把真正的失败原因盖掉
@@ -184,20 +194,21 @@ public class OrderService {
 
     public PageResult<OrderResponse> myOrders(PageQuery query) {
         Long userId = UserContext.requireUserId();
-        Page<OrderEntity> page = orderMapper.selectPage(new Page<>(query.pageNum(), query.pageSize()),
+        Page<OrderEntity> page = orderMapper.selectPage(
+                new Page<>(query.pageNum(), query.pageSize()),
                 new LambdaQueryWrapper<OrderEntity>()
                         .eq(OrderEntity::getUserId, userId)
                         .orderByDesc(OrderEntity::getId));
         // 列表刻意不查退款：每单一次远程调用会让"我的订单"随页大小线性变慢，
         // 需要看退款进度的场景是用户点开某一单，走详情接口
-        return PageConverter.toPageResult(page, order ->
-                toResponse(order, persistService.itemsOf(order.getOrderNo()), null));
+        return PageConverter.toPageResult(
+                page, order -> toResponse(order, persistService.itemsOf(order.getOrderNo()), null));
     }
 
     private void publishOrderCreated(String orderNo, Long userId, BigDecimal totalAmount, List<OrderItemEntity> items) {
         List<OrderItemPayload> payloads = items.stream()
-                .map(item -> new OrderItemPayload(item.getProductId(), item.getProductName(),
-                        item.getQuantity(), item.getPrice()))
+                .map(item -> new OrderItemPayload(
+                        item.getProductId(), item.getProductName(), item.getQuantity(), item.getPrice()))
                 .toList();
         OrderCreatedPayload payload = new OrderCreatedPayload(orderNo, userId, totalAmount, payloads);
         try {
@@ -221,8 +232,7 @@ public class OrderService {
         List<OrderItemRequest> result = new ArrayList<>(merged.size());
         merged.forEach((productId, quantity) -> {
             if (quantity > MAX_ITEM_QUANTITY) {
-                throw new BizException(ErrorCode.BAD_REQUEST,
-                        "单个商品最多购买 " + MAX_ITEM_QUANTITY + " 件");
+                throw new BizException(ErrorCode.BAD_REQUEST, "单个商品最多购买 " + MAX_ITEM_QUANTITY + " 件");
             }
             result.add(new OrderItemRequest(productId, quantity));
         });
@@ -264,10 +274,16 @@ public class OrderService {
     }
 
     private OrderResponse toResponse(OrderEntity order, List<OrderItemEntity> items, RefundInfoDTO refund) {
-        return new OrderResponse(order.getOrderNo(), order.getStatus(), order.getTotalAmount(),
-                order.getPaymentNo(), order.getCreateTime(),
-                items.stream().map(item -> new OrderItemResponse(item.getProductId(), item.getProductName(),
-                        item.getPrice(), item.getQuantity())).toList(),
+        return new OrderResponse(
+                order.getOrderNo(),
+                order.getStatus(),
+                order.getTotalAmount(),
+                order.getPaymentNo(),
+                order.getCreateTime(),
+                items.stream()
+                        .map(item -> new OrderItemResponse(
+                                item.getProductId(), item.getProductName(), item.getPrice(), item.getQuantity()))
+                        .toList(),
                 refund);
     }
 
@@ -290,7 +306,9 @@ public class OrderService {
     }
 
     private List<OrderItemResponse> toItemResponses(List<OrderItemEntity> items) {
-        return items.stream().map(item -> new OrderItemResponse(item.getProductId(), item.getProductName(),
-                item.getPrice(), item.getQuantity())).toList();
+        return items.stream()
+                .map(item -> new OrderItemResponse(
+                        item.getProductId(), item.getProductName(), item.getPrice(), item.getQuantity()))
+                .toList();
     }
 }

@@ -1,5 +1,13 @@
 package com.yichen.order.service;
 
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
 import com.yichen.api.client.InventoryClient;
 import com.yichen.api.client.PaymentClient;
 import com.yichen.api.client.ProductClient;
@@ -13,22 +21,12 @@ import com.yichen.common.mq.publisher.DomainEventPublisher;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.entity.OrderItemEntity;
 import com.yichen.order.mapper.OrderMapper;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.List;
-
-import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 
 /**
  * 订单详情里的退款视图：已关闭的订单才去问支付服务，问不到一律降级，
@@ -45,8 +43,16 @@ class OrderServiceRefundViewTest {
     private final RefundClient refundClient = mock(RefundClient.class);
     private final DomainEventPublisher eventPublisher = mock(DomainEventPublisher.class);
     private final RedisCacheHelper cacheHelper = mock(RedisCacheHelper.class);
-    private final OrderService orderService = new OrderService(orderMapper, persistService, stockReleaseService,
-            productClient, inventoryClient, paymentClient, refundClient, eventPublisher, cacheHelper);
+    private final OrderService orderService = new OrderService(
+            orderMapper,
+            persistService,
+            stockReleaseService,
+            productClient,
+            inventoryClient,
+            paymentClient,
+            refundClient,
+            eventPublisher,
+            cacheHelper);
 
     @BeforeEach
     void setUp() {
@@ -62,8 +68,8 @@ class OrderServiceRefundViewTest {
     void should_expose_refund_on_cancelled_order() {
         when(persistService.requireByOrderNo("OD1")).thenReturn(order("OD1", "CANCELLED"));
         when(persistService.itemsOf("OD1")).thenReturn(items());
-        when(refundClient.getByOrderNo("OD1")).thenReturn(Result.ok(
-                new RefundInfoDTO("REF1", "OD1", "PAY1", BigDecimal.TEN, "REFUNDING", 1, null)));
+        when(refundClient.getByOrderNo("OD1"))
+                .thenReturn(Result.ok(new RefundInfoDTO("REF1", "OD1", "PAY1", BigDecimal.TEN, "REFUNDING", 1, null)));
 
         var response = orderService.detail("OD1");
 
@@ -78,8 +84,9 @@ class OrderServiceRefundViewTest {
         Instant refundTime = Instant.parse("2026-12-09T02:00:00Z");
         when(persistService.requireByOrderNo("OD2")).thenReturn(order("OD2", "CANCELLED"));
         when(persistService.itemsOf("OD2")).thenReturn(items());
-        when(refundClient.getByOrderNo("OD2")).thenReturn(Result.ok(
-                new RefundInfoDTO("REF2", "OD2", "PAY2", BigDecimal.TEN, "REFUNDED", 1, refundTime)));
+        when(refundClient.getByOrderNo("OD2"))
+                .thenReturn(
+                        Result.ok(new RefundInfoDTO("REF2", "OD2", "PAY2", BigDecimal.TEN, "REFUNDED", 1, refundTime)));
 
         var response = orderService.detail("OD2");
 
@@ -117,8 +124,7 @@ class OrderServiceRefundViewTest {
     void should_degrade_when_refund_service_unavailable() {
         when(persistService.requireByOrderNo("OD4")).thenReturn(order("OD4", "CANCELLED"));
         when(persistService.itemsOf("OD4")).thenReturn(items());
-        when(refundClient.getByOrderNo("OD4"))
-                .thenThrow(new RuntimeException("feign: refund service unavailable"));
+        when(refundClient.getByOrderNo("OD4")).thenThrow(new RuntimeException("feign: refund service unavailable"));
 
         var response = orderService.detail("OD4");
 

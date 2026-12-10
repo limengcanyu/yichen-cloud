@@ -1,9 +1,8 @@
 package com.yichen.common.security.config;
 
-import org.springframework.boot.context.properties.ConfigurationProperties;
-
 import java.time.Duration;
 import java.util.Base64;
+import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
  * JWT 配置。secret 必须是 Base64 编码的 32 字节以上密钥（HS256 要求 >= 256 bit）。

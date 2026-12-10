@@ -1,14 +1,13 @@
 package com.yichen.payment.channel;
 
 import com.yichen.common.core.api.Result;
+import java.math.BigDecimal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-
-import java.math.BigDecimal;
 
 /**
  * 只为演示"渠道侧状态"而存在的内部接口（真实项目没有它）：
@@ -26,8 +25,8 @@ public class MockChannelController {
     }
 
     @PostMapping("/trades/{paymentNo}")
-    public Result<ChannelTradeResult> confirmPaid(@PathVariable("paymentNo") String paymentNo,
-                                                 @RequestParam("amount") BigDecimal amount) {
+    public Result<ChannelTradeResult> confirmPaid(
+            @PathVariable("paymentNo") String paymentNo, @RequestParam("amount") BigDecimal amount) {
         return Result.ok(gateway.confirmPaid(paymentNo, amount));
     }
 

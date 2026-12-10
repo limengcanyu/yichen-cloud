@@ -5,5 +5,4 @@ import com.yichen.user.entity.UserEntity;
 import org.apache.ibatis.annotations.Mapper;
 
 @Mapper
-public interface UserMapper extends BaseMapper<UserEntity> {
-}
+public interface UserMapper extends BaseMapper<UserEntity> {}

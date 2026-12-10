@@ -2,9 +2,6 @@ package com.yichen.payment.callback;
 
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
-
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
@@ -12,6 +9,8 @@ import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.HexFormat;
 import java.util.Locale;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * 回调验签。渠道与商户约定：把"渠道 + 支付单号 + 渠道流水号 + 金额 + 状态 + 时间戳 + nonce"
@@ -24,8 +23,7 @@ public final class PaymentCallbackSigner {
 
     private static final String ALGORITHM = "HmacSHA256";
 
-    private PaymentCallbackSigner() {
-    }
+    private PaymentCallbackSigner() {}
 
     public static String canonical(String channel, PaymentCallbackRequest request) {
         return channel + "\n"
@@ -51,8 +49,8 @@ public final class PaymentCallbackSigner {
     /**
      * 验签 + 时间戳校验。失败一律抛 5006，调用方（渠道）无法据此试探出"是签名错还是时间戳过期"。
      */
-    public static void verify(String channel, PaymentCallbackRequest request, String signature,
-                              String secret, Duration maxSkew) {
+    public static void verify(
+            String channel, PaymentCallbackRequest request, String signature, String secret, Duration maxSkew) {
         if (signature == null || signature.isBlank()) {
             throw PaymentCallbackErrors.invalid("缺少签名");
         }
@@ -64,7 +62,8 @@ public final class PaymentCallbackSigner {
             throw PaymentCallbackErrors.invalid("回调时间戳超出允许窗口");
         }
         String expected = sign(channel, request, secret);
-        if (!MessageDigest.isEqual(expected.getBytes(StandardCharsets.UTF_8),
+        if (!MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
                 signature.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.UTF_8))) {
             throw PaymentCallbackErrors.invalid("回调签名校验失败");
         }

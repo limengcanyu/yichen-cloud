@@ -6,11 +6,10 @@ import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.mapper.PaymentMapper;
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
 import java.time.LocalDateTime;
 import java.util.List;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 支付单持久化。只有短事务，事件发布放在事务外（见 {@code PaymentService#mockPay}），
@@ -49,15 +48,16 @@ public class PaymentPersistService {
      * 返回受影响行数，0 表示已被其它回调处理过，调用方据此决定是否发事件（保证事件只发一次）。
      */
     @Transactional(rollbackFor = Exception.class)
-    public boolean markPaidIfWaiting(String paymentNo, LocalDateTime payTime, String channel,
-                                     String channelTradeNo) {
-        int rows = paymentMapper.update(null, new LambdaUpdateWrapper<PaymentEntity>()
-                .eq(PaymentEntity::getPaymentNo, paymentNo)
-                .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
-                .set(PaymentEntity::getStatus, STATUS_PAID)
-                .set(PaymentEntity::getPayTime, payTime)
-                .set(PaymentEntity::getChannel, channel)
-                .set(PaymentEntity::getChannelTradeNo, channelTradeNo));
+    public boolean markPaidIfWaiting(String paymentNo, LocalDateTime payTime, String channel, String channelTradeNo) {
+        int rows = paymentMapper.update(
+                null,
+                new LambdaUpdateWrapper<PaymentEntity>()
+                        .eq(PaymentEntity::getPaymentNo, paymentNo)
+                        .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
+                        .set(PaymentEntity::getStatus, STATUS_PAID)
+                        .set(PaymentEntity::getPayTime, payTime)
+                        .set(PaymentEntity::getChannel, channel)
+                        .set(PaymentEntity::getChannelTradeNo, channelTradeNo));
         return rows > 0;
     }
 
@@ -75,8 +75,8 @@ public class PaymentPersistService {
     }
 
     public PaymentEntity requireByPaymentNo(String paymentNo) {
-        PaymentEntity payment = paymentMapper.selectOne(new LambdaQueryWrapper<PaymentEntity>()
-                .eq(PaymentEntity::getPaymentNo, paymentNo));
+        PaymentEntity payment = paymentMapper.selectOne(
+                new LambdaQueryWrapper<PaymentEntity>().eq(PaymentEntity::getPaymentNo, paymentNo));
         if (payment == null) {
             throw new BizException(ErrorCode.PAYMENT_NOT_FOUND);
         }

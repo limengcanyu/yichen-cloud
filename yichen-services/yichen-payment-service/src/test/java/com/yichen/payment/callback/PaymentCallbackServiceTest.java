@@ -1,17 +1,5 @@
 package com.yichen.payment.callback;
 
-import com.yichen.common.cache.RedisCacheHelper;
-import com.yichen.common.core.enums.ErrorCode;
-import com.yichen.common.core.exception.BizException;
-import com.yichen.payment.service.PaymentService;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-
-import java.math.BigDecimal;
-import java.time.Duration;
-import java.util.LinkedHashMap;
-import java.util.Map;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -21,6 +9,17 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import com.yichen.common.cache.RedisCacheHelper;
+import com.yichen.common.core.enums.ErrorCode;
+import com.yichen.common.core.exception.BizException;
+import com.yichen.payment.service.PaymentService;
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 
 /**
  * 回调处理顺序：验签 → 过滤非成功 → nonce 去重 → 推进支付单。
@@ -49,8 +48,8 @@ class PaymentCallbackServiceTest {
     }
 
     private PaymentCallbackRequest request(String status) {
-        return new PaymentCallbackRequest("PAY-1", "TRADE-1", new BigDecimal("399.00"), status,
-                System.currentTimeMillis(), "nonce-1");
+        return new PaymentCallbackRequest(
+                "PAY-1", "TRADE-1", new BigDecimal("399.00"), status, System.currentTimeMillis(), "nonce-1");
     }
 
     private String sign(PaymentCallbackRequest request) {

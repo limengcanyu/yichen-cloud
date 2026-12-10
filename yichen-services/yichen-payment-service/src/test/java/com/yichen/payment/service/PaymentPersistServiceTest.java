@@ -1,22 +1,21 @@
 package com.yichen.payment.service;
 
-import com.baomidou.mybatisplus.core.MybatisConfiguration;
-import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
-import com.yichen.payment.entity.PaymentEntity;
-import com.yichen.payment.mapper.PaymentMapper;
-import org.apache.ibatis.builder.MapperBuilderAssistant;
-import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
-import org.springframework.dao.DuplicateKeyException;
-
-import java.math.BigDecimal;
-import java.time.LocalDateTime;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+
+import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.yichen.payment.entity.PaymentEntity;
+import com.yichen.payment.mapper.PaymentMapper;
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.dao.DuplicateKeyException;
 
 /**
  * 支付单幂等：复用未支付单、并发建单靠唯一索引兜底、回调条件更新只生效一次。
@@ -55,14 +54,16 @@ class PaymentPersistServiceTest {
     void should_report_changed_when_waiting_payment_updated() {
         when(paymentMapper.update(any(), any())).thenReturn(1);
 
-        assertThat(persistService.markPaidIfWaiting("PAY1", LocalDateTime.now(), "mock", "TRADE-1")).isTrue();
+        assertThat(persistService.markPaidIfWaiting("PAY1", LocalDateTime.now(), "mock", "TRADE-1"))
+                .isTrue();
     }
 
     @Test
     void should_report_unchanged_when_payment_already_paid() {
         when(paymentMapper.update(any(), any())).thenReturn(0);
 
-        assertThat(persistService.markPaidIfWaiting("PAY1", LocalDateTime.now(), "mock", "TRADE-1")).isFalse();
+        assertThat(persistService.markPaidIfWaiting("PAY1", LocalDateTime.now(), "mock", "TRADE-1"))
+                .isFalse();
     }
 
     private PaymentEntity payment(String paymentNo, String orderNo, String status) {

@@ -8,6 +8,5 @@ public final class KafkaTopics {
     public static final String ORDER_CREATED = "yichen-order-created";
     public static final String PAYMENT_SUCCEEDED = "yichen-payment-succeeded";
 
-    private KafkaTopics() {
-    }
+    private KafkaTopics() {}
 }

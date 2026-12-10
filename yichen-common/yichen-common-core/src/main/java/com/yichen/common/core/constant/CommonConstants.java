@@ -24,6 +24,5 @@ public final class CommonConstants {
     /** 访问令牌吊销标记前缀，网关与认证服务必须共用同一个值 */
     public static final String REDIS_KEY_ACCESS_TOKEN_REVOKED = "yichen:auth:revoked:";
 
-    private CommonConstants() {
-    }
+    private CommonConstants() {}
 }

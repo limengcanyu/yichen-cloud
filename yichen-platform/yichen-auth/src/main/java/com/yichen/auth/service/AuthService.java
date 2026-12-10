@@ -13,15 +13,14 @@ import com.yichen.common.core.context.UserContext;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.common.security.jwt.JwtTokenService;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.security.oauth2.jwt.Jwt;
-import org.springframework.stereotype.Service;
-
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.stereotype.Service;
 
 /**
  * 认证核心流程。
@@ -75,8 +74,7 @@ public class AuthService {
      */
     public TokenResponse refresh(String refreshToken) {
         Optional<LoginUser> cached = cacheHelper.get(CacheKeys.refreshToken(refreshToken), LoginUser.class);
-        LoginUser loginUser = cached.orElseThrow(
-                () -> new BizException(ErrorCode.UNAUTHORIZED, "刷新令牌无效或已过期，请重新登录"));
+        LoginUser loginUser = cached.orElseThrow(() -> new BizException(ErrorCode.UNAUTHORIZED, "刷新令牌无效或已过期，请重新登录"));
         cacheHelper.delete(CacheKeys.refreshToken(refreshToken));
         return issueToken(loginUser);
     }
@@ -123,7 +121,9 @@ public class AuthService {
     private TokenResponse issueToken(LoginUser loginUser) {
         String accessToken = jwtTokenService.issueAccessToken(loginUser);
         String refreshToken = UUID.randomUUID().toString().replace("-", "");
-        cacheHelper.set(CacheKeys.refreshToken(refreshToken), loginUser,
+        cacheHelper.set(
+                CacheKeys.refreshToken(refreshToken),
+                loginUser,
                 Duration.ofSeconds(jwtTokenService.refreshTokenTtlSeconds()));
         return new TokenResponse(accessToken, refreshToken, TOKEN_TYPE, jwtTokenService.accessTokenTtlSeconds());
     }

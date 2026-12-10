@@ -1,8 +1,8 @@
 package com.yichen.payment.controller;
 
+import com.yichen.common.core.api.Result;
 import com.yichen.payment.dto.PaymentResponse;
 import com.yichen.payment.service.PaymentService;
-import com.yichen.common.core.api.Result;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import org.springframework.web.bind.annotation.GetMapping;

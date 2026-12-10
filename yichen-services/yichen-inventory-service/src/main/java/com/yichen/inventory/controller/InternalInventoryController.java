@@ -7,7 +7,6 @@ import com.yichen.inventory.dto.InventoryFlowResponse;
 import com.yichen.inventory.dto.InventoryResponse;
 import com.yichen.inventory.service.InventoryService;
 import jakarta.validation.Valid;
-
 import java.util.List;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;

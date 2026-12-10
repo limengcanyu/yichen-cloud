@@ -10,7 +10,10 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 
-@FeignClient(name = "yichen-payment-service", path = "/internal/payments", contextId = "paymentClient",
+@FeignClient(
+        name = "yichen-payment-service",
+        path = "/internal/payments",
+        contextId = "paymentClient",
         fallbackFactory = PaymentClientFallbackFactory.class)
 public interface PaymentClient {
 

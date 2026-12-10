@@ -26,8 +26,8 @@ public class PaymentCallbackService {
     private final RedisCacheHelper cacheHelper;
     private final PaymentService paymentService;
 
-    public PaymentCallbackService(PaymentCallbackProperties properties, RedisCacheHelper cacheHelper,
-                                  PaymentService paymentService) {
+    public PaymentCallbackService(
+            PaymentCallbackProperties properties, RedisCacheHelper cacheHelper, PaymentService paymentService) {
         this.properties = properties;
         this.cacheHelper = cacheHelper;
         this.paymentService = paymentService;
@@ -42,8 +42,7 @@ public class PaymentCallbackService {
 
         if (!CHANNEL_SUCCESS.equalsIgnoreCase(request.status())) {
             // 支付失败/关闭也走回调，签名已通过，直接确认收到，不推进状态
-            log.info("渠道通知非成功状态，忽略 channel={} paymentNo={} status={}", channel,
-                    request.paymentNo(), request.status());
+            log.info("渠道通知非成功状态，忽略 channel={} paymentNo={} status={}", channel, request.paymentNo(), request.status());
             return PaymentCallbackAck.ignored(request);
         }
 
@@ -53,10 +52,9 @@ public class PaymentCallbackService {
             throw new BizException(ErrorCode.PAYMENT_CALLBACK_REPLAY, "重复的回调通知");
         }
 
-        PaymentCallbackAck ack = paymentService.applyChannelPaid(channel, request.paymentNo(),
-                request.channelTradeNo(), request.amount());
-        log.info("渠道回调处理完成 channel={} paymentNo={} duplicated={}", channel, request.paymentNo(),
-                ack.duplicated());
+        PaymentCallbackAck ack = paymentService.applyChannelPaid(
+                channel, request.paymentNo(), request.channelTradeNo(), request.amount());
+        log.info("渠道回调处理完成 channel={} paymentNo={} duplicated={}", channel, request.paymentNo(), ack.duplicated());
         return ack;
     }
 }

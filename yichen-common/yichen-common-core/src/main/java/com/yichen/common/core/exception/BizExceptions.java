@@ -15,8 +15,7 @@ public final class BizExceptions {
     /** 业务错误码起始值，与 ErrorCode 中 1xxx~5xxx 的规划一致 */
     private static final int BUSINESS_CODE_START = 1000;
 
-    private BizExceptions() {
-    }
+    private BizExceptions() {}
 
     public static BizException find(Throwable throwable) {
         Throwable current = throwable;

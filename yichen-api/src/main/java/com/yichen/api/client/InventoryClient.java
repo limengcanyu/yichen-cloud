@@ -7,7 +7,10 @@ import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 
-@FeignClient(name = "yichen-inventory-service", path = "/internal/inventory", contextId = "inventoryClient",
+@FeignClient(
+        name = "yichen-inventory-service",
+        path = "/internal/inventory",
+        contextId = "inventoryClient",
         fallbackFactory = InventoryClientFallbackFactory.class)
 public interface InventoryClient {
 

@@ -5,5 +5,4 @@ import com.yichen.payment.entity.PaymentEntity;
 import org.apache.ibatis.annotations.Mapper;
 
 @Mapper
-public interface PaymentMapper extends BaseMapper<PaymentEntity> {
-}
+public interface PaymentMapper extends BaseMapper<PaymentEntity> {}

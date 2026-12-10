@@ -1,6 +1,7 @@
 package com.yichen.gateway.filter;
 
 import com.yichen.common.core.constant.CommonConstants;
+import java.nio.charset.StandardCharsets;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.Ordered;
@@ -15,8 +16,6 @@ import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
 import reactor.core.publisher.Mono;
-
-import java.nio.charset.StandardCharsets;
 
 /**
  * 登出后的访问令牌校验。
@@ -46,7 +45,8 @@ public class TokenRevocationWebFilter implements WebFilter, Ordered {
             return chain.filter(exchange);
         }
         String token = header.substring(CommonConstants.BEARER_PREFIX.length());
-        return jwtDecoder.decode(token)
+        return jwtDecoder
+                .decode(token)
                 .flatMap(jwt -> isRevoked(jwt))
                 .defaultIfEmpty(false)
                 .onErrorResume(ex -> {

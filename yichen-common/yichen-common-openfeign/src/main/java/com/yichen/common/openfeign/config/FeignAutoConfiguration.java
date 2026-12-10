@@ -17,8 +17,7 @@ public class FeignAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public RequestInterceptor feignRequestInterceptor(
-            @Value("${yichen.security.internal.key:}") String internalKey) {
+    public RequestInterceptor feignRequestInterceptor(@Value("${yichen.security.internal.key:}") String internalKey) {
         return new FeignRequestInterceptor(internalKey);
     }
 

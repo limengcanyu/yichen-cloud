@@ -46,8 +46,8 @@ public class UserController {
     @Operation(summary = "分页查询用户（仅管理员）")
     @PreAuthorize("hasRole('ADMIN')")
     @GetMapping
-    public Result<PageResult<UserResponse>> page(@RequestParam(defaultValue = "1") Integer pageNum,
-                                                 @RequestParam(defaultValue = "10") Integer pageSize) {
+    public Result<PageResult<UserResponse>> page(
+            @RequestParam(defaultValue = "1") Integer pageNum, @RequestParam(defaultValue = "10") Integer pageSize) {
         return Result.ok(userService.page(PageQuery.of(pageNum, pageSize)));
     }
 

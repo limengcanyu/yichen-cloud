@@ -32,9 +32,10 @@ public class ProductController {
 
     @Operation(summary = "分页查询商品")
     @GetMapping
-    public Result<PageResult<ProductResponse>> page(@RequestParam(defaultValue = "1") Integer pageNum,
-                                                    @RequestParam(defaultValue = "10") Integer pageSize,
-                                                    @RequestParam(required = false) String keyword) {
+    public Result<PageResult<ProductResponse>> page(
+            @RequestParam(defaultValue = "1") Integer pageNum,
+            @RequestParam(defaultValue = "10") Integer pageSize,
+            @RequestParam(required = false) String keyword) {
         return Result.ok(productService.page(PageQuery.of(pageNum, pageSize), keyword));
     }
 

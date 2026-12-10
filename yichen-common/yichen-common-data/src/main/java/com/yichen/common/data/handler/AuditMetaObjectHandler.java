@@ -2,9 +2,8 @@ package com.yichen.common.data.handler;
 
 import com.baomidou.mybatisplus.core.handlers.MetaObjectHandler;
 import com.yichen.common.core.context.UserContext;
-import org.apache.ibatis.reflection.MetaObject;
-
 import java.time.LocalDateTime;
+import org.apache.ibatis.reflection.MetaObject;
 
 /**
  * 审计字段自动填充。使用 strictInsertFill 而不是 fillStrategy，

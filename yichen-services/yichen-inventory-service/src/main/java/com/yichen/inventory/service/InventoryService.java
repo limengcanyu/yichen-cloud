@@ -14,6 +14,10 @@ import com.yichen.inventory.entity.InventoryEntity;
 import com.yichen.inventory.entity.InventoryLogEntity;
 import com.yichen.inventory.mapper.InventoryLogMapper;
 import com.yichen.inventory.mapper.InventoryMapper;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DuplicateKeyException;
@@ -21,11 +25,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
-
-import java.time.Duration;
-import java.util.List;
-import java.util.Map;
-import java.util.TreeMap;
 
 /**
  * 库存核心逻辑。
@@ -44,8 +43,8 @@ public class InventoryService {
     private final InventoryLogMapper inventoryLogMapper;
     private final RedisCacheHelper cacheHelper;
 
-    public InventoryService(InventoryMapper inventoryMapper, InventoryLogMapper inventoryLogMapper,
-                            RedisCacheHelper cacheHelper) {
+    public InventoryService(
+            InventoryMapper inventoryMapper, InventoryLogMapper inventoryLogMapper, RedisCacheHelper cacheHelper) {
         this.inventoryMapper = inventoryMapper;
         this.inventoryLogMapper = inventoryLogMapper;
         this.cacheHelper = cacheHelper;
@@ -107,22 +106,30 @@ public class InventoryService {
     }
 
     public InventoryResponse getByProductId(Long productId) {
-        return cacheHelper.get(CacheKeys.inventory(productId), InventoryResponse.class).orElseGet(() -> {
-            InventoryEntity inventory = findInventory(productId);
-            InventoryResponse response = new InventoryResponse(productId, inventory.getAvailable(), inventory.getLocked());
-            cacheHelper.set(CacheKeys.inventory(productId), response, Duration.ofMinutes(5));
-            return response;
-        });
+        return cacheHelper
+                .get(CacheKeys.inventory(productId), InventoryResponse.class)
+                .orElseGet(() -> {
+                    InventoryEntity inventory = findInventory(productId);
+                    InventoryResponse response =
+                            new InventoryResponse(productId, inventory.getAvailable(), inventory.getLocked());
+                    cacheHelper.set(CacheKeys.inventory(productId), response, Duration.ofMinutes(5));
+                    return response;
+                });
     }
 
     /** 按订单号查流水：DEDUCT 与 ROLLBACK 都在，能直接看出这笔单扣了哪些商品、回补了几次 */
     public List<InventoryFlowResponse> findFlows(String orderNo) {
-        return inventoryLogMapper.selectList(new LambdaQueryWrapper<InventoryLogEntity>()
+        return inventoryLogMapper
+                .selectList(new LambdaQueryWrapper<InventoryLogEntity>()
                         .eq(InventoryLogEntity::getOrderNo, orderNo)
                         .orderByAsc(InventoryLogEntity::getId))
                 .stream()
-                .map(flow -> new InventoryFlowResponse(flow.getOrderNo(), flow.getProductId(),
-                        flow.getQuantity(), flow.getType(), flow.getCreateTime()))
+                .map(flow -> new InventoryFlowResponse(
+                        flow.getOrderNo(),
+                        flow.getProductId(),
+                        flow.getQuantity(),
+                        flow.getType(),
+                        flow.getCreateTime()))
                 .toList();
     }
 
@@ -130,7 +137,8 @@ public class InventoryService {
         for (int attempt = 0; attempt < MAX_RETRY; attempt++) {
             InventoryEntity inventory = findInventory(item.productId());
             if (inventory.getAvailable() < item.quantity()) {
-                throw new BizException(ErrorCode.INVENTORY_NOT_ENOUGH,
+                throw new BizException(
+                        ErrorCode.INVENTORY_NOT_ENOUGH,
                         "商品 " + item.productId() + " 库存不足，剩余 " + inventory.getAvailable());
             }
             inventory.setAvailable(inventory.getAvailable() - item.quantity());
@@ -174,8 +182,8 @@ public class InventoryService {
     }
 
     private InventoryEntity findInventory(Long productId) {
-        InventoryEntity inventory = inventoryMapper.selectOne(new LambdaQueryWrapper<InventoryEntity>()
-                .eq(InventoryEntity::getProductId, productId));
+        InventoryEntity inventory = inventoryMapper.selectOne(
+                new LambdaQueryWrapper<InventoryEntity>().eq(InventoryEntity::getProductId, productId));
         if (inventory == null) {
             throw new BizException(ErrorCode.INVENTORY_NOT_FOUND, "商品 " + productId + " 未配置库存");
         }

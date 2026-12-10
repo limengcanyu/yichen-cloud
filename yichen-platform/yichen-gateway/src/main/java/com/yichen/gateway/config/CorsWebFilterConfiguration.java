@@ -1,13 +1,12 @@
 package com.yichen.gateway.config;
 
+import java.time.Duration;
+import java.util.List;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.reactive.CorsWebFilter;
 import org.springframework.web.cors.reactive.UrlBasedCorsConfigurationSource;
-
-import java.time.Duration;
-import java.util.List;
 
 /**
  * 跨域统一在网关处理，业务服务不再各自配置 CORS，避免重复响应头。

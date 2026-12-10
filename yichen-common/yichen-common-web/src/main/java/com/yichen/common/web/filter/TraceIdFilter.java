@@ -5,11 +5,10 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.slf4j.MDC;
-import org.springframework.web.filter.OncePerRequestFilter;
-
 import java.io.IOException;
 import java.util.UUID;
+import org.slf4j.MDC;
+import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
  * 链路 ID 兜底。正常情况下 traceId 由 micrometer tracing 写入 MDC，
@@ -23,9 +22,11 @@ public class TraceIdFilter extends OncePerRequestFilter {
         boolean owner = false;
         if (MDC.get(CommonConstants.MDC_TRACE_ID) == null) {
             String incoming = request.getHeader(CommonConstants.HEADER_TRACE_ID);
-            MDC.put(CommonConstants.MDC_TRACE_ID, incoming == null || incoming.isBlank()
-                    ? UUID.randomUUID().toString().replace("-", "")
-                    : incoming);
+            MDC.put(
+                    CommonConstants.MDC_TRACE_ID,
+                    incoming == null || incoming.isBlank()
+                            ? UUID.randomUUID().toString().replace("-", "")
+                            : incoming);
             owner = true;
         }
         response.setHeader(CommonConstants.HEADER_TRACE_ID, MDC.get(CommonConstants.MDC_TRACE_ID));

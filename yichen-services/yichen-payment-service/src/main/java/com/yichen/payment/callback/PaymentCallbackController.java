@@ -24,10 +24,10 @@ public class PaymentCallbackController {
     }
 
     @PostMapping("/{channel}")
-    public Result<PaymentCallbackAck> callback(@PathVariable("channel") String channel,
-                                               @RequestHeader(value = "X-Pay-Signature", required = false)
-                                               String signature,
-                                               @Valid @RequestBody PaymentCallbackRequest request) {
+    public Result<PaymentCallbackAck> callback(
+            @PathVariable("channel") String channel,
+            @RequestHeader(value = "X-Pay-Signature", required = false) String signature,
+            @Valid @RequestBody PaymentCallbackRequest request) {
         return Result.ok(callbackService.handle(channel, request, signature));
     }
 }

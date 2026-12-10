@@ -14,12 +14,11 @@ import com.yichen.product.dto.ProductCreateRequest;
 import com.yichen.product.dto.ProductResponse;
 import com.yichen.product.entity.ProductEntity;
 import com.yichen.product.mapper.ProductMapper;
+import java.time.Duration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
-import java.time.Duration;
 
 @Service
 public class ProductService {
@@ -95,7 +94,12 @@ public class ProductService {
     }
 
     private ProductResponse toResponse(ProductEntity entity) {
-        return new ProductResponse(entity.getId(), entity.getName(), entity.getCategory(), entity.getPrice(),
-                entity.getDescription(), entity.getStatus());
+        return new ProductResponse(
+                entity.getId(),
+                entity.getName(),
+                entity.getCategory(),
+                entity.getPrice(),
+                entity.getDescription(),
+                entity.getStatus());
     }
 }

@@ -21,8 +21,8 @@ public class MqAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public DomainEventPublisher domainEventPublisher(KafkaTemplate<String, String> kafkaTemplate,
-                                                     EventEnvelopeCodec eventEnvelopeCodec) {
+    public DomainEventPublisher domainEventPublisher(
+            KafkaTemplate<String, String> kafkaTemplate, EventEnvelopeCodec eventEnvelopeCodec) {
         return new DomainEventPublisher(kafkaTemplate, eventEnvelopeCodec);
     }
 }

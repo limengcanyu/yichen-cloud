@@ -13,18 +13,17 @@ import com.yichen.common.mq.publisher.DomainEventPublisher;
 import com.yichen.payment.callback.PaymentCallbackAck;
 import com.yichen.payment.dto.PaymentResponse;
 import com.yichen.payment.entity.PaymentEntity;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.dao.DuplicateKeyException;
-import org.springframework.stereotype.Service;
-
 import jakarta.annotation.PostConstruct;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.UUID;
 import java.util.concurrent.locks.LockSupport;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.stereotype.Service;
 
 /**
  * 支付单。真实场景由第三方支付渠道下发支付链接，这里用模拟链接代替，
@@ -63,7 +62,8 @@ public class PaymentService {
      */
     public PaymentCreateResponse create(PaymentCreateRequest request) {
         PaymentEntity payment = new PaymentEntity();
-        payment.setPaymentNo("PAY" + UUID.randomUUID().toString().replace("-", "").substring(0, 20).toUpperCase());
+        payment.setPaymentNo("PAY"
+                + UUID.randomUUID().toString().replace("-", "").substring(0, 20).toUpperCase());
         payment.setOrderNo(request.orderNo());
         payment.setUserId(request.userId());
         payment.setAmount(request.amount());
@@ -125,12 +125,12 @@ public class PaymentService {
      * 渠道回调推进支付成功。调用方（{@code PaymentCallbackService}）已完成验签，
      * 这里只负责：金额核对 → 状态幂等 → 条件更新 → 事务提交后发事件。
      */
-    public PaymentCallbackAck applyChannelPaid(String channel, String paymentNo, String channelTradeNo,
-                                               BigDecimal amount) {
+    public PaymentCallbackAck applyChannelPaid(
+            String channel, String paymentNo, String channelTradeNo, BigDecimal amount) {
         PaymentEntity payment = persistService.requireByPaymentNo(paymentNo);
         if (payment.getAmount().compareTo(amount) != 0) {
-            throw new BizException(ErrorCode.PAYMENT_AMOUNT_MISMATCH,
-                    "回调金额与支付单不一致：支付单 " + payment.getAmount() + "，通知 " + amount);
+            throw new BizException(
+                    ErrorCode.PAYMENT_AMOUNT_MISMATCH, "回调金额与支付单不一致：支付单 " + payment.getAmount() + "，通知 " + amount);
         }
         if (STATUS_PAID.equals(payment.getStatus())) {
             // 渠道重试的正常表现：已经处理过，不再发事件
@@ -152,8 +152,12 @@ public class PaymentService {
         payment.setChannel(channel);
         payment.setChannelTradeNo(channelTradeNo);
         publishSucceeded(payment);
-        log.info("渠道回调置为已支付 paymentNo={} orderNo={} channel={} channelTradeNo={}", paymentNo,
-                payment.getOrderNo(), channel, channelTradeNo);
+        log.info(
+                "渠道回调置为已支付 paymentNo={} orderNo={} channel={} channelTradeNo={}",
+                paymentNo,
+                payment.getOrderNo(),
+                channel,
+                channelTradeNo);
         return ack(payment, false);
     }
 
@@ -167,8 +171,13 @@ public class PaymentService {
         if (payment == null) {
             return null;
         }
-        return new PaymentInfoDTO(payment.getPaymentNo(), payment.getOrderNo(), payment.getAmount(),
-                payment.getStatus(), payment.getPayTime() == null ? null
+        return new PaymentInfoDTO(
+                payment.getPaymentNo(),
+                payment.getOrderNo(),
+                payment.getAmount(),
+                payment.getStatus(),
+                payment.getPayTime() == null
+                        ? null
                         : payment.getPayTime().atZone(ZoneId.systemDefault()).toInstant());
     }
 
@@ -191,15 +200,23 @@ public class PaymentService {
     }
 
     private void publishSucceeded(PaymentEntity payment) {
-        PaymentSucceededPayload payload = new PaymentSucceededPayload(payment.getPaymentNo(), payment.getOrderNo(),
-                payment.getAmount(), payment.getPayTime().atZone(ZoneId.systemDefault()).toInstant());
-        eventPublisher.publish(KafkaTopics.PAYMENT_SUCCEEDED,
-                EventEnvelope.of("PAYMENT_SUCCEEDED", payment.getOrderNo(), payload));
+        PaymentSucceededPayload payload = new PaymentSucceededPayload(
+                payment.getPaymentNo(),
+                payment.getOrderNo(),
+                payment.getAmount(),
+                payment.getPayTime().atZone(ZoneId.systemDefault()).toInstant());
+        eventPublisher.publish(
+                KafkaTopics.PAYMENT_SUCCEEDED, EventEnvelope.of("PAYMENT_SUCCEEDED", payment.getOrderNo(), payload));
     }
 
     private PaymentCallbackAck ack(PaymentEntity payment, boolean duplicated) {
-        return new PaymentCallbackAck(payment.getPaymentNo(), payment.getOrderNo(), payment.getAmount(),
-                payment.getStatus(), true, duplicated);
+        return new PaymentCallbackAck(
+                payment.getPaymentNo(),
+                payment.getOrderNo(),
+                payment.getAmount(),
+                payment.getStatus(),
+                true,
+                duplicated);
     }
 
     private String payUrl(String paymentNo) {
@@ -207,7 +224,11 @@ public class PaymentService {
     }
 
     private PaymentResponse toResponse(PaymentEntity payment) {
-        return new PaymentResponse(payment.getPaymentNo(), payment.getOrderNo(), payment.getAmount(),
-                payment.getStatus(), payment.getPayTime());
+        return new PaymentResponse(
+                payment.getPaymentNo(),
+                payment.getOrderNo(),
+                payment.getAmount(),
+                payment.getStatus(),
+                payment.getPayTime());
     }
 }

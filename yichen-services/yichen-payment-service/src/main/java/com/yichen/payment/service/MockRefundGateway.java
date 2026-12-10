@@ -1,12 +1,11 @@
 package com.yichen.payment.service;
 
+import java.math.BigDecimal;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
-
-import java.math.BigDecimal;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 模拟退款渠道。默认永远成功；把 {@code yichen.refund.mock-fail-times} 调大可以让前 N 次失败，

@@ -1,11 +1,10 @@
 package com.yichen.payment.callback;
 
-import org.springframework.boot.context.properties.ConfigurationProperties;
-import org.springframework.stereotype.Component;
-
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.stereotype.Component;
 
 /**
  * 回调配置。每个渠道一个密钥：{@code yichen.payment.callback.channels.<channel>.secret}。

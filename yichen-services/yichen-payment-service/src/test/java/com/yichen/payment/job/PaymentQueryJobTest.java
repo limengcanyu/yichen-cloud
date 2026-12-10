@@ -1,19 +1,5 @@
 package com.yichen.payment.job;
 
-import com.yichen.payment.callback.PaymentCallbackAck;
-import com.yichen.payment.channel.ChannelQueryGateway;
-import com.yichen.payment.channel.ChannelTradeResult;
-import com.yichen.payment.entity.PaymentEntity;
-import com.yichen.payment.service.PaymentPersistService;
-import com.yichen.payment.service.PaymentService;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.springframework.test.util.ReflectionTestUtils;
-
-import java.math.BigDecimal;
-import java.util.List;
-import java.util.Optional;
-
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -24,6 +10,19 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import com.yichen.payment.callback.PaymentCallbackAck;
+import com.yichen.payment.channel.ChannelQueryGateway;
+import com.yichen.payment.channel.ChannelTradeResult;
+import com.yichen.payment.entity.PaymentEntity;
+import com.yichen.payment.service.PaymentPersistService;
+import com.yichen.payment.service.PaymentService;
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.Optional;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * 主动查单：渠道没付就什么都不做；金额不一致宁可不动；单笔异常不影响整批。
@@ -79,8 +78,7 @@ class PaymentQueryJobTest {
         when(persistService.findStaleWaiting(anyLong(), anyInt())).thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid("PAY-1")).thenReturn(Optional.of(trade("399.00")));
         when(paymentService.applyChannelPaid(eq("mock"), eq("PAY-1"), eq("TRADE-399.00"), any()))
-                .thenReturn(new PaymentCallbackAck("PAY-1", "OD-PAY-1", new BigDecimal("399.00"), "PAID",
-                        true, false));
+                .thenReturn(new PaymentCallbackAck("PAY-1", "OD-PAY-1", new BigDecimal("399.00"), "PAID", true, false));
 
         job.queryWaitingPayments();
 
@@ -104,8 +102,7 @@ class PaymentQueryJobTest {
         when(queryGateway.queryPaid("PAY-1")).thenThrow(new IllegalStateException("渠道超时"));
         when(queryGateway.queryPaid("PAY-2")).thenReturn(Optional.of(trade("399.00")));
         when(paymentService.applyChannelPaid(anyString(), eq("PAY-2"), anyString(), any()))
-                .thenReturn(new PaymentCallbackAck("PAY-2", "OD-PAY-2", new BigDecimal("399.00"), "PAID",
-                        true, false));
+                .thenReturn(new PaymentCallbackAck("PAY-2", "OD-PAY-2", new BigDecimal("399.00"), "PAID", true, false));
 
         job.queryWaitingPayments();
 
@@ -117,8 +114,7 @@ class PaymentQueryJobTest {
         when(persistService.findStaleWaiting(anyLong(), anyInt())).thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid("PAY-1")).thenReturn(Optional.of(trade("399.00")));
         when(paymentService.applyChannelPaid(anyString(), anyString(), anyString(), any()))
-                .thenReturn(new PaymentCallbackAck("PAY-1", "OD-PAY-1", new BigDecimal("399.00"), "PAID",
-                        true, true));
+                .thenReturn(new PaymentCallbackAck("PAY-1", "OD-PAY-1", new BigDecimal("399.00"), "PAID", true, true));
 
         job.queryWaitingPayments();
 
@@ -130,7 +126,8 @@ class PaymentQueryJobTest {
     void swallowsSingleFailureWithoutBreakingBatch() {
         when(persistService.findStaleWaiting(anyLong(), anyInt())).thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid("PAY-1")).thenReturn(Optional.of(trade("399.00")));
-        doThrow(new IllegalStateException("状态已变")).when(paymentService)
+        doThrow(new IllegalStateException("状态已变"))
+                .when(paymentService)
                 .applyChannelPaid(anyString(), anyString(), anyString(), any());
 
         job.queryWaitingPayments();

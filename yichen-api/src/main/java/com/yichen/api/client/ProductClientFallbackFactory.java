@@ -1,7 +1,5 @@
 package com.yichen.api.client;
 
-import com.yichen.api.dto.ProductDTO;
-import com.yichen.common.core.api.Result;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.common.core.exception.BizExceptions;

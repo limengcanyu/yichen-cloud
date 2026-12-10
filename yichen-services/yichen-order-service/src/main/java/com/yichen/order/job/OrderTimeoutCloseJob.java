@@ -6,15 +6,14 @@ import com.yichen.common.core.api.Result;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.service.OrderPersistService;
 import com.yichen.order.service.OrderStockReleaseService;
+import java.time.LocalDateTime;
+import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-
-import java.time.LocalDateTime;
-import java.util.List;
 
 /**
  * 订单超时关单 + 库存回补。
@@ -27,7 +26,10 @@ import java.util.List;
  * 重复调用不会多加库存。回补失败记到 {@code release_attempts}，下一轮重试，超过阈值留给人工。
  */
 @Component
-@ConditionalOnProperty(prefix = "yichen.order.timeout-close", name = "enabled", havingValue = "true",
+@ConditionalOnProperty(
+        prefix = "yichen.order.timeout-close",
+        name = "enabled",
+        havingValue = "true",
         matchIfMissing = true)
 public class OrderTimeoutCloseJob {
 
@@ -41,16 +43,19 @@ public class OrderTimeoutCloseJob {
     private final OrderStockReleaseService stockReleaseService;
     private final long timeoutMinutes;
 
-    public OrderTimeoutCloseJob(OrderPersistService persistService, PaymentClient paymentClient,
-                                OrderStockReleaseService stockReleaseService,
-                                @Value("${yichen.order.timeout-minutes:15}") long timeoutMinutes) {
+    public OrderTimeoutCloseJob(
+            OrderPersistService persistService,
+            PaymentClient paymentClient,
+            OrderStockReleaseService stockReleaseService,
+            @Value("${yichen.order.timeout-minutes:15}") long timeoutMinutes) {
         this.persistService = persistService;
         this.paymentClient = paymentClient;
         this.stockReleaseService = stockReleaseService;
         this.timeoutMinutes = timeoutMinutes;
     }
 
-    @Scheduled(initialDelayString = "${yichen.order.timeout-close.initial-delay:45s}",
+    @Scheduled(
+            initialDelayString = "${yichen.order.timeout-close.initial-delay:45s}",
             fixedDelayString = "${yichen.order.timeout-close.interval:60s}")
     public void closeTimeoutOrders() {
         LocalDateTime deadline = LocalDateTime.now().minusMinutes(timeoutMinutes);
@@ -91,7 +96,8 @@ public class OrderTimeoutCloseJob {
     }
 
     /** 已关单但库存没补上的，重试回补。单独一轮任务，避免回补失败拖慢关单 */
-    @Scheduled(initialDelayString = "${yichen.order.timeout-close.initial-delay:45s}",
+    @Scheduled(
+            initialDelayString = "${yichen.order.timeout-close.initial-delay:45s}",
             fixedDelayString = "${yichen.order.timeout-close.interval:60s}")
     public void retryStockRelease() {
         List<OrderEntity> pending = persistService.findStockReleasePending(MAX_RELEASE_ATTEMPTS, BATCH_SIZE);

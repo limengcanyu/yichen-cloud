@@ -1,9 +1,8 @@
 package com.yichen.common.security.web;
 
-import org.springframework.boot.context.properties.ConfigurationProperties;
-
 import java.util.ArrayList;
 import java.util.List;
+import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
  * 服务安全配置。

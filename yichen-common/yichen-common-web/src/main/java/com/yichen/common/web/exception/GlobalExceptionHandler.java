@@ -4,6 +4,7 @@ import com.yichen.common.core.api.Result;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import jakarta.validation.ConstraintViolationException;
+import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -18,8 +19,6 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.NoHandlerFoundException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
-
-import java.util.stream.Collectors;
 
 /**
  * 全局异常出口。约定：
@@ -43,8 +42,9 @@ public class GlobalExceptionHandler {
         String message = ex.getBindingResult().getFieldErrors().stream()
                 .map(this::formatFieldError)
                 .collect(Collectors.joining("; "));
-        return build(HttpStatus.BAD_REQUEST, Result.fail(ErrorCode.BAD_REQUEST,
-                message.isBlank() ? ErrorCode.BAD_REQUEST.getMessage() : message));
+        return build(
+                HttpStatus.BAD_REQUEST,
+                Result.fail(ErrorCode.BAD_REQUEST, message.isBlank() ? ErrorCode.BAD_REQUEST.getMessage() : message));
     }
 
     @ExceptionHandler(ConstraintViolationException.class)
@@ -55,8 +55,11 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.BAD_REQUEST, Result.fail(ErrorCode.BAD_REQUEST, message));
     }
 
-    @ExceptionHandler({HttpMessageNotReadableException.class, MissingServletRequestParameterException.class,
-            MethodArgumentTypeMismatchException.class})
+    @ExceptionHandler({
+        HttpMessageNotReadableException.class,
+        MissingServletRequestParameterException.class,
+        MethodArgumentTypeMismatchException.class
+    })
     public ResponseEntity<Result<Void>> handleBadRequest(Exception ex) {
         log.warn("请求参数解析失败: {}", ex.getMessage());
         return build(HttpStatus.BAD_REQUEST, Result.fail(ErrorCode.BAD_REQUEST));

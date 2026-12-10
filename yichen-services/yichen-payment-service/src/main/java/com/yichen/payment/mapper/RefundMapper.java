@@ -5,5 +5,4 @@ import com.yichen.payment.entity.RefundEntity;
 import org.apache.ibatis.annotations.Mapper;
 
 @Mapper
-public interface RefundMapper extends BaseMapper<RefundEntity> {
-}
+public interface RefundMapper extends BaseMapper<RefundEntity> {}

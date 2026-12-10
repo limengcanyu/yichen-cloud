@@ -1,6 +1,8 @@
 package com.yichen.gateway.filter;
 
 import com.yichen.common.core.constant.CommonConstants;
+import java.util.HashMap;
+import java.util.Map;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
@@ -9,9 +11,6 @@ import org.springframework.security.oauth2.server.resource.authentication.JwtAut
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
-
-import java.util.HashMap;
-import java.util.Map;
 
 /**
  * 把已验签的用户身份下发给下游服务（X-User-Id / X-Username / X-User-Roles）。
@@ -31,7 +30,8 @@ public class UserHeaderGlobalFilter implements GlobalFilter, Ordered {
                     if (headers.isEmpty()) {
                         return chain.filter(exchange);
                     }
-                    ServerHttpRequest request = exchange.getRequest().mutate()
+                    ServerHttpRequest request = exchange.getRequest()
+                            .mutate()
                             .headers(httpHeaders -> headers.forEach(httpHeaders::set))
                             .build();
                     return chain.filter(exchange.mutate().request(request).build());

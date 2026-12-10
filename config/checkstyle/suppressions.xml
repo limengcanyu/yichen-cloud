@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<!DOCTYPE suppressions PUBLIC
+    "-//Checkstyle//DTD SuppressionFilter Configuration 1.2//EN"
+    "https://checkstyle.org/dtds/suppressions_1_2.dtd">
+
+<suppressions>
+    <!--
+      测试方法名统一用 should_xxx_when_yyy 的 BDD 写法，可读性比驼峰更高。
+      这条只对 src/test 放宽，生产代码仍要求标准驼峰。
+    -->
+    <suppress files="[\\/]src[\\/]test[\\/]" checks="MethodName"/>
+</suppressions>

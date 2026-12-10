@@ -1,16 +1,15 @@
 package com.yichen.common.openfeign.decoder;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import feign.Request;
 import feign.Response;
-import org.junit.jupiter.api.Test;
-import tools.jackson.databind.json.JsonMapper;
-
 import java.nio.charset.StandardCharsets;
 import java.util.Map;
-
-import static org.assertj.core.api.Assertions.assertThat;
+import org.junit.jupiter.api.Test;
+import tools.jackson.databind.json.JsonMapper;
 
 /**
  * 错误解码契约：下游的业务码必须原样带到上游，
@@ -18,12 +17,13 @@ import static org.assertj.core.api.Assertions.assertThat;
  */
 class FeignErrorDecoderTest {
 
-    private final FeignErrorDecoder decoder = new FeignErrorDecoder(JsonMapper.builder().build());
+    private final FeignErrorDecoder decoder =
+            new FeignErrorDecoder(JsonMapper.builder().build());
 
     @Test
     void should_keep_business_code_from_body() {
-        BizException ex = (BizException) decoder.decode("InventoryClient#deduct",
-                response(409, "{\"code\":3001,\"message\":\"商品 1003 库存不足，剩余 7\"}"));
+        BizException ex = (BizException) decoder.decode(
+                "InventoryClient#deduct", response(409, "{\"code\":3001,\"message\":\"商品 1003 库存不足，剩余 7\"}"));
 
         assertThat(ex.getCode()).isEqualTo(ErrorCode.INVENTORY_NOT_ENOUGH.getCode());
         assertThat(ex.getMessage()).isEqualTo("商品 1003 库存不足，剩余 7");
@@ -31,8 +31,8 @@ class FeignErrorDecoderTest {
 
     @Test
     void should_keep_not_found_code_from_body() {
-        BizException ex = (BizException) decoder.decode("ProductClient#getProduct",
-                response(404, "{\"code\":2001,\"message\":\"商品不存在\"}"));
+        BizException ex = (BizException)
+                decoder.decode("ProductClient#getProduct", response(404, "{\"code\":2001,\"message\":\"商品不存在\"}"));
 
         assertThat(ex.getCode()).isEqualTo(ErrorCode.PRODUCT_NOT_FOUND.getCode());
     }
@@ -53,8 +53,8 @@ class FeignErrorDecoderTest {
     }
 
     private Response response(int status, String body) {
-        Request request = Request.create(Request.HttpMethod.POST, "/internal/test", Map.of(), null,
-                StandardCharsets.UTF_8, null);
+        Request request =
+                Request.create(Request.HttpMethod.POST, "/internal/test", Map.of(), null, StandardCharsets.UTF_8, null);
         return Response.builder()
                 .status(status)
                 .reason("test")

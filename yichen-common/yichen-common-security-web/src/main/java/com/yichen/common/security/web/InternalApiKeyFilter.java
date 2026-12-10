@@ -6,11 +6,10 @@ import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.springframework.web.filter.OncePerRequestFilter;
-
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import org.springframework.web.filter.OncePerRequestFilter;
 
 /**
  * 内部接口守卫：/internal/** 必须携带与服务端一致的 X-Internal-Key。
@@ -34,11 +33,12 @@ public class InternalApiKeyFilter extends OncePerRequestFilter {
             throws ServletException, IOException {
         String provided = request.getHeader(CommonConstants.HEADER_INTERNAL_KEY);
         String expected = properties.getInternal().getKey();
-        if (provided == null || expected == null || !MessageDigest.isEqual(
-                provided.getBytes(StandardCharsets.UTF_8),
-                expected.getBytes(StandardCharsets.UTF_8))) {
-            SecurityResponseWriter.write(response, HttpServletResponse.SC_UNAUTHORIZED, ErrorCode.UNAUTHORIZED,
-                    "内部接口调用凭证无效");
+        if (provided == null
+                || expected == null
+                || !MessageDigest.isEqual(
+                        provided.getBytes(StandardCharsets.UTF_8), expected.getBytes(StandardCharsets.UTF_8))) {
+            SecurityResponseWriter.write(
+                    response, HttpServletResponse.SC_UNAUTHORIZED, ErrorCode.UNAUTHORIZED, "内部接口调用凭证无效");
             return;
         }
         chain.doFilter(request, response);

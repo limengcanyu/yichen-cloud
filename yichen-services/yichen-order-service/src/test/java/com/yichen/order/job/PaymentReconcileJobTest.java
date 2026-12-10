@@ -1,22 +1,21 @@
 package com.yichen.order.job;
 
-import com.yichen.api.client.PaymentClient;
-import com.yichen.api.dto.PaymentInfoDTO;
-import com.yichen.common.core.api.Result;
-import com.yichen.order.entity.OrderEntity;
-import com.yichen.order.mapper.OrderMapper;
-import com.yichen.order.service.OrderPersistService;
-import org.junit.jupiter.api.Test;
-
-import java.math.BigDecimal;
-import java.util.List;
-
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import com.yichen.api.client.PaymentClient;
+import com.yichen.api.dto.PaymentInfoDTO;
+import com.yichen.common.core.api.Result;
+import com.yichen.order.entity.OrderEntity;
+import com.yichen.order.mapper.OrderMapper;
+import com.yichen.order.service.OrderPersistService;
+import java.math.BigDecimal;
+import java.util.List;
+import org.junit.jupiter.api.Test;
 
 /**
  * 对账补偿：支付服务说已支付、订单还停在待支付时，要补齐订单状态；其它情况不动。
@@ -31,8 +30,8 @@ class PaymentReconcileJobTest {
     @Test
     void should_mark_paid_when_payment_already_paid() {
         when(orderMapper.selectList(any())).thenReturn(List.of(order("OD1", "PAY1")));
-        when(paymentClient.getByOrderNo("OD1")).thenReturn(Result.ok(
-                new PaymentInfoDTO("PAY1", "OD1", BigDecimal.TEN, "PAID", null)));
+        when(paymentClient.getByOrderNo("OD1"))
+                .thenReturn(Result.ok(new PaymentInfoDTO("PAY1", "OD1", BigDecimal.TEN, "PAID", null)));
         when(persistService.markPaid("OD1", "PAY1")).thenReturn(true);
 
         job.reconcilePaymentStatus();
@@ -43,8 +42,8 @@ class PaymentReconcileJobTest {
     @Test
     void should_skip_when_payment_not_paid() {
         when(orderMapper.selectList(any())).thenReturn(List.of(order("OD2", "PAY2")));
-        when(paymentClient.getByOrderNo("OD2")).thenReturn(Result.ok(
-                new PaymentInfoDTO("PAY2", "OD2", BigDecimal.TEN, "WAIT_PAY", null)));
+        when(paymentClient.getByOrderNo("OD2"))
+                .thenReturn(Result.ok(new PaymentInfoDTO("PAY2", "OD2", BigDecimal.TEN, "WAIT_PAY", null)));
 
         job.reconcilePaymentStatus();
 

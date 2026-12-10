@@ -3,7 +3,6 @@ package com.yichen.user.converter;
 import com.yichen.api.dto.UserAuthDTO;
 import com.yichen.user.dto.UserResponse;
 import com.yichen.user.entity.UserEntity;
-
 import java.util.Arrays;
 import java.util.List;
 
@@ -12,17 +11,26 @@ import java.util.List;
  */
 public final class UserConverter {
 
-    private UserConverter() {
-    }
+    private UserConverter() {}
 
     public static UserResponse toResponse(UserEntity entity) {
-        return new UserResponse(entity.getId(), entity.getUsername(), entity.getNickname(),
-                entity.getPhone(), entity.getEmail(), splitRoles(entity.getRoles()), entity.getStatus());
+        return new UserResponse(
+                entity.getId(),
+                entity.getUsername(),
+                entity.getNickname(),
+                entity.getPhone(),
+                entity.getEmail(),
+                splitRoles(entity.getRoles()),
+                entity.getStatus());
     }
 
     public static UserAuthDTO toAuthDTO(UserEntity entity) {
-        return new UserAuthDTO(entity.getId(), entity.getUsername(), entity.getNickname(),
-                splitRoles(entity.getRoles()), Integer.valueOf(1).equals(entity.getStatus()));
+        return new UserAuthDTO(
+                entity.getId(),
+                entity.getUsername(),
+                entity.getNickname(),
+                splitRoles(entity.getRoles()),
+                Integer.valueOf(1).equals(entity.getStatus()));
     }
 
     public static List<String> splitRoles(String roles) {

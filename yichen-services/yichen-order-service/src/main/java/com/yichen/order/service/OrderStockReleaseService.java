@@ -4,11 +4,10 @@ import com.yichen.api.client.InventoryClient;
 import com.yichen.api.dto.InventoryDeductRequest;
 import com.yichen.api.dto.InventoryItemRequest;
 import com.yichen.order.entity.OrderItemEntity;
+import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
-
-import java.util.List;
 
 /**
  * 关单后的库存回补。超时关单和用户主动取消共用一份实现：

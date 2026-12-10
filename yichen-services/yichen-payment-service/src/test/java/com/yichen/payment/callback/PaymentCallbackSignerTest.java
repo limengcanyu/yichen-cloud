@@ -1,16 +1,15 @@
 package com.yichen.payment.callback;
 
-import com.yichen.common.core.enums.ErrorCode;
-import com.yichen.common.core.exception.BizException;
-import org.junit.jupiter.api.Test;
-
-import java.math.BigDecimal;
-import java.time.Duration;
-import java.util.Locale;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+import com.yichen.common.core.enums.ErrorCode;
+import com.yichen.common.core.exception.BizException;
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.util.Locale;
+import org.junit.jupiter.api.Test;
 
 /**
  * 回调验签：金额归一、大小写不敏感、篡改必失败、过期必失败。
@@ -21,8 +20,7 @@ class PaymentCallbackSignerTest {
     private static final Duration SKEW = Duration.ofMinutes(5);
 
     private PaymentCallbackRequest request(String amount, long timestamp) {
-        return new PaymentCallbackRequest("PAY-1", "TRADE-1", new BigDecimal(amount), "SUCCESS", timestamp,
-                "nonce-1");
+        return new PaymentCallbackRequest("PAY-1", "TRADE-1", new BigDecimal(amount), "SUCCESS", timestamp, "nonce-1");
     }
 
     @Test
@@ -92,16 +90,16 @@ class PaymentCallbackSignerTest {
 
     @Test
     void verifyRejectsMissingSignature() {
-        assertThatThrownBy(() -> PaymentCallbackSigner.verify("mock", request("399.00",
-                System.currentTimeMillis()), " ", SECRET, SKEW))
+        assertThatThrownBy(() -> PaymentCallbackSigner.verify(
+                        "mock", request("399.00", System.currentTimeMillis()), " ", SECRET, SKEW))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("缺少签名");
     }
 
     @Test
     void verifyRejectsChannelWithoutSecret() {
-        assertThatThrownBy(() -> PaymentCallbackSigner.verify("mock", request("399.00",
-                System.currentTimeMillis()), "abc", null, SKEW))
+        assertThatThrownBy(() -> PaymentCallbackSigner.verify(
+                        "mock", request("399.00", System.currentTimeMillis()), "abc", null, SKEW))
                 .isInstanceOf(BizException.class)
                 .hasMessageContaining("未配置回调密钥");
     }

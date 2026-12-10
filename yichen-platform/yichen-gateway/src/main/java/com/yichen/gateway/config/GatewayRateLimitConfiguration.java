@@ -5,12 +5,11 @@ import com.alibaba.csp.sentinel.adapter.gateway.common.api.GatewayApiDefinitionM
 import com.alibaba.csp.sentinel.adapter.gateway.common.rule.GatewayFlowRule;
 import com.alibaba.csp.sentinel.adapter.gateway.common.rule.GatewayRuleManager;
 import jakarta.annotation.PostConstruct;
+import java.util.List;
+import java.util.Set;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.context.annotation.Configuration;
-
-import java.util.List;
-import java.util.Set;
 
 /**
  * 网关限流规则（本地兜底版）。
@@ -32,7 +31,9 @@ public class GatewayRateLimitConfiguration {
                 routeRule("yichen-order-service", 50),
                 routeRule("yichen-payment-service", 30));
         GatewayRuleManager.loadRules(Set.copyOf(rules));
-        log.info("网关限流规则已加载 rules={} apis={}", rules.size(),
+        log.info(
+                "网关限流规则已加载 rules={} apis={}",
+                rules.size(),
                 GatewayApiDefinitionManager.getApiDefinitions().size());
     }
 

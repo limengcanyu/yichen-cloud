@@ -5,15 +5,14 @@ import com.yichen.payment.channel.ChannelTradeResult;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.service.PaymentPersistService;
 import com.yichen.payment.service.PaymentService;
+import java.util.List;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-
-import java.util.List;
-import java.util.Optional;
 
 /**
  * 主动查单：回调是"对方来告诉你"，会丢；查单是"我去问对方"，不会丢。
@@ -25,8 +24,7 @@ import java.util.Optional;
  * <p>这一步同样能救"订单已被超时关单、钱却收了"：订单侧消费事件时发现已 CANCELLED，会自动建退款单。
  */
 @Component
-@ConditionalOnProperty(prefix = "yichen.payment.query", name = "enabled", havingValue = "true",
-        matchIfMissing = true)
+@ConditionalOnProperty(prefix = "yichen.payment.query", name = "enabled", havingValue = "true", matchIfMissing = true)
 public class PaymentQueryJob {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentQueryJob.class);
@@ -45,14 +43,15 @@ public class PaymentQueryJob {
     @Value("${yichen.payment.query.default-channel:mock}")
     private String defaultChannel = "mock";
 
-    public PaymentQueryJob(PaymentPersistService persistService, PaymentService paymentService,
-                           ChannelQueryGateway queryGateway) {
+    public PaymentQueryJob(
+            PaymentPersistService persistService, PaymentService paymentService, ChannelQueryGateway queryGateway) {
         this.persistService = persistService;
         this.paymentService = paymentService;
         this.queryGateway = queryGateway;
     }
 
-    @Scheduled(initialDelayString = "${yichen.payment.query.initial-delay:45s}",
+    @Scheduled(
+            initialDelayString = "${yichen.payment.query.initial-delay:45s}",
             fixedDelayString = "${yichen.payment.query.interval:60s}")
     public void queryWaitingPayments() {
         List<PaymentEntity> waiting = persistService.findStaleWaiting(staleMinutes, batchSize);
@@ -81,16 +80,24 @@ public class PaymentQueryJob {
         ChannelTradeResult trade = result.get();
         if (trade.amount() == null || trade.amount().compareTo(payment.getAmount()) != 0) {
             // 渠道金额与支付单不一致：宁可不动，也不能按错的金额把订单判成已支付
-            log.error("主动查单金额不一致，跳过 paymentNo={} paymentAmount={} channelAmount={}",
-                    payment.getPaymentNo(), payment.getAmount(), trade.amount());
+            log.error(
+                    "主动查单金额不一致，跳过 paymentNo={} paymentAmount={} channelAmount={}",
+                    payment.getPaymentNo(),
+                    payment.getAmount(),
+                    trade.amount());
             return false;
         }
         String channel = payment.getChannel() == null ? defaultChannel : payment.getChannel();
-        boolean duplicated = paymentService.applyChannelPaid(channel, payment.getPaymentNo(),
-                trade.tradeNo(), trade.amount()).duplicated();
+        boolean duplicated = paymentService
+                .applyChannelPaid(channel, payment.getPaymentNo(), trade.tradeNo(), trade.amount())
+                .duplicated();
         if (!duplicated) {
-            log.warn("回调未到达，主动查单补成已支付 paymentNo={} orderNo={} channel={} tradeNo={}",
-                    payment.getPaymentNo(), payment.getOrderNo(), channel, trade.tradeNo());
+            log.warn(
+                    "回调未到达，主动查单补成已支付 paymentNo={} orderNo={} channel={} tradeNo={}",
+                    payment.getPaymentNo(),
+                    payment.getOrderNo(),
+                    channel,
+                    trade.tradeNo());
         }
         return !duplicated;
     }

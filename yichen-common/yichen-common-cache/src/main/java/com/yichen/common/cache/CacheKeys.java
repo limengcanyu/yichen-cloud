@@ -9,8 +9,7 @@ public final class CacheKeys {
 
     private static final String APP = "yichen";
 
-    private CacheKeys() {
-    }
+    private CacheKeys() {}
 
     public static String user(Long userId) {
         return APP + ":user:" + userId;

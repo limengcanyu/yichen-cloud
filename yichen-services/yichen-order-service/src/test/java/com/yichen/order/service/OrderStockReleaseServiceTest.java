@@ -1,13 +1,5 @@
 package com.yichen.order.service;
 
-import com.yichen.api.client.InventoryClient;
-import com.yichen.api.dto.InventoryDeductRequest;
-import com.yichen.common.core.api.Result;
-import com.yichen.order.entity.OrderItemEntity;
-import org.junit.jupiter.api.Test;
-
-import java.util.List;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -15,6 +7,13 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import com.yichen.api.client.InventoryClient;
+import com.yichen.api.dto.InventoryDeductRequest;
+import com.yichen.common.core.api.Result;
+import com.yichen.order.entity.OrderItemEntity;
+import java.util.List;
+import org.junit.jupiter.api.Test;
 
 /**
  * 库存回补：成功才标记已回补；失败只计数等待重试；明细缺失属于数据异常，标记处理避免死循环。

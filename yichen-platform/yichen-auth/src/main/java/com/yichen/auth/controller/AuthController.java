@@ -42,8 +42,9 @@ public class AuthController {
 
     @Operation(summary = "登出（吊销刷新令牌与当前访问令牌）")
     @PostMapping("/logout")
-    public Result<Void> logout(@RequestBody(required = false) RefreshTokenRequest request,
-                               @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
+    public Result<Void> logout(
+            @RequestBody(required = false) RefreshTokenRequest request,
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
         authService.logout(request == null ? null : request.refreshToken(), authorization);
         return Result.ok();
     }

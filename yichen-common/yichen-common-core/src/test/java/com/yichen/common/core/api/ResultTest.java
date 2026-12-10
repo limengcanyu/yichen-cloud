@@ -1,10 +1,10 @@
 package com.yichen.common.core.api;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 import com.yichen.common.core.enums.ErrorCode;
 import org.junit.jupiter.api.Test;
 import org.slf4j.MDC;
-
-import static org.assertj.core.api.Assertions.assertThat;
 
 class ResultTest {
 

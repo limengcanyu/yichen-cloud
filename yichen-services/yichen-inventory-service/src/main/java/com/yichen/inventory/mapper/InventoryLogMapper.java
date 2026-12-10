@@ -5,5 +5,4 @@ import com.yichen.inventory.entity.InventoryLogEntity;
 import org.apache.ibatis.annotations.Mapper;
 
 @Mapper
-public interface InventoryLogMapper extends BaseMapper<InventoryLogEntity> {
-}
+public interface InventoryLogMapper extends BaseMapper<InventoryLogEntity> {}

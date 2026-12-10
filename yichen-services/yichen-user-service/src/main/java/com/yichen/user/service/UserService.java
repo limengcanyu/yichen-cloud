@@ -18,13 +18,12 @@ import com.yichen.user.dto.UpdateUserRequest;
 import com.yichen.user.dto.UserResponse;
 import com.yichen.user.entity.UserEntity;
 import com.yichen.user.mapper.UserMapper;
+import java.time.Duration;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
-
-import java.time.Duration;
 
 @Service
 public class UserService {
@@ -45,16 +44,16 @@ public class UserService {
 
     @Transactional(rollbackFor = Exception.class)
     public Long register(RegisterRequest request) {
-        Long exists = userMapper.selectCount(new LambdaQueryWrapper<UserEntity>()
-                .eq(UserEntity::getUsername, request.username()));
+        Long exists = userMapper.selectCount(
+                new LambdaQueryWrapper<UserEntity>().eq(UserEntity::getUsername, request.username()));
         if (exists != null && exists > 0) {
             throw new BizException(ErrorCode.USERNAME_EXISTS);
         }
         UserEntity entity = new UserEntity();
         entity.setUsername(request.username());
         entity.setPassword(passwordEncoder.encode(request.password()));
-        entity.setNickname(request.nickname() == null || request.nickname().isBlank()
-                ? request.username() : request.nickname());
+        entity.setNickname(
+                request.nickname() == null || request.nickname().isBlank() ? request.username() : request.nickname());
         entity.setPhone(request.phone());
         entity.setRoles(DEFAULT_ROLE);
         entity.setStatus(1);
@@ -81,8 +80,8 @@ public class UserService {
 
     public PageResult<UserResponse> page(PageQuery query) {
         Page<UserEntity> page = new Page<>(query.pageNum(), query.pageSize());
-        Page<UserEntity> result = userMapper.selectPage(page, new LambdaQueryWrapper<UserEntity>()
-                .orderByDesc(UserEntity::getId));
+        Page<UserEntity> result =
+                userMapper.selectPage(page, new LambdaQueryWrapper<UserEntity>().orderByDesc(UserEntity::getId));
         return PageConverter.toPageResult(result, UserConverter::toResponse);
     }
 
@@ -110,8 +109,8 @@ public class UserService {
      * 内部凭证校验。密码散列不出服务边界，只返回认证结果。
      */
     public UserAuthDTO authenticate(String username, String rawPassword) {
-        UserEntity entity = userMapper.selectOne(new LambdaQueryWrapper<UserEntity>()
-                .eq(UserEntity::getUsername, username));
+        UserEntity entity =
+                userMapper.selectOne(new LambdaQueryWrapper<UserEntity>().eq(UserEntity::getUsername, username));
         if (entity == null || !passwordEncoder.matches(rawPassword, entity.getPassword())) {
             throw new BizException(ErrorCode.USER_PASSWORD_ERROR);
         }

@@ -33,8 +33,11 @@ public class WebSecurityAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
-    public SecurityFilterChain securityFilterChain(HttpSecurity http, ServiceSecurityProperties securityProperties,
-                                                   JwtAuthenticationConverter jwtAuthenticationConverter) throws Exception {
+    public SecurityFilterChain securityFilterChain(
+            HttpSecurity http,
+            ServiceSecurityProperties securityProperties,
+            JwtAuthenticationConverter jwtAuthenticationConverter)
+            throws Exception {
         Filter internalApiKeyFilter = new InternalApiKeyFilter(securityProperties);
         Filter userContextFilter = new UserContextFilter();
 
@@ -44,22 +47,28 @@ public class WebSecurityAutoConfiguration {
                 .logout(AbstractHttpConfigurer::disable)
                 .sessionManagement(session -> session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
                 .authorizeHttpRequests(authorize -> {
-                    authorize.requestMatchers("/actuator/health/**", "/actuator/info", "/actuator/prometheus").permitAll();
-                    authorize.requestMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html", "/doc.html", "/error").permitAll();
+                    authorize
+                            .requestMatchers("/actuator/health/**", "/actuator/info", "/actuator/prometheus")
+                            .permitAll();
+                    authorize
+                            .requestMatchers(
+                                    "/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html", "/doc.html", "/error")
+                            .permitAll();
                     if (!securityProperties.getPermitPaths().isEmpty()) {
-                        authorize.requestMatchers(securityProperties.getPermitPaths().toArray(String[]::new)).permitAll();
+                        authorize
+                                .requestMatchers(
+                                        securityProperties.getPermitPaths().toArray(String[]::new))
+                                .permitAll();
                     }
                     authorize.requestMatchers("/internal/**").permitAll();
                     authorize.anyRequest().authenticated();
                 })
-                .oauth2ResourceServer(oauth2 -> oauth2
-                        .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter))
-                        .authenticationEntryPoint((request, response, exception) ->
-                                SecurityResponseWriter.write(response, HttpServletResponse.SC_UNAUTHORIZED,
-                                        ErrorCode.UNAUTHORIZED, "登录状态无效或已过期"))
-                        .accessDeniedHandler((request, response, exception) ->
-                                SecurityResponseWriter.write(response, HttpServletResponse.SC_FORBIDDEN,
-                                        ErrorCode.FORBIDDEN, "无权访问该资源")))
+                .oauth2ResourceServer(oauth2 -> oauth2.jwt(
+                                jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter))
+                        .authenticationEntryPoint((request, response, exception) -> SecurityResponseWriter.write(
+                                response, HttpServletResponse.SC_UNAUTHORIZED, ErrorCode.UNAUTHORIZED, "登录状态无效或已过期"))
+                        .accessDeniedHandler((request, response, exception) -> SecurityResponseWriter.write(
+                                response, HttpServletResponse.SC_FORBIDDEN, ErrorCode.FORBIDDEN, "无权访问该资源")))
                 .addFilterBefore(internalApiKeyFilter, AuthorizationFilter.class)
                 .addFilterBefore(userContextFilter, AuthorizationFilter.class);
 

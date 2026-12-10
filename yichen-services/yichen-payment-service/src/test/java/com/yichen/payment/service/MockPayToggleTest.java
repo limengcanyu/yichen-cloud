@@ -1,19 +1,5 @@
 package com.yichen.payment.service;
 
-import com.yichen.common.core.context.LoginUser;
-import com.yichen.common.core.context.UserContext;
-import com.yichen.common.core.enums.ErrorCode;
-import com.yichen.common.core.exception.BizException;
-import com.yichen.common.mq.publisher.DomainEventPublisher;
-import com.yichen.payment.entity.PaymentEntity;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
-import org.springframework.test.util.ReflectionTestUtils;
-
-import java.math.BigDecimal;
-import java.util.List;
-
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
@@ -22,6 +8,19 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+
+import com.yichen.common.core.context.LoginUser;
+import com.yichen.common.core.context.UserContext;
+import com.yichen.common.core.enums.ErrorCode;
+import com.yichen.common.core.exception.BizException;
+import com.yichen.common.mq.publisher.DomainEventPublisher;
+import com.yichen.payment.entity.PaymentEntity;
+import java.math.BigDecimal;
+import java.util.List;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * 模拟支付开关：关掉后这条"点一下就付成功"的路径必须彻底不可用，且不触碰任何数据。
@@ -68,7 +67,8 @@ class MockPayToggleTest {
     void stillWorksWhenEnabled() {
         ReflectionTestUtils.setField(paymentService, "mockPayEnabled", true);
         when(persistService.requireByPaymentNo("PAY-1")).thenReturn(payment());
-        when(persistService.markPaidIfWaiting(anyString(), any(), anyString(), any())).thenReturn(true);
+        when(persistService.markPaidIfWaiting(anyString(), any(), anyString(), any()))
+                .thenReturn(true);
 
         assertThat(paymentService.mockPay("PAY-1").status()).isEqualTo("PAID");
         verify(eventPublisher).publish(anyString(), any());

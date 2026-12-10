@@ -33,7 +33,8 @@ public class FeignRequestInterceptor implements RequestInterceptor {
         }
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         if (authentication instanceof JwtAuthenticationToken jwtAuthentication) {
-            template.header("Authorization",
+            template.header(
+                    "Authorization",
                     CommonConstants.BEARER_PREFIX + jwtAuthentication.getToken().getTokenValue());
         }
     }

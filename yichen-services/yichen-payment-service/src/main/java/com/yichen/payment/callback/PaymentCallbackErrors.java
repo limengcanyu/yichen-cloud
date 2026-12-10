@@ -8,8 +8,7 @@ import com.yichen.common.core.exception.BizException;
  */
 final class PaymentCallbackErrors {
 
-    private PaymentCallbackErrors() {
-    }
+    private PaymentCallbackErrors() {}
 
     static BizException invalid(String message) {
         return new BizException(ErrorCode.PAYMENT_CALLBACK_INVALID, message);
