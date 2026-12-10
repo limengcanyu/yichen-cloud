@@ -298,3 +298,43 @@ curl -s http://127.0.0.1:8088/docs/order/v3/api-docs | python3 -c \
 `servers` 那条最容易漏：本机进程跑时 springdoc 会填 `http://127.0.0.1:8204`，看着没问题；
 一进容器就变成 `http://172.21.0.15:8204`，Swagger UI 的 Try it out 全部超时——所以统一在
 `OpenApiConfiguration` 里写死网关地址，不依赖运行时 IP。
+
+## 群机器人怎么接
+
+Alertmanager 的 webhook 格式和飞书/钉钉机器人不兼容，中间必须有一层适配：
+`scripts/alert-forward.py` 收 Alertmanager 的 JSON，翻成机器人要的结构再转发。
+
+```bash
+# 1. 飞书：把机器人的 webhook 地址给它（开了签名校验就再加 --feishu-secret）
+ALERT_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx \
+    scripts/alert-forward.py
+
+# 2. 钉钉
+ALERT_DINGTALK_WEBHOOK=https://oapi.dingtalk.com/robot/send?access_token=xxx \
+    scripts/alert-forward.py
+
+# 3. 只核对格式、不真的发到群里
+scripts/alert-forward.py --dry-run --verbose
+```
+
+然后把 `deploy/alertmanager/alertmanager.yml` 里 `route.receiver` 改成 `group-bot`。
+
+### 不接真实机器人也能验的部分
+
+适配层的行为可以完全用本地假端点验证，不需要机器人地址：
+
+```bash
+# 假飞书：起一个只落盘并回 {"code":0} 的服务
+# 然后让适配器指向它，手工 POST 一个 Alertmanager 结构的 payload
+curl -X POST http://127.0.0.1:9100/alert -H 'Content-Type: application/json' -d '{
+  "status":"firing",
+  "alerts":[{"status":"firing",
+             "labels":{"alertname":"YichenServiceDown","instance":"inventory:8203"},
+             "annotations":{"summary":"服务不可达"}}]}'
+```
+
+验证过这几点：语义（firing 用 🔴、resolved 用 🟢）、字段缺失时不打印 `None`、
+飞书 text 消息里不能出现 markdown 的 `**`（会原样显示成星号，已按渠道区分）、
+投递失败返回 **502** 让 Alertmanager 重试而不是静默丢消息。
+
+真实群里收到什么，只能有了 webhook 才能确认——这一步没有绕过办法。

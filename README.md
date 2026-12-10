@@ -53,6 +53,8 @@ yichen-cloud
 │   ├── verify-refund.sh           # 退款闭环端到端验证（迟到支付 → 自动退款）
 │   ├── verify-callback.sh         # 支付回调验签验证（签名/重放/金额篡改）
 │   ├── verify-query.sh            # 主动查单验证（回调丢失时反查渠道补单）
+│   ├── alert-sink.py              # 本地告警接收端（落盘，当链路探针）
+│   ├── alert-forward.py           # 告警转发：Alertmanager → 飞书/钉钉群机器人
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排

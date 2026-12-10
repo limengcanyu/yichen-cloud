@@ -5,6 +5,43 @@
 
 ---
 
+## 2026-12-10（第十八轮）：群机器人适配层
+
+第十四轮的告警只落到本地 `/tmp/yichen-alerts.jsonl`。真要发到飞书/钉钉，还差一层：
+这两家的机器人都只认自己的格式（飞书 `{"msg_type":"text",...}`、钉钉 `{"msgtype":"markdown",...}`），
+Alertmanager 直连会 400。
+
+### 加了什么
+
+`scripts/alert-forward.py`：监听 `:9100/alert` 收 Alertmanager 的 webhook，翻成对应渠道的
+结构再 POST 出去，两个渠道靠环境变量二选一：
+
+```bash
+ALERT_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx scripts/alert-forward.py
+ALERT_DINGTALK_WEBHOOK=https://oapi.dingtalk.com/robot/send?access_token=xxx scripts/alert-forward.py
+```
+
+支持飞书签名校验（`--feishu-secret`，HMAC-SHA256 + base64，按官方算法）与 `--dry-run`。
+
+### 三个实跑核对出来的细节
+
+- **飞书 text 消息不解析 markdown**。第一版给告警名加了 `**加粗**`，转发出去发现群里会
+  原样显示星星。钉钉是 markdown、飞书是纯文本，现在按渠道区分加粗，同一个 `format_alert`
+  用 `bold` 参数控制。
+- **投递失败要返回 502**，不能吞掉。返回 200 的话 Alertmanager 认为送达，告警就丢了；
+  502 会让它按默认策略重试。
+- **改完脚本必须按端口杀进程**。`pkill -f` 在这台机器上不可用（`Cannot get process list`），
+  第一次重启时旧进程占着 9100，新进程直接 `Address already in use` 退出，curl 打到的还是旧代码——
+  看着像"改了没生效"。用 `lsof -tiTCP:9100 -sTCP:LISTEN` 拿 pid 再 kill 才可靠。
+
+### 验证到什么程度
+
+用本地假端点（只落盘并回 `{"code":0}`）跑通了完整链路，核对过：firing/resolved 图标与文案、
+字段缺失不打印 `None`、飞书文本无星号、失败返回 502、dry-run 不发送。
+
+**真实群里的效果还没验**——这一步必须有用户自己的 webhook 地址，没有替代办法。
+`alertmanager.yml` 里已经把 `group-bot` 的配置写好，填上地址、改 `route.receiver` 即可。
+
 ## 2026-12-10（第十七轮）：统一接口文档入口
 
 springdoc 早就接进来了，每个服务也有自己的 `/v3/api-docs`，但六个入口散在 8200~8205 上，

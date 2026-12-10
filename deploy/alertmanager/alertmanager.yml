@@ -17,13 +17,17 @@ receivers:
       - url: http://host.docker.internal:9099/alert
         send_resolved: true
 
-  # 真实群机器人示例（取消注释、填 webhook 后把 route.receiver 指过来）：
+  # 真实群机器人：协议跟 Alertmanager 的 webhook 格式不一样，直接填机器人地址会 400，
+  # 所以中间过一层适配器 scripts/alert-forward.py（把 JSON 翻成飞书/钉钉要的结构）：
   #
-  # - name: feishu
+  #   ALERT_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx \
+  #       scripts/alert-forward.py            # 监听 :9100/alert
+  #
+  # 然后启用下面这段，并把 route.receiver 改成 group-bot：
+  #
+  # - name: group-bot
   #   webhook_configs:
-  #     - url: https://open.feishu.cn/open-apis/bot/v2/hook/<你的 key>
+  #     - url: http://host.docker.internal:9100/alert
   #       send_resolved: true
   #
-  # 注意：飞书/钉钉的机器人协议和 Alertmanager 默认 webhook 格式不一样，
-  # 直接用会报 400，中间需要一个适配层（把 Alertmanager 的 JSON 转成
-  # {"msg_type":"text","content":{"text":"..."}} 之类的结构）。
+  # 投递失败时适配器返回 502，Alertmanager 会按默认策略重试，不会静默丢告警。
