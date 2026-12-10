@@ -31,7 +31,7 @@
 
 ```bash
 mvn verify      # 格式校验 + 静态检查 + 单测，与 CI 完全一致；提交前跑这个
-mvn test        # 只跑单测（当前 122 个）
+mvn test        # 只跑单测（当前 128 个）
 mvn spotless:apply                                      # 格式不合规时自动修
 mvn -pl yichen-services/yichen-inventory-service test   # 单模块
 ```
@@ -214,6 +214,37 @@ ab -n 1000 -c 20 -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/pro
   其中绝大多数是立刻被拒的 429，真正放行的就是 10 QPS。看 `Non-2xx responses` 才准；
 - 指标要等 Prometheus 下一次抓取（15s）才看得到，压完立刻查 `status="429"` 会是空的。
   另外被限流的请求 `uri` 标签是 `UNKNOWN`——拒绝发生在路由匹配之前，指标里区分不出是哪个路由。
+
+## 并发超卖怎么验
+
+限流压测看的是"被挡掉多少"，这里看的是"抢到的人是否正好等于库存"。
+脚本用 `threading.Barrier` 让 20 个线程同一时刻发请求，每个请求带独立的 `X-Idempotency-Key`：
+
+```bash
+# 1) 把库存改成 5 并清缓存（缓存 key 是 yichen:inventory:<productId>，不是 yichen-cloud 前缀）
+docker compose -f deploy/docker-compose.yml exec -T mysql \
+  mysql -uroot -pyichen123456 -e "update yichen_inventory.t_inventory set available=5 where product_id=1001"
+docker compose -f deploy/docker-compose.yml exec -T redis redis-cli DEL yichen:inventory:1001
+
+# 2) 20 并发抢 5 件
+python3 scripts/stress-order.py --stock 5 --concurrency 20
+```
+
+通过的标准不是"没报错"，而是三条同时成立：
+
+- 成功数**正好等于**库存数（5 件库存必须恰好 5 单成功，多一单就是超卖，少一单是少卖）；
+- 失败的业务码**全是 3001**（库存不足）。出现 503 说明下游异常被降级了，出现 409/其他说明冲突没收敛；
+- 压测后库存 = 0，且 `t_inventory_log` 的 DEDUCT 条数 = 成功单数。
+
+脚本会自己判读并在任何一条不满足时返回非 0，可以直接挂到 CI 的集成测试阶段。
+
+### 踩过的坑
+
+- **改了库存不删缓存等于没改**：读接口先查 `yichen:inventory:<id>`，5 分钟 TTL。忘记删会看到改前的值；
+- **压测会留下待支付订单**：15 分钟后 `OrderTimeoutCloseJob` 会把它们关掉并回补库存，
+  所以"压测后库存"这个基线只能保持 15 分钟，下一次压测前必须重新对齐；
+- 别用 `update ... set available=5, version=version+1` 之外的方式改库存——`version` 是乐观锁依据，
+  不 +1 会让并发的 `updateById` 全部失配。
 
 ## 容器化怎么验
 

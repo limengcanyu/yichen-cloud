@@ -5,6 +5,94 @@
 
 ---
 
+## 2026-12-10（第二十轮）：并发超卖验证，挖出四个高并发下才暴露的缺陷
+
+20 个线程用 `threading.Barrier` 同时抢 5 件库存（库存先改到 5 并清缓存），
+目标不只是"不超卖"，还要看失败原因对不对。第一轮结果：**3 单成功 + 17 个 503**，
+查库确认没有超卖也没错位，但 17 个 503 说明链路有真问题，四轮压测共挖出四个。
+
+### 缺陷 1：库存冲突用了 409，被 Feign 降级成"服务不可用"
+
+`deductOne` 重试 3 次耗尽后抛 `BizException(ErrorCode.CONFLICT, ...)`，409 传回 order 服务后，
+`BizExceptions.isBusiness` 只认 `code >= 1000`，409 < 1000 被判成"下游故障"，
+`InventoryClientFallbackFactory` 遂把它翻译成 503「库存服务暂不可用」——前端拿不到"库存不足"。
+
+**修复**：
+- `yichen-common-core/.../enums/ErrorCode.java`：`CONFLICT` 上加注释，明确禁止把它当跨服务的业务结论；
+- `InventoryMapper` 不再走"读-判断-改 + 乐观锁重试"，改为一条原子条件更新（见缺陷 2），
+  冲突路径直接消失，3001 成为扣减失败的唯一语义。
+
+### 缺陷 2：乐观锁在并发下把"库存不足"全变成"冲突"
+
+原来的 `deductOne` 是查库存 → 比较 → `updateById`，20 并发下 19 个版本冲突，
+3 次重试几乎必然全失败。结果是本该拿到"库存不足"的 15 个请求和一个本可成功的请求全变成"冲突"。
+
+**修复**：`InventoryMapper` 新增两条 `@Update`：
+
+```sql
+update t_inventory set available = available - #{q}, version = version + 1, update_time = now()
+ where product_id = #{id} and available >= #{q} and deleted = 0
+```
+
+影响 0 行就是库存不足（再查一次只为把"剩余 N 件"写准）。`version` 手动 +1，
+否则之后用 `updateById` 的地方会全部更新失败。`increaseOne` 同样改成原子回补。
+`MAX_RETRY` 与重试循环一并删除。
+
+### 缺陷 3：熔断器把"库存不足"记成故障，抢购一开卖就全员 503
+
+`resilience4j.circuitbreaker` 只配了失败率阈值，没排除业务异常。
+15 个"库存不足"连续失败，直接把 `InventoryClient#deduct` 打成 HALF_OPEN，
+之后连库存充足也进不来，全部 fallback 成 503。日志证据：
+`CircuitBreaker 'InventoryClientdeductInventoryDeductRequest' is HALF_OPEN and does not permit further calls`。
+
+**修复**：
+- 新增 `yichen-common-core/.../exception/DownstreamException.java`：表示下游基础设施故障；
+- `FeignErrorDecoder` 按"能不能靠重试解决"分类：业务码（>=1000）与 4xx 抛 `BizException`，
+  5xx 抛 `DownstreamException`。分类不能只看 body 里的码——实测这个 Feign 版本在 4xx 时
+  `response.body()` 是 **null**（登录密码错的 401 body 完全读不到），只能按状态兜底；
+- `GlobalExceptionHandler` 增加 `DownstreamException` 分支，统一成可重试的提示；
+- `yichen-order-service/application.yml` 增加 `ignore-exceptions: BizException`。
+
+### 缺陷 4（第四轮压测才暴露）：同一秒的订单号会撞
+
+订单号原来是"秒级时间 + 4 位随机"，20 并发同秒落 5 单时随机数撞了，
+`uk_order_no` 报 `DuplicateKeyException`，整单 500，还得把刚扣的库存回滚回去。
+
+**修复**：`OrderNoGenerator` 改为"秒级时间 + 2 位节点号 + 4 位秒内自增"，
+同一实例同一秒绝不会重复；多实例靠节点号区分（主机名哈希后两位），
+真要横向扩容应换 Redis 号段或 Snowflake。
+
+### 验证
+
+| 轮次 | 结果 | 说明 |
+| --- | --- | --- |
+| 第 1 轮（改前） | 3 成功 / 17 个 503 | 库存 5→2，无超卖但失败语义全错 |
+| 第 2 轮（只改库存服务） | 5 成功 / 15 个 503 | 库存 5→0，撞上熔断器 |
+| 第 3 轮（改熔断后） | 5 成功 / 14×3001 + 1×500 | 撞号，库存回补后剩 1 |
+| 第 4 轮（改订单号后） | **5 成功 / 15×3001** | 库存 5→0，无降级、无超卖、原因准确 |
+
+- 每轮都查库确认：`DEDUCT` 条数 = 成功单数、`ROLLBACK` 无错位、`available` 与订单数对得上；
+- 超时关单回补也顺带验证：10:53 那批 5 单在 11:08 被 `OrderTimeoutCloseJob` 关闭，
+  `increaseAvailable` 原子回补 5 次全部成功；
+- `smoke.py` 26/26、`mvn verify` 128 个单测全绿。
+
+### 新增文件
+
+- `scripts/stress-order.py`：可复现的并发压测，自带判读（成功数必须等于库存，
+  失败必须全是 3001，出现 503 或超卖直接 FAIL）；
+- `yichen-common-core/.../exception/DownstreamException.java`；
+- `yichen-services/yichen-order-service/src/test/java/.../support/OrderNoGeneratorTest.java`
+  （5000 个号连发不重复、格式断言）。
+
+### 遗留（下一轮）
+
+- 下单主流程里"扣库存 → 插订单 → 创建支付单 → 发 Kafka"在同一个事务内，
+  库存行锁被持有到事务提交，5 个成功订单实际串行，p50 到 7.3 秒。应把扣减拆成独立事务
+  或改成"预占 + 确认"两段式。
+- 压测订单会累积成待支付单，15 分钟后被自动关单并回补库存，压测前后要对齐库存基线。
+
+---
+
 ## 2026-12-10（第十九轮）：补齐 user / product 单测
 
 测试数量一直是 99 个，但分布很不均：order 31 个、payment 45 个，而 product **0 个**、

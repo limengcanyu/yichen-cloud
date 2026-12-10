@@ -55,6 +55,7 @@ yichen-cloud
 │   ├── verify-query.sh            # 主动查单验证（回调丢失时反查渠道补单）
 │   ├── alert-sink.py              # 本地告警接收端（落盘，当链路探针）
 │   ├── alert-forward.py           # 告警转发：Alertmanager → 飞书/钉钉群机器人
+│   ├── stress-order.py            # 并发抢购压测：N 并发抢 M 件，校验不超卖、失败原因准确
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -70,7 +71,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 122 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 128 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -253,6 +254,7 @@ http://127.0.0.1:8088/swagger-ui.html
 
 ```bash
 python3 scripts/smoke.py                 # 26 项：健康 + 鉴权 + 主链路 + 越权 + 取消 + 退款可见 + 库存一致性
+python3 scripts/stress-order.py --stock 5 --concurrency 20   # 并发抢购：20 抢 5，必须 5 成功 + 15 个 3001
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见
 bash scripts/verify-callback.sh          # 支付回调：签名通过→PAID，拒伪造/重放/金额篡改
