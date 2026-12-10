@@ -246,6 +246,30 @@ python3 scripts/stress-order.py --stock 5 --concurrency 20
 - 别用 `update ... set available=5, version=version+1` 之外的方式改库存——`version` 是乐观锁依据，
   不 +1 会让并发的 `updateById` 全部失配。
 
+## 幂等怎么验
+
+```bash
+python3 scripts/verify-idempotency.py
+```
+
+下单必须满足四条，脚本逐条断言：
+
+1. **失败不占锁**：先发一个必然失败的请求（两行同商品各 600 件，合并后超限），
+   再用**同一个 key** 发正常请求，必须 200。这条最容易漏——先加锁、后校验入参，
+   校验抛异常就没有代码释放锁，key 被占到 TTL（10 分钟）结束；
+2. 同 key 连发两次：第二次 409/4003，库存只减 1；
+3. 同 key 20 并发：只成功 1 单、其余 4003、库存只减 1；
+4. 不同 key 20 并发：全部成功，互不影响。
+
+### 为什么第 1 条重要
+
+正常路径（每次都成功）永远看不出加锁顺序的问题。只有当"第一次失败、第二次用同一个 key"
+时才会暴露，而客户端在超时重试、用户连点提交时正好是这个模式。修复前实测：
+同 key 重试返回 409「订单重复提交」，和真实原因（参数错）毫无关系，用户无从下手。
+
+对应的单测是 `should_not_take_idempotent_lock_when_item_validation_fails`，
+它断言的是 `markIfAbsent` 从未被调用，比断言"抛了异常"更靠得住。
+
 ## 支付与关单竞态怎么验
 
 ```bash

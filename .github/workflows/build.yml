@@ -112,6 +112,9 @@ jobs:
 
       # 两个商品、顺序相反、同时进场，专门压库存侧的加锁顺序；
       # 单商品压测永远压不出这类死锁
+      - name: 幂等（同 key 并发只成一单 / 失败不占锁）
+        run: python3 scripts/verify-idempotency.py
+
       - name: 交叉下单压测（两商品反向顺序并发）
         run: python3 scripts/stress-multi-item.py --concurrency 20 --rounds 3
 
