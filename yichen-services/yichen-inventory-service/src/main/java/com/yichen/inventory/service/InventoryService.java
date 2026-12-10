@@ -28,14 +28,16 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 /**
  * 库存核心逻辑。
- * 并发安全依赖 MyBatis-Plus 乐观锁（version 字段）：更新失败重试，超过重试次数直接失败，
- * 宁可让用户重试，也不允许超卖。
+ *
+ * <p>并发安全靠数据库的原子条件更新（{@code update ... where available >= ?}），
+ * 而不是"先查再改 + 乐观锁重试"：20 个并发抢 5 件时，后者会让绝大多数请求撞上版本冲突，
+ * 重试 3 次也抢不到，用户看到的是失败而不是"库存不足"。条件更新由行锁在数据库侧判定，
+ * 抢不到的请求直接得到 0 行，语义就是库存不足。
  */
 @Service
 public class InventoryService {
 
     private static final Logger log = LoggerFactory.getLogger(InventoryService.class);
-    private static final int MAX_RETRY = 3;
     private static final String TYPE_DEDUCT = "DEDUCT";
     private static final String TYPE_ROLLBACK = "ROLLBACK";
 
@@ -133,33 +135,28 @@ public class InventoryService {
                 .toList();
     }
 
+    /**
+     * 扣减单行。用数据库条件更新一步到位，不再"读-判断-改"：
+     * 后者在并发下必然大量版本冲突，重试次数再多也只是把冲突往后推。
+     */
     private void deductOne(InventoryItemRequest item) {
-        for (int attempt = 0; attempt < MAX_RETRY; attempt++) {
-            InventoryEntity inventory = findInventory(item.productId());
-            if (inventory.getAvailable() < item.quantity()) {
-                throw new BizException(
-                        ErrorCode.INVENTORY_NOT_ENOUGH,
-                        "商品 " + item.productId() + " 库存不足，剩余 " + inventory.getAvailable());
-            }
-            inventory.setAvailable(inventory.getAvailable() - item.quantity());
-            if (inventoryMapper.updateById(inventory) > 0) {
-                evictCacheAfterCommit(item.productId());
-                return;
-            }
+        if (inventoryMapper.deductAvailable(item.productId(), item.quantity()) > 0) {
+            evictCacheAfterCommit(item.productId());
+            return;
         }
-        throw new BizException(ErrorCode.CONFLICT, "库存扣减冲突，商品 " + item.productId() + " 请重试");
+        // 更新 0 行有两种可能：库存不够，或者这条库存记录根本不存在。再查一次才能给出准确原因
+        InventoryEntity latest = findInventory(item.productId());
+        throw new BizException(
+                ErrorCode.INVENTORY_NOT_ENOUGH, "商品 " + item.productId() + " 库存不足，剩余 " + latest.getAvailable());
     }
 
     private void increaseOne(InventoryItemRequest item) {
-        for (int attempt = 0; attempt < MAX_RETRY; attempt++) {
-            InventoryEntity inventory = findInventory(item.productId());
-            inventory.setAvailable(inventory.getAvailable() + item.quantity());
-            if (inventoryMapper.updateById(inventory) > 0) {
-                evictCacheAfterCommit(item.productId());
-                return;
-            }
+        if (inventoryMapper.increaseAvailable(item.productId(), item.quantity()) > 0) {
+            evictCacheAfterCommit(item.productId());
+            return;
         }
-        throw new BizException(ErrorCode.CONFLICT, "库存回滚冲突，商品 " + item.productId());
+        // 回补失败只可能是记录被删了，抛出去让订单侧记录，留给补偿任务
+        throw new BizException(ErrorCode.INVENTORY_NOT_FOUND, "商品 " + item.productId() + " 未配置库存，回补失败");
     }
 
     /**

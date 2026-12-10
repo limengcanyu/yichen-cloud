@@ -79,6 +79,11 @@ resilience4j:
         minimum-number-of-calls: 10
         failure-rate-threshold: 50
         wait-duration-in-open-state: 10s
+        # 业务异常不计入失败率。库存不足 3001 是正常结论：20 个并发抢 5 件必然 15 个"不足"，
+        # 若算失败，抢购一开卖熔断器立刻打开，剩下的请求全被拒成"服务不可用"。
+        # 真正该熔断的是 DownstreamException（下游宕机、超时、5xx）。
+        ignore-exceptions:
+          - com.yichen.common.core.exception.BizException
         permitted-number-of-calls-in-half-open-state: 5
   timelimiter:
     configs:

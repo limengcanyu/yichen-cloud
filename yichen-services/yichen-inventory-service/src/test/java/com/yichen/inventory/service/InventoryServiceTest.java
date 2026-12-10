@@ -48,6 +48,8 @@ class InventoryServiceTest {
 
     @Test
     void should_throw_when_stock_not_enough() {
+        // 条件更新影响 0 行 = 库存不够；再查一次只是为了让提示里的"剩余 N 件"准确
+        when(inventoryMapper.deductAvailable(1001L, 5)).thenReturn(0);
         when(inventoryMapper.selectOne(any())).thenReturn(inventoryOf(1001L, 1));
 
         InventoryDeductRequest request =
@@ -60,6 +62,7 @@ class InventoryServiceTest {
 
     @Test
     void should_throw_when_inventory_missing() {
+        when(inventoryMapper.deductAvailable(9999L, 1)).thenReturn(0);
         when(inventoryMapper.selectOne(any())).thenReturn(null);
 
         InventoryDeductRequest request =
@@ -79,16 +82,14 @@ class InventoryServiceTest {
         inventoryService.deduct(
                 new InventoryDeductRequest("OD20261209001", List.of(new InventoryItemRequest(1001L, 1))));
 
-        verify(inventoryMapper, never()).updateById(any(InventoryEntity.class));
+        verify(inventoryMapper, never()).deductAvailable(any(), any(Integer.class));
     }
 
     @Test
     void should_rollback_only_once_when_called_repeatedly() {
-        InventoryEntity inventory = inventoryOf(1001L, 10);
         when(inventoryLogMapper.selectCount(any())).thenReturn(1L);
         when(inventoryLogMapper.insert(any(InventoryLogEntity.class))).thenReturn(1);
-        when(inventoryMapper.selectOne(any())).thenReturn(inventory);
-        when(inventoryMapper.updateById(any(InventoryEntity.class))).thenReturn(1);
+        when(inventoryMapper.increaseAvailable(1001L, 2)).thenReturn(1);
 
         InventoryDeductRequest request =
                 new InventoryDeductRequest("OD20261209002", List.of(new InventoryItemRequest(1001L, 2)));
@@ -99,8 +100,7 @@ class InventoryServiceTest {
                 .thenThrow(new DuplicateKeyException("uk_order_product_type"));
         inventoryService.rollback(request);
 
-        assertThat(inventory.getAvailable()).isEqualTo(12);
-        verify(inventoryMapper, times(1)).updateById(any(InventoryEntity.class));
+        verify(inventoryMapper, times(1)).increaseAvailable(1001L, 2);
     }
 
     @Test
@@ -111,23 +111,21 @@ class InventoryServiceTest {
                 new InventoryDeductRequest("OD20261209003", List.of(new InventoryItemRequest(1001L, 1))));
 
         verify(inventoryLogMapper, never()).insert(any(InventoryLogEntity.class));
-        verify(inventoryMapper, never()).updateById(any(InventoryEntity.class));
+        verify(inventoryMapper, never()).increaseAvailable(any(), any(Integer.class));
     }
 
     @Test
     void should_merge_duplicate_items_before_deducting() {
         // 同一商品两行（1 + 2）必须按总数 3 扣，流水也只能有一条——否则只扣第一行，等于少扣
-        InventoryEntity inventory = inventoryOf(1001L, 10);
         when(inventoryLogMapper.insert(any(InventoryLogEntity.class))).thenReturn(1);
-        when(inventoryMapper.selectOne(any())).thenReturn(inventory);
-        when(inventoryMapper.updateById(any(InventoryEntity.class))).thenReturn(1);
+        when(inventoryMapper.deductAvailable(1001L, 3)).thenReturn(1);
 
         inventoryService.deduct(new InventoryDeductRequest(
                 "OD20261209004", List.of(new InventoryItemRequest(1001L, 1), new InventoryItemRequest(1001L, 2))));
 
-        assertThat(inventory.getAvailable()).isEqualTo(7);
+        // 关键断言：扣的是合并后的 3，且只扣一次——否则两行只扣第一行等于少扣
+        verify(inventoryMapper, times(1)).deductAvailable(1001L, 3);
         verify(inventoryLogMapper, times(1)).insert(any(InventoryLogEntity.class));
-        verify(inventoryMapper, times(1)).updateById(any(InventoryEntity.class));
     }
 
     @Test
@@ -137,14 +135,7 @@ class InventoryServiceTest {
             flowOrder.add(((InventoryLogEntity) invocation.getArgument(0)).getProductId());
             return 1;
         });
-        when(inventoryMapper.selectOne(any())).thenAnswer(invocation -> {
-            InventoryEntity entity = new InventoryEntity();
-            entity.setAvailable(100);
-            entity.setLocked(0);
-            entity.setVersion(0);
-            return entity;
-        });
-        when(inventoryMapper.updateById(any(InventoryEntity.class))).thenReturn(1);
+        when(inventoryMapper.deductAvailable(any(), any(Integer.class))).thenReturn(1);
 
         inventoryService.deduct(new InventoryDeductRequest(
                 "OD20261209005",
@@ -175,10 +166,8 @@ class InventoryServiceTest {
     @Test
     void should_evict_cache_immediately_without_transaction() {
         // 单测里没有事务上下文：直接删缓存，不能把失效动作丢掉
-        InventoryEntity inventory = inventoryOf(1001L, 10);
         when(inventoryLogMapper.insert(any(InventoryLogEntity.class))).thenReturn(1);
-        when(inventoryMapper.selectOne(any())).thenReturn(inventory);
-        when(inventoryMapper.updateById(any(InventoryEntity.class))).thenReturn(1);
+        when(inventoryMapper.deductAvailable(1001L, 1)).thenReturn(1);
 
         inventoryService.deduct(
                 new InventoryDeductRequest("OD20261209007", List.of(new InventoryItemRequest(1001L, 1))));
@@ -189,10 +178,8 @@ class InventoryServiceTest {
     @Test
     void should_evict_cache_after_transaction_commit() {
         // 事务内不删：提交后再删，避免"删了缓存、别的事务读到旧值又写回去"
-        InventoryEntity inventory = inventoryOf(1001L, 10);
         when(inventoryLogMapper.insert(any(InventoryLogEntity.class))).thenReturn(1);
-        when(inventoryMapper.selectOne(any())).thenReturn(inventory);
-        when(inventoryMapper.updateById(any(InventoryEntity.class))).thenReturn(1);
+        when(inventoryMapper.deductAvailable(1001L, 1)).thenReturn(1);
 
         TransactionSynchronizationManager.initSynchronization();
         try {
@@ -205,6 +192,38 @@ class InventoryServiceTest {
         } finally {
             TransactionSynchronizationManager.clearSynchronization();
         }
+    }
+
+    @Test
+    void should_report_not_enough_not_conflict_when_losing_race() {
+        // 条件更新影响 0 行就是"被别人抢先扣完了"，这是正常的库存不足，
+        // 不是异常冲突——旧实现这里会抛 CONFLICT(409)，再被 fallback 降级成 503
+        when(inventoryLogMapper.insert(any(InventoryLogEntity.class))).thenReturn(1);
+        when(inventoryMapper.deductAvailable(1001L, 1)).thenReturn(0);
+        when(inventoryMapper.selectOne(any())).thenReturn(inventoryOf(1001L, 0));
+
+        InventoryDeductRequest request =
+                new InventoryDeductRequest("OD20261210001", List.of(new InventoryItemRequest(1001L, 1)));
+
+        assertThatThrownBy(() -> inventoryService.deduct(request))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("剩余 0")
+                .satisfies(ex -> assertThat(((BizException) ex).getCode()).isEqualTo(3001));
+    }
+
+    @Test
+    void should_not_retry_after_conditional_update_fails() {
+        // 旧实现重试 3 次，每次都是一次 SELECT + 一次 UPDATE；并发下这三次重试几乎必然全部失败，
+        // 白白放大数据库压力。现在失败即终局，只允许一次额外的 SELECT 用于组织错误信息
+        when(inventoryLogMapper.insert(any(InventoryLogEntity.class))).thenReturn(1);
+        when(inventoryMapper.deductAvailable(1001L, 1)).thenReturn(0);
+        when(inventoryMapper.selectOne(any())).thenReturn(inventoryOf(1001L, 0));
+
+        InventoryDeductRequest request =
+                new InventoryDeductRequest("OD20261210002", List.of(new InventoryItemRequest(1001L, 1)));
+
+        assertThatThrownBy(() -> inventoryService.deduct(request)).isInstanceOf(BizException.class);
+        verify(inventoryMapper, times(1)).deductAvailable(1001L, 1);
     }
 
     private InventoryEntity inventoryOf(Long productId, int available) {

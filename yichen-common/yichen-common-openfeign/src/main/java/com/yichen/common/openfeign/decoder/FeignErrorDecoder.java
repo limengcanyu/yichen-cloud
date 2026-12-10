@@ -2,6 +2,7 @@ package com.yichen.common.openfeign.decoder;
 
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
+import com.yichen.common.core.exception.DownstreamException;
 import feign.Response;
 import feign.Util;
 import feign.codec.ErrorDecoder;
@@ -12,13 +13,24 @@ import org.slf4j.LoggerFactory;
 import tools.jackson.databind.ObjectMapper;
 
 /**
- * 把下游的 HTTP 错误翻译成本地业务异常：
- * 优先保留响应体里的业务码（库存不足 3001 这类不能降级成 400，否则前端分支就断了），
- * 响应体没有 code 时才按 HTTP 状态兜底。
+ * 把下游的 HTTP 错误翻译成本地异常，并且区分两类，因为它们的消费方不同：
+ *
+ * <ul>
+ *   <li>响应体里带业务码（3001 库存不足这类）：抛 {@link BizException}，属于正常业务结论，
+ *       不参与熔断统计，fallback 也原样上抛给前端做分支；</li>
+ *   <li>没有业务码，只有 HTTP 状态（5xx、401、403、超时）：抛 {@link DownstreamException}，
+ *       计入熔断失败率，fallback 降级成"请稍后重试"。</li>
+ * </ul>
+ *
+ * <p>早期两者都抛 BizException，结果抢购时 15 个"库存不足"把熔断器打成 HALF_OPEN，
+ * 后续请求在网关外侧就被拒，全都变成 503。
  */
 public class FeignErrorDecoder implements ErrorDecoder {
 
     private static final Logger log = LoggerFactory.getLogger(FeignErrorDecoder.class);
+
+    /** 与 BizExceptions 保持一致：1000 起是业务码，不该被当成"下游故障" */
+    private static final int BUSINESS_CODE_START = 1000;
 
     private final ObjectMapper objectMapper;
 
@@ -34,7 +46,18 @@ public class FeignErrorDecoder implements ErrorDecoder {
         Map<?, ?> payload = parse(body);
         int bodyCode = codeOf(payload);
         int code = bodyCode > 0 ? bodyCode : mapStatus(response.status());
-        return new BizException(code, messageOf(payload, code));
+        String message = messageOf(payload, code);
+        // 分类只看"这个错误能不能靠重试解决"，不看异常长什么样：
+        //   业务码（>=1000）与 4xx 都是调用方需要分支处理的结论，不该让熔断器记成故障；
+        //   5xx 说明对方真的有问题，计入失败率。
+        // 不能只看 body 里的码——实测这个 Feign 版本在 4xx 时 response.body() 是 null，
+        // 401 的 body 根本读不到，只能按状态兜底。
+        return isBusinessLike(code) ? new BizException(code, message) : new DownstreamException(code, message);
+    }
+
+    /** 业务结论：专属业务码，或调用方需要据以分支的 4xx */
+    private boolean isBusinessLike(int code) {
+        return code >= BUSINESS_CODE_START || (code >= 400 && code < 500);
     }
 
     private int codeOf(Map<?, ?> payload) {

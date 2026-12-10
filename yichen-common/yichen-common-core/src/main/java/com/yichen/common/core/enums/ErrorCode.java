@@ -14,6 +14,10 @@ public enum ErrorCode {
     UNAUTHORIZED(401, "未认证或登录已过期"),
     FORBIDDEN(403, "无权访问该资源"),
     NOT_FOUND(404, "资源不存在"),
+    // 只用于表达 HTTP 语义。不要拿它当"业务结论"抛给下游服务：
+    // 409 < 1000，BizExceptions.isBusiness 会判定为非业务错误，
+    // Feign 的 fallback 随即把 409 降级成 503"服务不可用"，前端拿不到真实原因。
+    // 需要跨服务传递的业务失败，一律在 1xxx~5xxx 中定义专属码。
     CONFLICT(409, "资源状态冲突"),
     TOO_MANY_REQUESTS(429, "请求过于频繁，请稍后重试"),
 

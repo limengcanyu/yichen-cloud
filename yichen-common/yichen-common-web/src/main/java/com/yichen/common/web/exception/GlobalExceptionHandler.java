@@ -3,6 +3,7 @@ package com.yichen.common.web.exception;
 import com.yichen.common.core.api.Result;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
+import com.yichen.common.core.exception.DownstreamException;
 import jakarta.validation.ConstraintViolationException;
 import java.util.stream.Collectors;
 import org.slf4j.Logger;
@@ -35,6 +36,18 @@ public class GlobalExceptionHandler {
     public ResponseEntity<Result<Void>> handleBizException(BizException ex) {
         log.warn("业务异常 code={} message={}", ex.getCode(), ex.getMessage());
         return build(HttpStatus.valueOf(resolveStatus(ex.getCode())), Result.fail(ex.getCode(), ex.getMessage()));
+    }
+
+    /**
+     * 下游基础设施故障。不暴露内网细节，统一成可重试的友好提示；
+     * 响应体里的 code 仍是原始的 5xx / 401，方便前端区分"对方挂了"和"鉴权失败"。
+     */
+    @ExceptionHandler(DownstreamException.class)
+    public ResponseEntity<Result<Void>> handleDownstreamException(DownstreamException ex) {
+        log.error("下游服务异常 code={} message={}", ex.getCode(), ex.getMessage());
+        return build(
+                HttpStatus.valueOf(resolveStatus(ex.getCode())),
+                Result.fail(ex.getCode(), ErrorCode.SERVICE_UNAVAILABLE.getMessage()));
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
