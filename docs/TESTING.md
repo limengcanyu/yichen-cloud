@@ -505,7 +505,50 @@ python3 scripts/verify-degrade.py            # 停库存服务 → 打 18 次 �
 `minimum-number-of-calls: 10` 决定了要失败多少笔才熔断，也就是"最多有多少个用户
 要为一次宕机各付一次建连超时"。调小打开更快，但更容易被偶发抖动误触发。
 
-## 容器化怎么验
+## 冷启动首单怎么验
+
+`KafkaTemplate` 是懒初始化的，producer 在第一笔业务消息时才建连接、拉元数据。
+而 `max.block.ms` 只有 500ms（为了 Kafka 挂掉时别拖慢主流程），首次拉元数据经常超过它——
+于是**服务重启后的第一笔支付，成功事件必然发失败**。表现是回调 200、订单停在 `PENDING_PAYMENT`，
+2 分钟后被对账补上，看起来"偶尔慢一点"，很容易放过。
+
+复现只要三步，不需要停 Kafka：
+
+```bash
+cd deploy
+MYSQL_PORT=3307 docker compose restart payment-service
+# 等它 healthy，然后立刻下单 + 打支付回调
+```
+
+判断标准不是接口返回码（永远是 200），而是两件事：
+
+1. 订单多久变 `PAID`
+2. `docker logs yichen-cloud-payment-service-1 | grep 支付成功事件发送失败` 有几条
+
+修复前每次重启稳定出现 1 条，修复后 0 条、订单 1 秒内 `PAID`。
+
+### 预热失败不等于启动失败
+
+`DomainEventPublisher.warmUp()` 在 `ApplicationRunner` 里跑，Kafka 起不来时会 warn 两条
+（每个 topic 一条），然后照常启动。验法：停 Kafka → 重启 payment → 看它是 healthy 而不是 Exited，
+并且登录接口仍然 200。预热本身最长会拖 `2 × 3 × 500ms`，不要把这个时长当成启动变慢。
+
+## 事件丢了谁来补
+
+`PaymentReconcileJob`（`yichen.reconcile.payment.interval: 60s`、`initial-delay: 30s`）
+扫 2 分钟前还是 `PENDING_PAYMENT` 的订单，用 HTTP 直连 payment 查状态，PAID 就补成 `PAID`。
+
+验法（**全程不要重启 Kafka**，否则证明不了它不依赖 MQ）：
+
+1. 下单，记下订单号
+2. `docker compose stop kafka`
+3. 打支付回调 → 200，3 秒后订单仍是 `PENDING_PAYMENT`（确认事件真的丢了）
+4. 盯订单状态，不做任何操作
+
+实测 145 秒后变 `PAID`。这个数由「订单创建 2 分钟」+「job 60 秒一轮」决定，
+最坏约 3 分钟，远早于 15 分钟的超时关单，所以不会出现"付了钱又被关单"的情况。
+
+## 容器化怎么验## 容器化怎么验
 
 本机进程跑通不等于容器跑通：容器里的 `localhost` 不是宿主机，端口映射和容器内端口也不是一回事。
 换方式之后这套至少要跑一遍。

@@ -5,6 +5,98 @@
 
 ---
 
+## 2026-12-10（第二十九轮）：服务重启后的第一笔支付，事件必丢
+
+这轮三个目的：验证上一轮那个 try-catch 的兜底是否真存在、给容器补上资源和就绪约束、
+以及顺着冒烟的一次失败挖出一个冷启动缺陷。
+
+### 一、对账兜底验证过了：145 秒补上，不依赖 MQ
+
+第二十七轮给 `publishSucceeded` 加 try-catch 时说"事件丢了由订单侧对账任务兜底"，
+但那个兜底从来没在真实运行中验过——如果它不存在，那次修复就是把 500 换成了静默丢单。
+
+做法：下单 → 停 Kafka → 打支付回调 → 确认事件丢失（回调 200，订单仍 `PENDING_PAYMENT`）
+→ **Kafka 全程不重启**，盯订单状态。
+
+结果 145 秒后订单自己变成 `PAID`。原因是 `PaymentReconcileJob` 走的是 HTTP 直连 payment
+（`yichen.reconcile.payment.interval: 60s`、`initial-delay: 30s`，只捞 2 分钟前的 `PENDING_PAYMENT`），
+跟 Kafka 没关系。所以 MQ 挂了也不影响兜底，而且最慢 3 分钟就能补上，远早于 15 分钟关单。
+
+结论：第二十七轮那次修复的前提成立。
+
+### 二、容器补了内存上限和 Kafka healthcheck
+
+上一轮 `order-service` / `nacos` 双双被 OOM 杀掉（退出码 137），根因是没有单容器上限，
+一个容器涨内存会把整台机器拖垮。
+
+- 7 个业务服务 `mem_limit: 576m`（JVM 是 `-Xmx320m`，非堆约 150m）
+- kafka 640m、nacos 768m、mysql 512m、redis 192m
+- Kafka 补上 healthcheck：`kafka-broker-api-versions.sh --bootstrap-server localhost:9092`，
+  业务服务的 `depends_on.kafka` 从 `service_started` 改成 `service_healthy`
+
+用 API 版本查询而不是端口探测，是因为端口通不代表 broker 能接请求——这一点在下面第三节
+被反向证实了：healthcheck 通过之后，第一笔消息照样可能因为元数据没就绪发失败。
+
+加上限之后全栈起来，实际占用：nacos 659/768、kafka 548/640、gateway 433/576、
+mysql 427/512、order 385/576，都在线内。
+
+### 三、缺陷：每次重启后的第一笔支付，成功事件必丢
+
+改完 compose 后本地冒烟 26 项里挂了 2 项：「支付后订单变 PAID（3 秒内）」和连带的
+「已支付订单不可取消」。再跑一次又全过，说明不是稳定失败，于是单独做了对照实验。
+
+实验：Kafka 保持运行，只 `docker compose restart payment-service`，等 healthy 后立刻打一笔支付。
+
+| 轮次 | 回调 | 订单变 PAID | 事件发送失败日志 |
+| --- | --- | --- | --- |
+| 修复前 | 200 | 否 | **1** |
+| 修复后 | 200 | 是（1 秒内） | 0 |
+
+根因：`KafkaTemplate` 是懒初始化的，producer 在**第一笔业务消息**时才创建并拉元数据。
+而 `max.block.ms` 第二十三轮为了「Kafka 挂掉时别拖慢下单」调成了 500ms——
+首次拉元数据经常超过这个时间，于是重启后的第一笔 `send()` 直接抛
+`Topic ... not present in metadata after 500 ms`。
+
+后果：支付单已经是 `PAID`，事件丢了，订单停在 `PENDING_PAYMENT`，用户看到"付了钱但订单待支付"，
+2 分钟后被对账补上。功能上能自愈，但每次发布都会触发一次，属于必须修掉的体验缺陷。
+
+### 修法：启动时预热生产者
+
+`DomainEventPublisher` 加 `warmUp()`，在 `MqAutoConfiguration` 里用 `ApplicationRunner`
+在启动完成时调用，对两个已知 topic 各做一次 `partitionsFor`，把元数据拉取的开销挪到启动期。
+
+第一次预热一定会超时（producer 刚创建，请求还在路上），所以加了 3 次重试、间隔 500ms。
+这个数字是实测出来的：只做一次的话预热失败、首单却成功了——因为那次失败的调用
+顺带把后台的元数据拉取启动了。与其依赖这种副作用，不如显式重试到成功。
+
+预热失败不阻断启动：Kafka 本来就没起时会 warn 两条，应用照常起来。
+实测 Kafka 停着启动 payment：20 秒 healthy、登录 200、两条预热 warn。
+
+### 动到的文件
+
+- `deploy/docker-compose.yml`：7 个业务服务 + 4 个中间件的 `mem_limit`；Kafka healthcheck；
+  `depends_on.kafka` 改 `service_healthy`
+- `yichen-common/yichen-common-mq/src/main/java/com/yichen/common/mq/publisher/DomainEventPublisher.java`：
+  新增 `warmUp()` / `warmUpTopic()`
+- `yichen-common/yichen-common-mq/src/main/java/com/yichen/common/mq/config/MqAutoConfiguration.java`：
+  注册 `ApplicationRunner` 触发预热
+- `yichen-common/yichen-common-mq/pom.xml`：加 `spring-boot-starter-test`
+- `yichen-common/yichen-common-mq/src/test/java/com/yichen/common/mq/publisher/DomainEventPublisherWarmUpTest.java`（新建）：3 个用例
+- `docs/TESTING.md`、`README.md`：同步
+
+### 验证
+
+单测 common-mq 0 → **3**，全仓库 **136**。
+
+| 场景 | 结果 |
+| --- | --- |
+| Kafka 正常，重启 payment 后首单 | 2 轮实验：回调 200、订单 1 秒内 PAID、事件失败 0 次 |
+| Kafka 停着启动 payment | 20 秒 healthy、预热 warn 2 条、业务可用 |
+| 事件丢失后对账兜底 | 145 秒补成 PAID，Kafka 全程没起 |
+| 全栈 healthy | 11/11，Kafka 首次显示 `(healthy)` |
+
+---
+
 ## 2026-12-10（第二十八轮）：同一张退款单并发执行，退了 10 次
 
 上一轮补了退款金额的上限，这轮继续往执行环节看。结论比金额那条更严重。
