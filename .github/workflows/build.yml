@@ -112,8 +112,13 @@ jobs:
 
       # 两个商品、顺序相反、同时进场，专门压库存侧的加锁顺序；
       # 单商品压测永远压不出这类死锁
+      # 上一步 20 抢 5 跑完库存是 0，这里必须自己重置，否则场景 1/2/4 全部撞库存不足
       - name: 幂等（同 key 并发只成一单 / 失败不占锁）
-        run: python3 scripts/verify-idempotency.py
+        run: |
+          $COMPOSE exec -T mysql mysql -uroot -pyichen123456 \
+            -e "update yichen_inventory.t_inventory set available=100 where product_id=1001;"
+          $COMPOSE exec -T redis redis-cli DEL yichen:inventory:1001
+          python3 scripts/verify-idempotency.py
 
       - name: 交叉下单压测（两商品反向顺序并发）
         run: python3 scripts/stress-multi-item.py --concurrency 20 --rounds 3

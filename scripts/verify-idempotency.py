@@ -79,6 +79,17 @@ def main():
         return 2
     token = body["data"]["accessToken"]
 
+    # 库存不够时每一条断言都会以"重复提交/下单失败"的形式失败，看起来像幂等坏了，
+    # 其实是用例的前置条件没满足。先挡住，别让误导性的结论浪费排查时间。
+    need = args.concurrency + 10
+    current = stock()
+    if current < need:
+        print("[环境] 商品 1001 剩余库存 %d，本用例至少需要 %d。先重置再跑：" % (current, need))
+        print("  docker compose -f deploy/docker-compose.yml exec -T mysql mysql -uroot -pyichen123456 \\")
+        print("    -e \"update yichen_inventory.t_inventory set available=200 where product_id=1001;\"")
+        print("  docker compose -f deploy/docker-compose.yml exec -T redis redis-cli DEL yichen:inventory:1001")
+        return 2
+
     failures = []
 
     # 场景 1：失败的请求不能把 key 占住
