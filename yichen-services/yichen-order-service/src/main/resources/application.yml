@@ -51,8 +51,11 @@ spring:
       acks: all
       retries: 3
       properties:
-        # Broker 不可用时快速失败，避免阻塞业务线程占满请求
-        max.block.ms: 2000
+        # send() 只在元数据不可用（broker 挂掉）时才阻塞。实测正常下单整笔
+        # 0.08-0.10 秒，说明元数据命中缓存、平时不等待；Kafka 停服时每个请求
+        # 会在此处同步阻塞，取值直接决定"Kafka 挂了会不会把 Tomcat 线程占满"。
+        # 500ms 足够覆盖冷启动拉元数据，停服期间单笔最坏等待约 0.6 秒。
+        max.block.ms: 500
         request.timeout.ms: 3000
         delivery.timeout.ms: 5000
     consumer:
