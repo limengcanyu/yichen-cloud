@@ -22,7 +22,8 @@ spring:
       client:
         config:
           default:
-            connect-timeout: 2000
+            # 同 order-service：同机调用没必要等 2 秒才判定连不上
+            connect-timeout: 500
             read-timeout: 5000
       circuitbreaker:
         enabled: true

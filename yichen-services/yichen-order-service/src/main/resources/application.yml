@@ -22,7 +22,10 @@ spring:
       client:
         config:
           default:
-            connect-timeout: 2000
+            # 建连只给 500ms：同机容器间 RTT 是微秒级，2s 纯属浪费。
+            # 下游容器刚停的那几秒 TCP 连不上又拿不到 RST，请求会一直等到这个值，
+            # 实测 2s 时停服后前 5 秒每个请求都要等满
+            connect-timeout: 500
             read-timeout: 5000
       circuitbreaker:
         enabled: true

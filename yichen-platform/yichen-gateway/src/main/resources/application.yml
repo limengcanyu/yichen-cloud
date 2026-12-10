@@ -29,7 +29,8 @@ spring:
       server:
         webflux:
           httpclient:
-            connect-timeout: 3000
+            # 建连 1s 足够（下游都在同一台机器上）；死实例上等 3s 会白占 Netty 连接
+            connect-timeout: 1000
             response-timeout: 15s
           discovery:
             locator:
