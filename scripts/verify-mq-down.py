@@ -183,10 +183,20 @@ def main():
             print("库存按成功单数准确扣减：%d -> %d" % (before_stock, after_stock))
 
         # 反向证据：确认 Kafka 真的断了、发送真的失败了。没有这条，用例可能空转。
-        since = int(time.time() - stopped_at) + 5
-        logs = subprocess.run(["docker", "logs", "--since", "%ds" % since, ORDER_CONTAINER],
-                              capture_output=True, text=True)
-        failed = logs.stdout.count("事件发送失败") + logs.stderr.count("事件发送失败")
+        #
+        # 这里必须轮询，不能查一次就下结论：send() 是异步的，失败回调要等
+        # delivery.timeout.ms（5 秒）之后才会打日志。机器快的时候 5 单 3 秒就跑完了，
+        # 立刻查日志一条都没有，会误判成"异常被吞"。CI 上因为这个红过一次。
+        since = int(time.time() - stopped_at)
+        deadline = time.time() + 20
+        failed = 0
+        while True:
+            logs = subprocess.run(["docker", "logs", "--since", "%ds" % since, ORDER_CONTAINER],
+                                  capture_output=True, text=True)
+            failed = logs.stdout.count("事件发送失败") + logs.stderr.count("事件发送失败")
+            if failed > 0 or time.time() >= deadline:
+                break
+            time.sleep(1)
         if failed == 0:
             failures.append("日志里没有「事件发送失败」，可能 Kafka 没停成，或者异常被吞了")
         else:
