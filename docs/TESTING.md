@@ -172,7 +172,7 @@ YICHEN_REFUND_MOCK_FAIL_TIMES=1 YICHEN_REFUND_RETRY_INTERVAL=20s \
 
 首次退款失败会落 `attempts=1 / REFUNDING`，一个周期后自动转 `REFUNDED`。
 
-## 退款金额上限怎么验
+## 退款怎么验：金额、并发、重试
 
 `verify-refund.sh` 走的是"订单已关、钱已到账"那条路，它自己会构造退款金额，
 所以**看不出"金额传大了会怎样"**——而这正是最容易漏的地方。
@@ -182,7 +182,7 @@ python3 scripts/verify-refund.py                    # 默认 1001
 python3 scripts/verify-refund.py --product 1002
 ```
 
-13 项断言，5 组场景：
+16 项断言，6 组场景：
 
 | 场景 | 断言 |
 | --- | --- |
@@ -190,6 +190,7 @@ python3 scripts/verify-refund.py --product 1002
 | 全额退款 | 200 → `REQUIRED` → 手动 `mock-refund` → `REFUNDED` |
 | 同一订单重复建 | 200 且返回同一个 `refundNo` |
 | 部分退款 0.01 | 200 → `REFUNDED`，金额仍是 0.01 |
+| 并发执行同一张单（20 线程） | 全部 200、最终 `REFUNDED`、**渠道只被调用 1 次** |
 | 金额 0 / -5 | 400（`@Valid` 拦住，不落到业务层） |
 
 脚本用 `mock-refund` 手动推进状态机，不等 `RefundRetryJob` 的 60 秒，整个跑完二十来秒。
@@ -201,6 +202,39 @@ python3 scripts/verify-refund.py --product 1002
 也就是说少这道校验，多退的钱会真的出账。
 
 加之后同一个请求返回 409，消息里带两边金额：`退款金额 499.0 超过支付金额 399.00`。
+
+### 并发那条为什么必须数日志
+
+金额、状态这些断言都能从接口和数据库读出来，但**重复打款读不出来**：
+20 个线程同时执行同一张退款单，数据库里仍然只有一条记录、状态 `REFUNDED`、金额正确，
+接口全部 200——看上去完美。
+
+只有渠道侧的日志能说明真相：修复前 20 并发打出 10 条「渠道退款成功」，等于退了 10 份钱。
+所以脚本用 `docker logs` 数这个字符串，参数 `--payment-container` 指定容器名，
+传空则跳过这条断言（在没有 docker 的环境里不会误判成失败）。
+
+这条断言的成本是 1 秒，但它是唯一能抓住重复打款的检查。
+
+### 失败重试也要验，否则"修并发"可能把重试堵死
+
+加了执行租约之后，如果失败时不释放，退款单会卡 60 秒才能被重试——并发是修好了，
+可用性却坏了。用环境变量把渠道配成"前 2 次失败"来验：
+
+```bash
+cd deploy
+YICHEN_REFUND_MOCK_FAIL_TIMES=2 YICHEN_REFUND_RETRY_INTERVAL=10s \
+  MYSQL_PORT=3307 docker compose up -d payment-service
+```
+
+建单 → 手动执行一次（失败）→ 观察 `attempts` 与状态：
+
+| 时间 | 状态 | attempts |
+| --- | --- | --- |
+| 首次执行 | REFUNDING | 1 |
+| +10s | REFUNDING | 2 |
+| +15s | REFUNDED | 2 |
+
+跑完记得恢复：`MYSQL_PORT=3307 docker compose up -d payment-service`（不带变量就是默认 0 次失败）。
 
 ### 只守上界，不守"必须全额"
 

@@ -5,6 +5,99 @@
 
 ---
 
+## 2026-12-10（第二十八轮）：同一张退款单并发执行，退了 10 次
+
+上一轮补了退款金额的上限，这轮继续往执行环节看。结论比金额那条更严重。
+
+### 缺陷：execute 没有抢占，并发进来一个线程调一次渠道
+
+`RefundService.execute` 的顺序是「读单 → 判状态 → 调 `refundGateway.refund()` → 写回」。
+读和写之间没有任何互斥，而 `RefundRetryJob` 是独立调度线程、`mock-refund` 是 HTTP 线程，
+两者完全可以同时进入。
+
+实测：建一张 399.00 的退款单，然后 20 个线程同时调 `POST /internal/refunds/{refundNo}/mock-refund`：
+
+| 指标 | 修复前 | 修复后 |
+| --- | --- | --- |
+| HTTP 返回 | 20 个 200 | 20 个 200 |
+| 日志「渠道退款成功」 | **10 条** | **1 条** |
+| 日志「退款完成」 | 10 条 | 1 条 |
+| 数据库 | 一条单，`REFUNDED` | 一条单，`REFUNDED` |
+
+数据库完全看不出问题——只有一条退款单、状态正常、金额正确。**钱多退了 9 份。**
+这类缺陷单看接口返回和数据状态都验不出来，只能数渠道调用次数。
+
+为什么是 10 而不是 20：先到的线程把它推到 `REFUNDED` 之后，后到的读到终态就提前返回了。
+竞态窗口内正好挤进去 10 个。
+
+### 修法：执行租约
+
+`t_refund` 加一列 `executing_until`，调渠道之前先抢：
+
+```
+UPDATE t_refund
+   SET executing_until = now + 60s
+ WHERE refund_no = ?
+   AND status IN ('REQUIRED', 'REFUNDING')
+   AND (executing_until IS NULL OR executing_until < now)
+```
+
+一条 UPDATE 同时判定「状态未终态」和「租约为空或已过期」，`affected=1` 的那个线程才继续。
+其余线程直接返回当前状态，HTTP 仍是 200（幂等语义，调用方不用区分"我抢到了"和"别人在跑"）。
+
+选租约而不是别的方案的原因：
+
+- **不用 `version` 列做 CAS**：抢占后 version 变了，之后才读到数据的线程会以为自己是新的抢占者，挡不住
+- **不用 `SELECT ... FOR UPDATE` 包住整个执行**：渠道调用是远程 IO，长事务占连接，是明确的反模式
+- **不把 `REFUNDING` 当"执行中"**：它是失败后待重试的状态，混用会让重试走不通
+
+租约 60 秒到期，进程半路挂掉也不会把这张单永久卡死；`markRefunded` / `recordFailure`
+执行完都会把 `executing_until` 清空。**没有清空的话失败重试会被堵 60 秒**，这条也验了（见下）。
+
+### 顺带：markRefunded 的返回值之前没人看
+
+`markRefunded` 是条件更新、返回 boolean，但 `execute` 里忽略了返回值，
+不管更新成功与否都打「退款完成」。现在改成按返回值分别打 info / warn。
+
+### 动到的文件
+
+- `deploy/sql/01-schema.sql`：`t_refund` 加 `executing_until`
+- `yichen-services/yichen-payment-service/src/main/java/com/yichen/payment/entity/RefundEntity.java`：加字段
+- `yichen-services/yichen-payment-service/src/main/java/com/yichen/payment/service/RefundPersistService.java`：
+  新增 `tryAcquireExecution`；`markRefunded` / `recordFailure` 执行完释放租约
+- `yichen-services/yichen-payment-service/src/main/java/com/yichen/payment/service/RefundService.java`：
+  `execute` 先抢租约；`markRefunded` 返回值用于区分日志
+- `yichen-services/yichen-payment-service/src/test/java/com/yichen/payment/service/RefundServiceTest.java`：
+  加 `executeSkipsChannelWhenLeaseNotAcquired`，并给既有用例默认放行租约
+- `deploy/docker-compose.yml`：payment 暴露 `YICHEN_REFUND_MOCK_FAIL_TIMES` / `YICHEN_REFUND_RETRY_INTERVAL`
+- `scripts/verify-refund.py`：新增第 5 组并发场景，读容器日志数渠道调用次数
+- `docs/TESTING.md`、`README.md`：同步
+
+### 验证
+
+单测 payment 48 → **49**，全仓库 **133**。`verify-refund.py` 6 组 16 项本地全过。
+
+并发 20 线程后：渠道 1 次、19 条「正在被其他线程执行」日志、退款单 `REFUNDED`。
+
+失败重试链单独验了一次（`YICHEN_REFUND_MOCK_FAIL_TIMES=2`、`YICHEN_REFUND_RETRY_INTERVAL=10s`）：
+
+| 时间 | 状态 | attempts |
+| --- | --- | --- |
+| 首次执行 | REFUNDING | 1 |
+| +10s | REFUNDING | 2 |
+| +15s | REFUNDED | 2 |
+
+说明租约在失败后被正确释放，没有把重试堵死。
+
+### 环境上的一个插曲
+
+排查时发现 `order-service` 和 `nacos` 都 `Exited (137)`：Docker Desktop 的 7.7G 内存被 14 个容器
+（外加另一个项目）撑爆，内核按 OOM 顺序杀。Kafka 上一轮也是这么没的。
+本地验证时停掉 prometheus / grafana / zipkin / alertmanager 释放了约 1G，业务服务全部正常。
+compose 给 Kafka 加内存上限、给业务容器加 `mem_limit` 这件事留到后面单独做。
+
+---
+
 ## 2026-12-10（第二十七轮）：退款能退超支付金额，而且真的退出去过
 
 这轮验退款链路，验出两个缺陷，其中一个已经造成了实际资金损失。

@@ -139,7 +139,7 @@ jobs:
 
       # 退款金额上限是资金安全边界：曾经完全不校验，399 的支付单能建 499 的退款单，
       # 而且退款重试任务会真的把它退出去。这里同时守住"合法金额仍能退"的回归
-      - name: 退款链路（金额上限 / 部分退款 / 幂等 / 状态机）
+      - name: 退款链路（金额上限 / 部分退款 / 幂等 / 并发只打一次款）
         run: |
           $COMPOSE exec -T mysql mysql -uroot -pyichen123456 \
             -e "update yichen_inventory.t_inventory set available=50 where product_id=1001;"

@@ -273,6 +273,9 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
+      # 验退款失败重试链用：前 N 次渠道调用失败，间隔多久重试
+      YICHEN_REFUND_MOCK_FAIL_TIMES: ${YICHEN_REFUND_MOCK_FAIL_TIMES:-0}
+      YICHEN_REFUND_RETRY_INTERVAL: ${YICHEN_REFUND_RETRY_INTERVAL:-60s}
     ports:
       - "8205:8205"
     depends_on:

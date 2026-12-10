@@ -125,6 +125,11 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:8088", help="网关地址")
     parser.add_argument("--payment", default="http://127.0.0.1:8205", help="payment-service 直连地址")
     parser.add_argument("--product", type=int, default=1001)
+    parser.add_argument(
+        "--payment-container",
+        default="yichen-cloud-payment-service-1",
+        help="数渠道调用次数用的容器名，传空则跳过这条断言",
+    )
     args = parser.parse_args()
 
     print("退款链路验收 base=%s payment=%s product=%d" % (args.base, args.payment, args.product))
@@ -169,8 +174,40 @@ def main():
           "实际 %s" % (body.get("data") or {}).get("status"))
     check("退款金额保持 0.01 未被放大", Decimal(str((body.get("data") or {}).get("amount", -1))) == Decimal("0.01"))
 
-    # --- 5. 非法金额 ---
-    print("\n[5] 非法金额")
+    # --- 5. 并发执行同一张退款单：渠道只能被调一次 ---
+    print("\n[5] 并发执行同一张退款单（20 线程）")
+    order_no3, payment_no3, amount3 = create_paid_order(args.base, token, args.product)
+    status, body = refund_create(args.payment, order_no3, payment_no3, amount3)
+    refund_no3 = (body.get("data") or {}).get("refundNo", "")
+    check("退款单已就绪", status == 200 and bool(refund_no3), "实际 %s" % status)
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    time.sleep(1)
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        codes = list(pool.map(lambda _: refund_execute(args.payment, refund_no3)[0], range(20)))
+    check("20 并发没有 5xx", all(c < 500 for c in codes), "返回码 %s" % {c: codes.count(c) for c in set(codes)})
+    time.sleep(1)
+    status, body = refund_by_order(args.payment, order_no3)
+    check("退款单最终 REFUNDED", (body.get("data") or {}).get("status") == "REFUNDED",
+          "实际 %s" % (body.get("data") or {}).get("status"))
+
+    # 只有日志能证明渠道实际被调了几次——数据库里只有一条单，看状态是发现不了重复打款的
+    if args.payment_container:
+        import subprocess
+
+        digest = subprocess.run(
+            ["docker", "logs", "--since", "10m", args.payment_container],
+            capture_output=True,
+            text=True,
+        )
+        calls = (digest.stdout + digest.stderr).count("渠道退款成功 refundNo=" + refund_no3)
+        check("渠道只被调用 1 次", calls == 1, "实际 %d 次" % calls)
+    else:
+        print("  [SKIP] 未指定容器名，跳过渠道调用次数断言")
+
+    # --- 6. 非法金额 ---
+    print("\n[6] 非法金额")
     for bad in (0, -5):
         status, body = refund_create(args.payment, order_no2, payment_no2, Decimal(str(bad)))
         check("退 %s 元被参数校验拒绝" % bad, status == 400, "实际 %s %s" % (status, body.get("message")))
@@ -179,7 +216,7 @@ def main():
     if failures:
         print("FAILED %d 项: %s" % (len(failures), ", ".join(failures)))
         return 1
-    print("PASS 退款链路 5 组场景全部通过")
+    print("PASS 退款链路 6 组场景全部通过")
     return 0
 
 
