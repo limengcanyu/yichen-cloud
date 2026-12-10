@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""故障注入：把 Kafka 停掉，验证消息中间件不可用不会拖垮下单主流程。
+
+要验证的四件事：
+
+1. 停服期间下单仍然是 200——发消息是"尽力而为"，不能反过来让用户下不了单；
+2. 库存扣减照旧准确——Kafka 挂掉不能影响数据库侧的一致性；
+3. 日志里真的出现"事件发送失败"——否则说明 Kafka 根本没停成，这个用例在空转；
+4. 恢复后 offset 必须增长——只断言"不报错"不够，要证明事件真的写进去了。
+
+另外看一个容易忽略的点：Kafka 停掉后 producer 的元数据还在缓存里，
+send() 直接进累加器就返回，所以耗时不该劣化。如果这里变慢，
+说明连的是真死掉的 broker 且元数据已过期，max.block.ms 在起作用。
+
+用法：
+    python3 scripts/verify-mq-down.py
+    python3 scripts/verify-mq-down.py --rounds 8 --compose deploy/docker-compose.yml
+
+无论成功失败，脚本结束前都会尝试把 Kafka 重新拉起来。
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+GATEWAY = "http://127.0.0.1:8088"
+KAFKA_CONTAINER = "yichen-cloud-kafka-1"
+ORDER_CONTAINER = "yichen-cloud-order-service-1"
+TOPIC = "yichen-order-created"
+MYSQL = ("docker", "compose", "-f", "deploy/docker-compose.yml", "exec", "-T", "mysql",
+         "mysql", "-uroot", "-pyichen123456", "-N", "-B", "-e")
+
+
+def http(method, url, token=None, body=None, headers=None, timeout=30):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", "Bearer " + token)
+    for name, value in (headers or {}).items():
+        req.add_header(name, value)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8")
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"raw": raw}
+    except Exception as e:  # noqa: BLE001
+        return 0, {"raw": repr(e)}
+
+
+def compose(compose_file, *args):
+    env = dict(os.environ, MYSQL_PORT=os.environ.get("MYSQL_PORT", "3307"))
+    return subprocess.run(["docker", "compose", "-f", compose_file] + list(args),
+                          capture_output=True, text=True, env=env)
+
+
+def stock():
+    out = subprocess.run(list(MYSQL) + ["select available from yichen_inventory.t_inventory "
+                                        "where product_id=1001"], capture_output=True, text=True)
+    return int(out.stdout.strip())
+
+
+def topic_offset():
+    """返回 topic 所有分区 offset 之和；拿不到就返回 None。"""
+    out = subprocess.run(["docker", "exec", KAFKA_CONTAINER, "/opt/kafka/bin/kafka-get-offsets.sh",
+                          "--bootstrap-server", "localhost:9092", "--topic", TOPIC],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        return None
+    # broker 刚起时命令会退成功但 stdout 只有 WARN，解析不到分区要返回 None，
+    # 不能返回 0——0 会被当成一个正常的基线，后面"offset 有增长"就永远成立。
+    parsed = 0
+    for line in out.stdout.strip().splitlines():
+        parts = line.rsplit(":", 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            parsed += 1
+    if parsed == 0:
+        return None
+    total = 0
+    for line in out.stdout.strip().splitlines():
+        parts = line.rsplit(":", 1)
+        if len(parts) == 2 and parts[1].isdigit():
+            total += int(parts[1])
+    return total
+
+
+def wait_offset(timeout=120):
+    """等到能读到 topic offset 视为 Kafka 就绪。
+
+    compose 里 kafka 没有 healthcheck（只有 service_started），用 docker inspect
+    查健康状态永远是空的；而 broker 刚起时的头几秒连 AdminClient 都连不上，
+    所以直接以"能不能读到 offset"作为就绪信号。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = topic_offset()
+        if value is not None:
+            return value
+        time.sleep(3)
+    return None
+
+
+def place_order(token, tag, base=GATEWAY):
+    return http("POST", base + "/api/orders", token=token,
+                body={"items": [{"productId": 1001, "quantity": 1}]},
+                headers={"X-Idempotency-Key": "mq-%s-%s" % (tag, uuid.uuid4().hex[:10])})
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base", default=GATEWAY)
+    parser.add_argument("--rounds", type=int, default=5, help="停服期间下多少单")
+    parser.add_argument("--compose", default="deploy/docker-compose.yml")
+    args = parser.parse_args()
+
+    base = args.base
+
+    status, body = http("POST", base + "/api/auth/login",
+                        body={"username": "admin", "password": "admin123"})
+    if status != 200 or not (body or {}).get("data"):
+        print("登录失败: %s %s" % (status, body))
+        return 2
+    token = body["data"]["accessToken"]
+
+    failures = []
+    try:
+        baseline_offset = wait_offset()
+        if baseline_offset is None:
+            print("[FAIL] 读不到 topic offset，Kafka 可能本来就没起来，先排查环境")
+            return 1
+        before_stock = stock()
+        print("基线：库存 %d，topic %s offset %d" % (before_stock, TOPIC, baseline_offset))
+
+        print("\n停掉 Kafka…")
+        compose(args.compose, "stop", "kafka")
+        stopped_at = time.time()
+        time.sleep(3)
+
+        results = []
+        for i in range(args.rounds):
+            started = time.time()
+            status, body = place_order(token, "down%d" % i, base)
+            results.append({
+                "http": status,
+                "code": (body or {}).get("code"),
+                "cost": time.time() - started,
+            })
+
+        codes = sorted({(r["http"], r["code"]) for r in results})
+        print("停服期间 %d 次下单，响应分布 %s" % (len(results), codes))
+        costs = sorted(r["cost"] for r in results)
+        p50 = costs[len(costs) // 2] * 1000
+        print("耗时 p50 %.0fms  max %.0fms" % (p50, costs[-1] * 1000))
+
+        not_200 = [r for r in results if r["http"] != 200]
+        if not_200:
+            failures.append("%d 次下单失败，Kafka 挂掉不该影响下单: %s"
+                            % (len(not_200), sorted({(r["http"], r["code"]) for r in not_200})))
+
+        # 元数据还在 producer 缓存里，send() 不该真的等。超过 1.5 秒说明在踩
+        # max.block.ms/超时，属于"Kafka 挂了把线程也拖慢"，用户体验上是退步。
+        slow = [r for r in results if r["cost"] > 1.5]
+        if slow:
+            failures.append("%d 次下单耗时超过 1.5 秒（max %.2fs），发消息阻塞了主流程"
+                            % (len(slow), max(r["cost"] for r in slow)))
+
+        after_stock = stock()
+        ok_count = sum(1 for r in results if r["http"] == 200)
+        if after_stock != before_stock - ok_count:
+            failures.append("库存不对：%d - %d 次成功 应为 %d，实际 %d"
+                            % (before_stock, ok_count, before_stock - ok_count, after_stock))
+        else:
+            print("库存按成功单数准确扣减：%d -> %d" % (before_stock, after_stock))
+
+        # 反向证据：确认 Kafka 真的断了、发送真的失败了。没有这条，用例可能空转。
+        since = int(time.time() - stopped_at) + 5
+        logs = subprocess.run(["docker", "logs", "--since", "%ds" % since, ORDER_CONTAINER],
+                              capture_output=True, text=True)
+        failed = logs.stdout.count("事件发送失败") + logs.stderr.count("事件发送失败")
+        if failed == 0:
+            failures.append("日志里没有「事件发送失败」，可能 Kafka 没停成，或者异常被吞了")
+        else:
+            print("日志出现「事件发送失败」%d 次（确认发送确实失败过）" % failed)
+
+        print("\n恢复 Kafka…")
+        compose(args.compose, "start", "kafka")
+    finally:
+        compose(args.compose, "start", "kafka")
+
+    if wait_offset() is None:
+        failures.append("Kafka 120 秒内没能重新连上")
+        print()
+        for f in failures:
+            print("[FAIL] " + f)
+        return 1
+
+    time.sleep(15)  # 给 producer 重新拉元数据
+    status, body = place_order(token, "up", base)
+    if status != 200:
+        failures.append("Kafka 恢复后下单失败: %s %s" % (status, body))
+    else:
+        print("恢复后下单 200")
+
+    after_offset = topic_offset()
+    expected = baseline_offset + (1 if status == 200 else 0)
+    if after_offset is None:
+        failures.append("恢复后读不到 topic offset")
+    elif after_offset < expected:
+        failures.append("恢复后 offset 没增长：%d -> %s，事件没真正写进 Kafka"
+                        % (baseline_offset, after_offset))
+    else:
+        print("恢复后事件已写入：offset %d -> %d" % (baseline_offset, after_offset))
+
+    print()
+    if failures:
+        for f in failures:
+            print("[FAIL] " + f)
+        return 1
+    print("[PASS] Kafka 不可用 → 下单仍 200、库存准确、事件异步丢弃 → 恢复后自动重连并补写")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

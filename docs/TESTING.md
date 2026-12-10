@@ -246,6 +246,37 @@ python3 scripts/stress-order.py --stock 5 --concurrency 20
 - 别用 `update ... set available=5, version=version+1` 之外的方式改库存——`version` 是乐观锁依据，
   不 +1 会让并发的 `updateById` 全部失配。
 
+## Kafka 挂掉怎么验
+
+```bash
+python3 scripts/verify-mq-down.py            # 停 Kafka → 下 5 单 → 恢复
+```
+
+消息中间件不该成为下单的硬依赖，四件事都要成立：
+
+1. 停服期间下单仍然 200；
+2. 库存按成功单数准确扣减；
+3. 日志里出现「事件发送失败」——这条是反向证据，没有它说明 Kafka 根本没停成，用例在空转；
+4. 恢复后 **offset 必须增长**。只断言"不报错"不够，事件被静默吞掉时同样不报错。
+
+### 为什么耗时会有两种表现
+
+`send()` 只在元数据不可用时才阻塞：
+
+- producer 还缓存着元数据 → 直接进累加器，下单 0.10 秒；
+- 服务重启过 / 元数据过期 → 真的等，耗时 ≈ `max.block.ms`。
+
+所以"Kafka 挂了但下单变慢"通常只在后者出现。当前 `max.block.ms: 500`，
+最坏约 0.6 秒。这个值不能随手调大：它是同步占 Tomcat 线程的，Kafka 长时间不可用时
+线程池可能被占满，连不依赖 Kafka 的接口也会受影响。
+
+### 注意
+
+- compose 里 kafka **没有 healthcheck**（`depends_on` 用的是 `service_started`），
+  不要用 `docker inspect` 判断就绪，以能否读到 topic offset 为准；
+- `ORDER_CREATED` 目前没有消费者，这个事件丢失不影响业务；
+  `PAYMENT_SUCCEEDED` 有消费者，丢了会让订单停在待支付，靠 `PaymentReconcileJob` 兜底。
+
 ## CI 里怎么验
 
 CI 是两个 job，`integration` 依赖 `verify`，前者红了后者不会跑。

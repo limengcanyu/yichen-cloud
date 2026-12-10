@@ -117,6 +117,11 @@ jobs:
           $COMPOSE exec -T redis redis-cli DEL yichen:inventory:1001
           python3 scripts/verify-degrade.py
 
+      # 停 Kafka 时不需要 order-service 重启，元数据还在 producer 缓存里；
+      # 但这个用例能抓住"把发消息改成同步等待"这类回归——那种改动会让下单直接被 Kafka 拖住。
+      - name: 消息中间件故障注入（停 Kafka，验下单不受影响）
+        run: python3 scripts/verify-mq-down.py
+
       - name: 失败时导出容器日志
         if: failure()
         run: |
