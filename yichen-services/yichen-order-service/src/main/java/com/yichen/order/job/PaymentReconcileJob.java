@@ -36,6 +36,19 @@ public class PaymentReconcileJob {
     private static final int BATCH_SIZE = 50;
     private static final long MIN_AGE_MINUTES = 2L;
 
+    /**
+     * 单次执行最多连续补几批。
+     *
+     * <p>只补一批的话吞吐被锁死在 {@code BATCH_SIZE / interval} = 50 单/分钟，而实测单批
+     * 50 单只需 0.3~0.7 秒，60 秒周期里几乎全程空闲。下单能力是每分钟数百单，一旦事件
+     * 大面积丢失，积压永远追不上，订单会在补完之前先被超时关单。这里在单次执行内连续
+     * 补多批，把吞吐提高到只受 Feign 速度限制。
+     */
+    private static final int MAX_BATCHES_PER_RUN = 10;
+
+    /** 单次执行的时间预算，防止积压极大时长时间占用调度线程、也避免拖到下一轮开始 */
+    private static final long MAX_DURATION_MILLIS = 20_000L;
+
     private final OrderMapper orderMapper;
     private final OrderPersistService persistService;
     private final PaymentClient paymentClient;
@@ -51,15 +64,49 @@ public class PaymentReconcileJob {
             initialDelayString = "${yichen.reconcile.payment.initial-delay:30s}",
             fixedDelayString = "${yichen.reconcile.payment.interval:60s}")
     public void reconcilePaymentStatus() {
-        List<OrderEntity> candidates = orderMapper.selectList(new LambdaQueryWrapper<OrderEntity>()
+        long deadline = System.currentTimeMillis() + MAX_DURATION_MILLIS;
+        // 按 id 递增游标翻页：一轮里不重复捞同一批，未支付的订单也不会把后面的堵死
+        long cursor = 0L;
+        int scanned = 0;
+        int fixed = 0;
+        for (int batch = 0; batch < MAX_BATCHES_PER_RUN; batch++) {
+            List<OrderEntity> candidates = fetchBatch(cursor);
+            if (candidates.isEmpty()) {
+                break;
+            }
+            scanned += candidates.size();
+            fixed += reconcile(candidates);
+            Long lastId = candidates.get(candidates.size() - 1).getId();
+            if (candidates.size() < BATCH_SIZE) {
+                break;
+            }
+            if (lastId == null || lastId <= 0L) {
+                // 主键异常时无法继续翻页，宁可停下也不要拿同一批反复重试
+                log.warn("对账补偿游标异常，提前结束本轮 lastId={}", lastId);
+                break;
+            }
+            cursor = lastId;
+            if (System.currentTimeMillis() >= deadline) {
+                log.warn("对账补偿超出单次时间预算，剩余积压留给下一轮 已扫描={} 已补齐={}", scanned, fixed);
+                break;
+            }
+        }
+        if (fixed > 0) {
+            log.info("对账补偿完成 扫描={} 补齐={}", scanned, fixed);
+        }
+    }
+
+    private List<OrderEntity> fetchBatch(long cursor) {
+        return orderMapper.selectList(new LambdaQueryWrapper<OrderEntity>()
                 .eq(OrderEntity::getStatus, "PENDING_PAYMENT")
                 .isNotNull(OrderEntity::getPaymentNo)
                 .lt(OrderEntity::getCreateTime, LocalDateTime.now().minusMinutes(MIN_AGE_MINUTES))
+                .gt(OrderEntity::getId, cursor)
                 .orderByAsc(OrderEntity::getId)
                 .last("limit " + BATCH_SIZE));
-        if (candidates.isEmpty()) {
-            return;
-        }
+    }
+
+    private int reconcile(List<OrderEntity> candidates) {
         int fixed = 0;
         for (OrderEntity order : candidates) {
             try {
@@ -77,8 +124,6 @@ public class PaymentReconcileJob {
                 log.warn("对账补偿失败 orderNo={}", order.getOrderNo(), ex);
             }
         }
-        if (fixed > 0) {
-            log.info("对账补偿完成 扫描={} 补齐={}", candidates.size(), fixed);
-        }
+        return fixed;
     }
 }
