@@ -171,3 +171,24 @@ YICHEN_REFUND_MOCK_FAIL_TIMES=1 YICHEN_REFUND_RETRY_INTERVAL=20s \
 ```
 
 首次退款失败会落 `attempts=1 / REFUNDING`，一个周期后自动转 `REFUNDED`。
+
+## 告警怎么验
+
+告警"规则写好"不等于能用，要看它真的推到接收端。整条链路：
+
+Prometheus 规则命中 → Alertmanager 分组 → webhook 推给接收端
+
+一条命令跑完（13 项，约 2 分钟）：`scripts/verify-alert.sh`
+
+它做的事：
+
+1. 检查 Prometheus / Alertmanager 就绪，inventory 当前 `up=1`；
+2. 起本地接收端 `scripts/alert-sink.py`（默认 9099，落盘 `/tmp/yichen-alerts.jsonl`）；
+3. 停掉 inventory，等 `YichenServiceDown` 触发——scrape 15s 抓两次 + `for: 1m` + `group_wait: 10s`，
+   大约 100 秒；
+4. 核对接收端收到 firing，且 Alertmanager `/api/v2/alerts` 里也能看到；
+5. 把 inventory 拉回来，等 resolved 自动解除（验证 `send_resolved: true`）；
+6. 抽查落盘 JSON 的 labels 与 annotations。
+
+换真实群机器人时改 `deploy/alertmanager/alertmanager.yml` 的 receiver。注意飞书/钉钉机器人的
+报文结构和 Alertmanager 的 webhook 格式不同，直接把 URL 指过去会 400，中间需要一个适配层。

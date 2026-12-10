@@ -1,0 +1,29 @@
+global:
+  resolve_timeout: 1m
+
+# 本地验证用：告警推到宿主机上的 scripts/alert-sink.py，先验链路再换真实机器人。
+# 换成飞书/钉钉时只改 receivers 里那一段，route 不用动。
+route:
+  receiver: local-sink
+  group_by: [alertname, instance]
+  # 默认 group_wait 30s，本地验证时把这个等待压到 10s
+  group_wait: 10s
+  group_interval: 30s
+  repeat_interval: 1h
+
+receivers:
+  - name: local-sink
+    webhook_configs:
+      - url: http://host.docker.internal:9099/alert
+        send_resolved: true
+
+  # 真实群机器人示例（取消注释、填 webhook 后把 route.receiver 指过来）：
+  #
+  # - name: feishu
+  #   webhook_configs:
+  #     - url: https://open.feishu.cn/open-apis/bot/v2/hook/<你的 key>
+  #       send_resolved: true
+  #
+  # 注意：飞书/钉钉的机器人协议和 Alertmanager 默认 webhook 格式不一样，
+  # 直接用会报 400，中间需要一个适配层（把 Alertmanager 的 JSON 转成
+  # {"msg_type":"text","content":{"text":"..."}} 之类的结构）。

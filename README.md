@@ -84,9 +84,12 @@ mvn spotless:apply   # 格式不合规时自动修
 
 ```bash
 cd deploy
-docker compose up -d
-docker compose ps          # 等待 mysql / nacos / kafka 均为 healthy 或 running
+MYSQL_PORT=3307 docker compose up -d   # 3306 常被别的项目占着，本项目统一映射到 3307
+docker compose ps                      # 等待 mysql / nacos / kafka 均为 healthy 或 running
 ```
+
+`MYSQL_PORT` 必须显式传：compose 里是 `${MYSQL_PORT:-3306}`，默认 3306，本机若已有别的
+MySQL 占着 3306，容器会直接起不来（`Bind for 127.0.0.1:3306 failed: port is already allocated`）。
 
 compose 里没有写死 `container_name`，容器名由项目名生成（`yichen-cloud-mysql-1` 这类），
 避免和本机其它项目的同名容器（`yichen-redis`、`yichen-mysql`）冲突；也正因如此，请用
@@ -96,9 +99,10 @@ compose 里没有写死 `container_name`，容器名由项目名生成（`yichen
 | --- | --- | --- |
 | Nacos | http://127.0.0.1:8848/nacos | 本地已关闭鉴权 |
 | Zipkin | http://127.0.0.1:9411 | 链路查询 |
-| Prometheus | http://127.0.0.1:9090 | 指标 |
+| Prometheus | http://127.0.0.1:9090 | 指标与告警规则 |
+| Alertmanager | http://127.0.0.1:9093 | 告警分组与分发 |
 | Grafana | http://127.0.0.1:3000 | admin / admin |
-| MySQL | 127.0.0.1:3306 | root / yichen123456 |
+| MySQL | 127.0.0.1:3307 | root / yichen123456 |
 | Kafka | 127.0.0.1:29092 | 宿主机入口 |
 
 ### 2. 编译并启动服务
@@ -283,6 +287,10 @@ Feign 拦截器自动携带，同时透传用户令牌与 traceId。
 - 告警规则在 `deploy/prometheus/rules.yml`（随 compose 挂载）：实例掉线、5xx 占比 > 5%、
   429 持续、堆内存 > 85%、下单 P95 > 1s。HTTP 直方图已在各服务开启（`percentiles-histogram`），
   否则 Prometheus 只有 count/sum/max，算不出 P95。
+- 告警投递已打通：规则命中 → Alertmanager（9093）分组 → webhook 推给接收端。本地接收端是
+  `scripts/alert-sink.py`（落盘 `/tmp/yichen-alerts.jsonl`），`scripts/verify-alert.sh` 会停掉
+  inventory 实测一遍 firing 与 resolved。换飞书/钉钉只改 `deploy/alertmanager/alertmanager.yml`
+  的 receiver，但两家机器人的报文格式与 Alertmanager 不同，需要一个适配层。
 
 ## 版本与升级注意
 

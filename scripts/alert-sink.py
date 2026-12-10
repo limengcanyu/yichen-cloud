@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""本地告警接收端：假装成群机器人，把 Alertmanager 推来的 webhook 落盘并打印摘要。
+
+先验链路、后接真机器人：
+  Alertmanager → 本脚本（HTTP 200）→ /tmp/yichen-alerts.jsonl
+换成飞书/钉钉时，把 deploy/alertmanager/alertmanager.yml 的 receiver 换掉即可，
+本脚本可以继续留着当"链路探针"。
+
+用法：
+    scripts/alert-sink.py                       # 监听 9099，写 /tmp/yichen-alerts.jsonl
+    scripts/alert-sink.py --port 9099 --out /tmp/other.jsonl
+"""
+import argparse
+import json
+import sys
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ARGS = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if not self.path.startswith("/alert"):
+            self.send_error(404, "only /alert")
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            print(f"[sink] 收到非法 JSON：{exc}", flush=True)
+            self.send_error(400, "invalid json")
+            return
+
+        record = {"receivedAt": datetime.now().isoformat(timespec="seconds"), "payload": payload}
+        with open(ARGS.out, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        # 打印人眼可读的一行摘要，方便边跑边看
+        for alert in payload.get("alerts", []):
+            labels = alert.get("labels", {})
+            print(
+                f"[sink] {alert.get('status', '?'):8s} "
+                f"{labels.get('alertname', '?')} "
+                f"{labels.get('instance') or labels.get('application', '')}",
+                flush=True,
+            )
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+
+    def do_GET(self):
+        # Alertmanager 探活/人工 curl 用
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps({"ok": True, "out": ARGS.out}).encode())
+
+    def log_message(self, *args):  # 关掉默认的每请求一行日志，避免刷屏
+        pass
+
+
+def main():
+    global ARGS
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=9099)
+    parser.add_argument("--out", default="/tmp/yichen-alerts.jsonl")
+    ARGS = parser.parse_args()
+
+    server = ThreadingHTTPServer(("0.0.0.0", ARGS.port), Handler)
+    print(f"[sink] 监听 :{ARGS.port}，告警写入 {ARGS.out}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("[sink] 退出", flush=True)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

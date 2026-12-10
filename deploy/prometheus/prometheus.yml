@@ -6,6 +6,13 @@ global:
 rule_files:
   - /etc/prometheus/rules.yml
 
+# 规则命中后推给 Alertmanager，再由它按 route 分发给 receiver
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
 scrape_configs:
   - job_name: yichen-services
     metrics_path: /actuator/prometheus

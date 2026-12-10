@@ -5,6 +5,42 @@
 
 ---
 
+## 2026-12-10（第十四轮）：告警投递
+
+前十三轮里 `deploy/prometheus/rules.yml` 那 5 条规则一直是"只算不通知"：Prometheus 会把
+`YichenServiceDown` 标成 firing，但没有任何东西把它送到人面前。运维闭环里限流、重试、DLT、
+对账、超时回补都有了，唯独"出事了要让人知道"是空的。
+
+### 加了什么
+
+- `deploy/alertmanager/alertmanager.yml`：route + webhook receiver 指向本地接收端，
+  `group_wait` 压到 10s（默认 30s，本地验证不用干等）；
+- `deploy/prometheus/prometheus.yml`：加 `alerting` 段指向 `alertmanager:9093`；
+- `deploy/docker-compose.yml`：加 alertmanager 容器（9093，配置只读挂载）；
+- `scripts/alert-sink.py`：本地告警接收端，逐条打印摘要并落盘 `/tmp/yichen-alerts.jsonl`；
+- `scripts/verify-alert.sh`：停 inventory → 等 firing → 恢复 → 等 resolved，共 13 项检查。
+
+### 验证（13 项全过，约 2 分钟）
+
+- 停 inventory 后约 100 秒收到 firing：`YichenServiceDown` / `host.docker.internal:8203` / critical；
+- Alertmanager `/api/v2/alerts` 同步可见该告警；
+- inventory 拉回后收到 resolved，说明 `send_resolved: true` 生效；
+- 落盘 JSON 的 labels（alertname/instance/severity）与 annotations.summary 完整。
+
+### 两个坑
+
+- **`docker compose up -d` 在 3306 被占时整批失败**。compose 里是 `${MYSQL_PORT:-3306}`，
+  默认 3306，而本机 3306 被另一套项目占着，mysql 起不来还连带中断 nacos/prometheus/grafana。
+  必须 `MYSQL_PORT=3307 docker compose up -d`。README 原来写的是 3306，与实际不符，已改正。
+- **`$VAR）` 全角括号紧跟变量，第 6 次踩**。`bad "Prometheus 不可达（$PROM），..."` 直接报
+  `PROM: unbound variable`——全角右括号被当成变量名的一部分。脚本里统一改成 `${PROM}`。
+
+### 还差一步
+
+真发到群里还差适配层：飞书/钉钉机器人的报文结构与 Alertmanager 的 webhook JSON 不同，
+直接把机器人 URL 填进 receiver 会 400。配置示例已写在 `alertmanager.yml` 的注释里，
+需要时再加一个把 JSON 转成 `{"msg_type":"text","content":{"text":"..."}}` 的小服务。
+
 ## 2026-12-10（第十三轮）：代码规范与 CI
 
 前十二轮的验证全靠手工命令，代码本身没有任何机器校验：没有格式化工具、没有静态检查、没有 CI。
