@@ -2,6 +2,7 @@ package com.yichen.common.mq.config;
 
 import com.yichen.common.mq.codec.EventEnvelopeCodec;
 import com.yichen.common.mq.publisher.DomainEventPublisher;
+import org.springframework.boot.ApplicationRunner;
 import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
@@ -24,5 +25,15 @@ public class MqAutoConfiguration {
     public DomainEventPublisher domainEventPublisher(
             KafkaTemplate<String, String> kafkaTemplate, EventEnvelopeCodec eventEnvelopeCodec) {
         return new DomainEventPublisher(kafkaTemplate, eventEnvelopeCodec);
+    }
+
+    /**
+     * 启动完成后预热生产者。放在 ApplicationRunner 里而不是构造期，
+     * 是为了等整个上下文就绪；预热期间最长阻塞 2 × max.block.ms。
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public ApplicationRunner kafkaProducerWarmUp(DomainEventPublisher publisher) {
+        return args -> publisher.warmUp();
     }
 }
