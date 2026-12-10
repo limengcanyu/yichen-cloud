@@ -246,6 +246,27 @@ python3 scripts/stress-order.py --stock 5 --concurrency 20
 - 别用 `update ... set available=5, version=version+1` 之外的方式改库存——`version` 是乐观锁依据，
   不 +1 会让并发的 `updateById` 全部失配。
 
+## CI 里怎么验
+
+CI 是两个 job，`integration` 依赖 `verify`，前者红了后者不会跑。
+本地跑全套等价于这两个脚本连跑：
+
+```bash
+mvn -B -ntp verify                                     # 格式 + 静态检查 + 128 单测
+python3 scripts/smoke.py                               # 26 项接口冒烟
+python3 scripts/stress-order.py --stock 5 --concurrency 20
+python3 scripts/verify-degrade.py
+```
+
+CI 上不起 prometheus / alertmanager / grafana / zipkin，所以 `verify-alert.sh`
+不在 CI 里跑，告警链路仍靠本机验证。改告警规则时别忘了本地补一次。
+
+端口差异要注意：本机栈用 `MYSQL_PORT=3307`（3306 被别的项目占），CI 用默认 3306。
+workflow 里用 job 级 `MYSQL_PORT` 显式声明，脚本读同一个变量，两边才不会错位。
+
+失败时 CI 会把所有容器日志打成 `container-logs` artifact，先看
+`yichen-cloud-order-service-1.log` 里的异常栈，再看 `ps.txt` 确认哪个容器没起来。
+
 ## 下游挂掉怎么验
 
 前面所有用例验的都是"正常返回"和"业务失败"（库存不足）。真正该问的是：
