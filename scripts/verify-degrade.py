@@ -56,6 +56,8 @@ def http(method, url, token=None, body=None, headers=None, timeout=30):
 
 
 def compose(compose_file, *args):
+    # 沿用调用方的 MYSQL_PORT（本机 3307，CI 默认 3306），
+    # 保证脚本操作的 composes 项目与当前运行中的栈是同一套。
     env = dict(os.environ, MYSQL_PORT=os.environ.get("MYSQL_PORT", "3307"))
     return subprocess.run(["docker", "compose", "-f", compose_file] + list(args),
                           capture_output=True, text=True, env=env)

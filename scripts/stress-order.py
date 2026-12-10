@@ -14,7 +14,7 @@
 
 压测前需要自行把库存改成目标值并清缓存，脚本不改数据库，避免"用被测代码修改被测数据"：
     docker compose -f deploy/docker-compose.yml exec -T mysql \\
-        mysql -uroot -proot -e "update yichen_inventory.t_inventory set available=5, version=version+1 where product_id=1001"
+        mysql -uroot -pyichen123456 -e "update yichen_inventory.t_inventory set available=5, version=version+1 where product_id=1001"
     docker compose -f deploy/docker-compose.yml exec -T redis redis-cli DEL yichen:inventory:1001
 """
 
