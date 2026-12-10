@@ -5,6 +5,61 @@
 
 ---
 
+## 2026-12-10（第十六轮）：业务服务镜像化
+
+到第十五轮为止，8 个中间件都在容器里，7 个业务服务却还靠 `start-all.sh` 在本机起。
+换一台机器，得先装 JDK、配好 JAVA_HOME、再跑一遍脚本——这算不上「能跑起来」。
+
+### 镜像怎么做的
+
+`deploy/Dockerfile` 只有一个：`eclipse-temurin:21-jre` + `COPY target/*.jar`，6 行。
+编译留在宿主机，因为 7 个服务共用一套父子工程，在镜像里各跑一次 Maven 会把依赖下载 7 遍，
+出问题也无从下手。约定顺序因此固定为「先 `mvn package`，再 `docker compose build`」。
+
+compose 里 7 个服务的 `build.context` 指向各自模块目录，`dockerfile` 用
+`../../deploy/Dockerfile`（Dockerfile 不必在上下文内），一份文件服务 7 个镜像。
+
+### 配置怎么迁过去的
+
+`application.yml` 原本就用 `${MYSQL_HOST:127.0.0.1}` 这类占位符，所以一行代码没改，
+只在 compose 里加了一份 `x-java-env` 锚点注入容器内地址：
+
+```yaml
+NACOS_SERVER_ADDR: nacos:8848
+MYSQL_HOST: mysql
+KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
+```
+
+宿主映射出去的 3307 / 29092 和容器内监听的 3306 / 9092 是两套值，这是容器化最容易踩的地方。
+`SERVER_PORT` 只有网关需要（其余服务端口写在 yml 里）。
+
+健康检查用 `bash -c 'echo > /dev/tcp/127.0.0.1/<port>'`：jre 镜像里没有 curl 也没有 wget，
+而 eclipse-temurin 自带 bash，`/dev/tcp` 是零依赖的端口探测。
+
+### 实跑结果
+
+- `mvn verify` 全绿后 `docker compose build` 7 个镜像，构建 20 秒内完成（只 COPY jar）；
+- `up -d` 后约 **75 秒** 7 个业务容器全部 `healthy`（等 mysql/nacos/redis 健康才起服务）；
+- `smoke.py` **26/26** 通过，支付后订单 3 秒内变 PAID，退款、取消、库存一致性全部正常；
+- Prometheus 7 个 target 全部 `up`，`sum(up{job="yichen-services"}) = 7`；
+- 定时任务单独验证：把 `YICHEN_ORDER_TIMEOUT_MINUTES` 临时设为 0，下一个不支付的订单，
+  45 秒后变 `CANCELLED`，库存 44→43→44（扣减后回补），确认容器里 `@Scheduled` 正常。
+
+### 两个坑
+
+- **`sum(up)` 一度是 14**。Prometheus 重启后，旧的 `host.docker.internal:*` 序列还留在 TSDB 里，
+  instant query 默认回看 5 分钟，于是新旧各 7 条同时返回。等 5 分钟旧序列过期就正常了——
+  看板上「在线实例」在切换方式后的几分钟内会翻倍，不是配置错误。
+- **订单超时任务「没报错」不等于「在跑」**。它在没有候选订单时直接 `return`，一条日志都不留。
+  只能用把阈值压到 0 的办法验证，这个手法已写进 `docs/TESTING.md`。
+
+### 两种运行方式
+
+容器化（`docker compose up -d --build`）适合交付与整栈回归；本机进程（`scripts/start-all.sh`）
+适合改一个服务就重启一个。两者端口完全相同，不能同时跑；切回本机进程还要把
+Prometheus 抓取目标改回 `host.docker.internal:<端口>`，README 与 TESTING 都已标注。
+
 ## 2026-12-10（第十五轮）：Grafana 看板与压测
 
 第十四轮把告警打通了，但指标只有 Prometheus 的裸数据，Grafana 容器跑着却是空的；

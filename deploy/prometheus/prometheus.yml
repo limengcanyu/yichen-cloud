@@ -18,14 +18,14 @@ scrape_configs:
     metrics_path: /actuator/prometheus
     static_configs:
       - targets:
-          # 网关端口来自 yichen-gateway 的 server.port: ${SERVER_PORT:8088}
-          # （默认 8088，因为本机 8080 常被其它工程占用）；改端口时这里要同步
-          - host.docker.internal:8088   # gateway
-          - host.docker.internal:8200   # auth
-          - host.docker.internal:8201   # user
-          - host.docker.internal:8202   # product
-          - host.docker.internal:8203   # inventory
-          - host.docker.internal:8204   # order
-          - host.docker.internal:8205   # payment
+          # 业务服务已进容器，这里直接用 compose 的服务名解析（同一个桥接网络）
+          # 如果改用 scripts/start-all.sh 在本机起进程，要换成 host.docker.internal:<端口>
+          - gateway:8088
+          - auth:8200
+          - user-service:8201
+          - product-service:8202
+          - inventory-service:8203
+          - order-service:8204
+          - payment-service:8205
         labels:
           env: local

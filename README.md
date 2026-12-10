@@ -55,7 +55,8 @@ yichen-cloud
 │   ├── verify-query.sh            # 主动查单验证（回调丢失时反查渠道补单）
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
-│   ├── docker-compose.yml         # MySQL / Redis / Nacos / Kafka / Zipkin / Prometheus / Grafana
+│   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
+│   ├── Dockerfile                 # 业务服务运行镜像（只装 jar，编译在宿主机）
 │   ├── sql/                       # 建库建表 + 演示数据（首次启动自动执行）
 │   ├── nacos-config/              # 配置中心示例（可选）
 │   └── prometheus/                # 采集配置 + 告警规则（rules.yml）
@@ -105,13 +106,32 @@ compose 里没有写死 `container_name`，容器名由项目名生成（`yichen
 | MySQL | 127.0.0.1:3307 | root / yichen123456 |
 | Kafka | 127.0.0.1:29092 | 宿主机入口 |
 
-### 2. 编译并启动服务
+### 2. 启动服务（两种方式，二选一）
+
+两种方式占用同一批端口（8088、8200~8205），**不能同时跑**。先在根目录编译：
 
 ```bash
-# 根目录：先编译
-mvn -DskipTests install
+mvn -DskipTests package
+```
 
-# 再一键启动 7 个服务（已监听的端口会跳过，起完自动做健康检查）
+**方式 A：整栈容器化（换台机器也能一条命令跑起来）**
+
+```bash
+cd deploy
+MYSQL_PORT=3307 docker compose up -d --build
+docker compose ps        # 7 个业务服务等到 healthy，约 75 秒
+```
+
+镜像里只有 jar，不跑 Maven——7 个服务共用一套父子工程，在镜像里各编译一次会把依赖下载 7 遍。
+所以顺序固定是「先宿主 `mvn package`，再 `docker compose build`」。
+
+容器内的服务之间用 compose 服务名互访（`mysql:3306`、`kafka:9092`、`nacos:8848`），
+和宿主机映射出去的端口（`3307`、`29092`）不是一回事，这个区别最容易踩。
+
+**方式 B：本机进程（改完代码只重启一个服务时更快）**
+
+```bash
+# 一键启动 7 个服务（已监听的端口会跳过，起完自动做健康检查）
 scripts/start-all.sh
 
 # 只重启某几个
@@ -122,6 +142,10 @@ scripts/start-all.sh order payment
 脚本做的事，就是以前手工敲的那一长串：按 `MYSQL_PORT=3307` 起 jar、把日志写到
 `/tmp/run-<jar 名>.log`、pid 落到 `.run/`，然后逐个 `/actuator/health` 等到 200；
 有服务起不来会打印它的日志尾部 20 行，不用再去翻文件。
+
+⚠️ 切到方式 B 之前先 `cd deploy && MYSQL_PORT=3307 docker compose stop gateway auth user-service product-service inventory-service order-service payment-service`，
+否则端口被容器占着，脚本会判成「已运行」而跳过。另外 `deploy/prometheus/prometheus.yml`
+里的抓取目标写的是容器服务名，用本机进程跑服务时要改回 `host.docker.internal:<端口>`。
 
 ```text
 项目根：/Users/rock/IdeaProjects/yichen-cloud

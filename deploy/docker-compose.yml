@@ -1,5 +1,18 @@
 name: yichen-cloud
 
+# 业务服务共用的环境变量：容器内互相访问用服务名，端口也是容器内端口
+# （MySQL 在宿主上是 3307，容器内仍是 3306；Kafka 在宿主上是 29092，容器内是 9092）
+x-java-env: &java-env
+  NACOS_SERVER_ADDR: nacos:8848
+  MYSQL_HOST: mysql
+  MYSQL_PORT: "3306"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
+  JAVA_OPTS: "-Xms128m -Xmx320m -Duser.timezone=Asia/Shanghai"
+  TZ: Asia/Shanghai
+
 services:
   mysql:
     image: mysql:8.4
@@ -112,3 +125,168 @@ services:
       # 数据源与看板都靠 provisioning 注入，容器起来就有点板，不用手工点
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+  # ---------------- 业务服务 ----------------
+  # 镜像里只有 jar，构建前先在项目根执行 mvn -DskipTests package
+  # 这 7 个容器和 scripts/start-all.sh 起本机进程是两种方式，端口完全相同，不能同时跑
+  gateway:
+    image: yichen/gateway:1.0.0
+    build:
+      context: ../yichen-platform/yichen-gateway
+      dockerfile: ../../deploy/Dockerfile
+    environment:
+      <<: *java-env
+      SERVER_PORT: "8088"
+    ports:
+      - "8088:8088"
+    depends_on:
+      nacos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8088'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 40s
+
+  auth:
+    image: yichen/auth:1.0.0
+    build:
+      context: ../yichen-platform/yichen-auth
+      dockerfile: ../../deploy/Dockerfile
+    environment:
+      <<: *java-env
+    ports:
+      - "8200:8200"
+    depends_on:
+      nacos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8200'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 40s
+
+  user-service:
+    image: yichen/user-service:1.0.0
+    build:
+      context: ../yichen-services/yichen-user-service
+      dockerfile: ../../deploy/Dockerfile
+    environment:
+      <<: *java-env
+    ports:
+      - "8201:8201"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      nacos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8201'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 40s
+
+  product-service:
+    image: yichen/product-service:1.0.0
+    build:
+      context: ../yichen-services/yichen-product-service
+      dockerfile: ../../deploy/Dockerfile
+    environment:
+      <<: *java-env
+    ports:
+      - "8202:8202"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      nacos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8202'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 40s
+
+  inventory-service:
+    image: yichen/inventory-service:1.0.0
+    build:
+      context: ../yichen-services/yichen-inventory-service
+      dockerfile: ../../deploy/Dockerfile
+    environment:
+      <<: *java-env
+    ports:
+      - "8203:8203"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      nacos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8203'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 40s
+
+  order-service:
+    image: yichen/order-service:1.0.0
+    build:
+      context: ../yichen-services/yichen-order-service
+      dockerfile: ../../deploy/Dockerfile
+    environment:
+      <<: *java-env
+    ports:
+      - "8204:8204"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      nacos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8204'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 40s
+
+  payment-service:
+    image: yichen/payment-service:1.0.0
+    build:
+      context: ../yichen-services/yichen-payment-service
+      dockerfile: ../../deploy/Dockerfile
+    environment:
+      <<: *java-env
+    ports:
+      - "8205:8205"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      nacos:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8205'"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 40s

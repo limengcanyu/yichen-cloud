@@ -214,3 +214,61 @@ ab -n 1000 -c 20 -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/pro
   其中绝大多数是立刻被拒的 429，真正放行的就是 10 QPS。看 `Non-2xx responses` 才准；
 - 指标要等 Prometheus 下一次抓取（15s）才看得到，压完立刻查 `status="429"` 会是空的。
   另外被限流的请求 `uri` 标签是 `UNKNOWN`——拒绝发生在路由匹配之前，指标里区分不出是哪个路由。
+
+## 容器化怎么验
+
+本机进程跑通不等于容器跑通：容器里的 `localhost` 不是宿主机，端口映射和容器内端口也不是一回事。
+换方式之后这套至少要跑一遍。
+
+```bash
+# 1. 编译（镜像只装 jar）
+mvn -DskipTests package
+
+# 2. 构建并启动 7 个业务服务
+cd deploy
+MYSQL_PORT=3307 docker compose up -d --build
+
+# 3. 等业务服务健康（首次约 75 秒）
+MYSQL_PORT=3307 docker compose ps --format '{{.Service}}\t{{.State}}\t{{.Health}}'
+
+# 4. 接口级回归
+python3 scripts/smoke.py
+```
+
+判断标准：7 个业务容器全部 `healthy`，`smoke.py` 26/26。
+
+### 容器内地址与宿主地址
+
+| 谁访问 | MySQL | Kafka | Nacos |
+| --- | --- | --- | --- |
+| 容器里的服务 | `mysql:3306` | `kafka:9092` | `nacos:8848` |
+| 宿主机上的工具 | `127.0.0.1:3307` | `127.0.0.1:29092` | `127.0.0.1:8848` |
+
+这些值通过 compose 的 `x-java-env` 注入，`application.yml` 里的 `${MYSQL_HOST:127.0.0.1}`
+这类占位符保持原样，所以两种运行方式共用同一份配置，不需要改代码或改 yml。
+
+### 定时任务要单独确认
+
+`OrderTimeoutCloseJob` 在没有超时订单时直接 `return`，日志里什么都不会留——「没报错」
+不等于「在跑」。想验证就临时把阈值压到 0：
+
+```bash
+# 在 order-service 的 environment 里加
+YICHEN_ORDER_TIMEOUT_MINUTES: "0"
+# 重建后下一个不支付的订单，等 60~90 秒
+docker compose up -d --force-recreate order-service
+```
+
+订单应从 `PENDING_PAYMENT` 变 `CANCELLED`，库存先减后加回到原值。验完把这一行删掉再重建，
+否则所有待支付订单都会在下一轮被关掉。
+
+### 切回本机进程
+
+```bash
+cd deploy
+MYSQL_PORT=3307 docker compose stop gateway auth user-service product-service \
+  inventory-service order-service payment-service
+```
+
+同时把 `deploy/prometheus/prometheus.yml` 的抓取目标从服务名改回
+`host.docker.internal:<端口>`，否则 Prometheus 七个 target 全部 `down`。
