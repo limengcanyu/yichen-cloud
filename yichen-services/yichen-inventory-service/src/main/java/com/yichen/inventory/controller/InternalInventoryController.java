@@ -6,6 +6,7 @@ import com.yichen.common.core.api.Result;
 import com.yichen.inventory.dto.InventoryFlowResponse;
 import com.yichen.inventory.dto.InventoryResponse;
 import com.yichen.inventory.service.InventoryService;
+import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.validation.Valid;
 import java.util.List;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -15,6 +16,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+@Hidden
 @RestController
 @RequestMapping("/internal/inventory")
 public class InternalInventoryController {

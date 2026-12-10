@@ -1,6 +1,7 @@
 package com.yichen.payment.channel;
 
 import com.yichen.common.core.api.Result;
+import io.swagger.v3.oas.annotations.Hidden;
 import java.math.BigDecimal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -14,6 +15,7 @@ import org.springframework.web.bind.annotation.RestController;
  * 调一次等于用户在渠道里付了钱，但**不会**主动把回调推给我们，
  * 用来验证"回调丢失时，主动查单能不能把钱找回来"。
  */
+@Hidden
 @RestController
 @RequestMapping("/internal/mock-channel")
 public class MockChannelController {

@@ -4,6 +4,7 @@ import com.yichen.api.dto.RefundCreateRequest;
 import com.yichen.api.dto.RefundInfoDTO;
 import com.yichen.common.core.api.Result;
 import com.yichen.payment.service.RefundService;
+import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.validation.Valid;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -12,6 +13,7 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+@Hidden
 @RestController
 @RequestMapping("/internal/refunds")
 public class InternalRefundController {

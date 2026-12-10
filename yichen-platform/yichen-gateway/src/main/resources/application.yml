@@ -71,6 +71,45 @@ spring:
                 - Path=/api/payments/**
               filters:
                 - StripPrefix=1
+            # 聚合文档：每个服务的 openapi.json 都挂到 /docs/<服务>/v3/api-docs，
+            # 由 SetPath 改写成服务自己的 /v3/api-docs。不用 StripPrefix，
+            # 因为文档路径没有 /api 前缀，前缀一剥就变成 /docs/auth/v3/api-docs 了
+            - id: docs-auth
+              uri: lb://yichen-auth
+              predicates:
+                - Path=/docs/auth/v3/api-docs
+              filters:
+                - SetPath=/v3/api-docs
+            - id: docs-user
+              uri: lb://yichen-user-service
+              predicates:
+                - Path=/docs/user/v3/api-docs
+              filters:
+                - SetPath=/v3/api-docs
+            - id: docs-product
+              uri: lb://yichen-product-service
+              predicates:
+                - Path=/docs/product/v3/api-docs
+              filters:
+                - SetPath=/v3/api-docs
+            - id: docs-inventory
+              uri: lb://yichen-inventory-service
+              predicates:
+                - Path=/docs/inventory/v3/api-docs
+              filters:
+                - SetPath=/v3/api-docs
+            - id: docs-order
+              uri: lb://yichen-order-service
+              predicates:
+                - Path=/docs/order/v3/api-docs
+              filters:
+                - SetPath=/v3/api-docs
+            - id: docs-payment
+              uri: lb://yichen-payment-service
+              predicates:
+                - Path=/docs/payment/v3/api-docs
+              filters:
+                - SetPath=/v3/api-docs
     sentinel:
       eager: false
       transport:
@@ -119,3 +158,23 @@ logging:
   level:
     org.springframework.cloud.gateway: info
     com.alibaba.nacos: warn
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+    # 统一入口：打开 http://127.0.0.1:8088/swagger-ui.html，右上角下拉切服务
+    # url 都走网关自己的 /docs 路由，容器化和本机进程两种部署方式都适用
+    urls:
+      - name: 认证 auth
+        url: /docs/auth/v3/api-docs
+      - name: 用户 user
+        url: /docs/user/v3/api-docs
+      - name: 商品 product
+        url: /docs/product/v3/api-docs
+      - name: 库存 inventory
+        url: /docs/inventory/v3/api-docs
+      - name: 订单 order
+        url: /docs/order/v3/api-docs
+      - name: 支付 payment
+        url: /docs/payment/v3/api-docs

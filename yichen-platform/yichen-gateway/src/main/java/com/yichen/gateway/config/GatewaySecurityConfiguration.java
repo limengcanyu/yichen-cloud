@@ -52,6 +52,10 @@ public class GatewaySecurityConfiguration {
                         .permitAll()
                         .pathMatchers("/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html", "/webjars/**")
                         .permitAll()
+                        // 聚合文档：/docs/<服务>/v3/api-docs 转发到各服务的 /v3/api-docs
+                        // 文档本身不含业务数据，放行才能在没有 token 的浏览里正常加载
+                        .pathMatchers("/docs/**")
+                        .permitAll()
                         .anyExchange()
                         .authenticated())
                 .oauth2ResourceServer(oauth2 -> oauth2.jwt(Customizer.withDefaults()))

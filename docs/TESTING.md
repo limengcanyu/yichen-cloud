@@ -272,3 +272,29 @@ MYSQL_PORT=3307 docker compose stop gateway auth user-service product-service \
 
 同时把 `deploy/prometheus/prometheus.yml` 的抓取目标从服务名改回
 `host.docker.internal:<端口>`，否则 Prometheus 七个 target 全部 `down`。
+
+## 接口文档怎么验
+
+文档不是「能打开就算」——接口变了文档没变、Try it out 打不通，比没有文档更误导。每次改接口至少过一遍：
+
+```bash
+# 1. 六个服务的文档都能通过网关取到，且路径数符合预期
+for s in auth user product inventory order payment; do
+  printf "%s " $s
+  curl -s "http://127.0.0.1:8088/docs/$s/v3/api-docs" \
+    | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["info"]["title"], len(d["paths"]))'
+done
+
+# 2. 内部接口不该出现
+curl -s http://127.0.0.1:8088/docs/inventory/v3/api-docs | grep -c internal   # 期望 0
+
+# 3. servers 指向网关，不是 172.x 内网 IP
+curl -s http://127.0.0.1:8088/docs/order/v3/api-docs | python3 -c \
+  'import sys,json; print(json.load(sys.stdin)["servers"][0]["url"])'            # 期望 http://127.0.0.1:8088/api
+```
+
+当前基线：auth 4、user 3、product 3、inventory 1、order 3、payment 3，共 17 个对外接口。
+
+`servers` 那条最容易漏：本机进程跑时 springdoc 会填 `http://127.0.0.1:8204`，看着没问题；
+一进容器就变成 `http://172.21.0.15:8204`，Swagger UI 的 Try it out 全部超时——所以统一在
+`OpenApiConfiguration` 里写死网关地址，不依赖运行时 IP。
