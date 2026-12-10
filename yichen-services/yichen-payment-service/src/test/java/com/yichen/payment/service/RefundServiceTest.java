@@ -18,6 +18,7 @@ import com.yichen.common.core.exception.BizException;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.entity.RefundEntity;
 import java.math.BigDecimal;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.dao.DuplicateKeyException;
 
@@ -30,6 +31,11 @@ class RefundServiceTest {
     private final PaymentPersistService paymentPersistService = mock(PaymentPersistService.class);
     private final RefundGateway gateway = mock(RefundGateway.class);
     private final RefundService refundService = new RefundService(persistService, paymentPersistService, gateway);
+
+    @BeforeEach
+    void grantLeaseByDefault() {
+        when(persistService.tryAcquireExecution(anyString())).thenReturn(true);
+    }
 
     private RefundCreateRequest request() {
         return new RefundCreateRequest("ORD-1", "PAY-1", new BigDecimal("399.00"), "订单已关闭");
@@ -123,6 +129,18 @@ class RefundServiceTest {
         RefundInfoDTO dto = refundService.create(request());
 
         assertThat(dto.refundNo()).isEqualTo("REF-EXISTING");
+    }
+
+    @Test
+    void executeSkipsChannelWhenLeaseNotAcquired() {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("REFUNDING", 1));
+        when(persistService.tryAcquireExecution("REF-1")).thenReturn(false);
+
+        RefundInfoDTO dto = refundService.execute("REF-1");
+
+        // 别的线程正在退这张单，这里一次渠道都不能调，否则就是重复打款
+        verify(gateway, never()).refund(anyString(), anyString(), any());
+        assertThat(dto.refundNo()).isEqualTo("REF-1");
     }
 
     @Test

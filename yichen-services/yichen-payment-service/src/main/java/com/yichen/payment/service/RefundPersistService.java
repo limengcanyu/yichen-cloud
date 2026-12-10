@@ -21,6 +21,9 @@ public class RefundPersistService {
     private static final String STATUS_REFUNDING = "REFUNDING";
     private static final String STATUS_REFUNDED = "REFUNDED";
 
+    /** 执行租约时长，够一次渠道调用往返，又不至于进程崩了之后卡太久 */
+    private static final long EXECUTION_LEASE_SECONDS = 60;
+
     private final RefundMapper refundMapper;
 
     public RefundPersistService(RefundMapper refundMapper) {
@@ -41,6 +44,27 @@ public class RefundPersistService {
         return refund;
     }
 
+    /**
+     * 抢占执行权：调渠道之前必须先抢到租约。
+     *
+     * <p>一条 UPDATE 里同时判定「状态未终态」和「租约为空或已过期」，并发进来的线程只有一个
+     * 能把 executing_until 写进去，其余全部返回 false。租约 60 秒到期，
+     * 进程半路挂掉也不会把这张单永久卡住。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean tryAcquireExecution(String refundNo) {
+        LocalDateTime now = LocalDateTime.now();
+        int rows = refundMapper.update(
+                null,
+                new LambdaUpdateWrapper<RefundEntity>()
+                        .eq(RefundEntity::getRefundNo, refundNo)
+                        .in(RefundEntity::getStatus, STATUS_REQUIRED, STATUS_REFUNDING)
+                        .and(w ->
+                                w.isNull(RefundEntity::getExecutingUntil).or().lt(RefundEntity::getExecutingUntil, now))
+                        .set(RefundEntity::getExecutingUntil, now.plusSeconds(EXECUTION_LEASE_SECONDS)));
+        return rows > 0;
+    }
+
     /** 条件更新：只有未完成的退款单能置为已退款，重复执行不会覆盖退款时间 */
     @Transactional(rollbackFor = Exception.class)
     public boolean markRefunded(String refundNo, LocalDateTime refundTime) {
@@ -51,7 +75,8 @@ public class RefundPersistService {
                         .in(RefundEntity::getStatus, STATUS_REQUIRED, STATUS_REFUNDING)
                         .set(RefundEntity::getStatus, STATUS_REFUNDED)
                         .set(RefundEntity::getRefundTime, refundTime)
-                        .set(RefundEntity::getFailReason, null));
+                        .set(RefundEntity::getFailReason, null)
+                        .set(RefundEntity::getExecutingUntil, null));
         return rows > 0;
     }
 
@@ -65,7 +90,8 @@ public class RefundPersistService {
                         .in(RefundEntity::getStatus, STATUS_REQUIRED, STATUS_REFUNDING)
                         .set(RefundEntity::getAttempts, attempts)
                         .set(RefundEntity::getStatus, status)
-                        .set(RefundEntity::getFailReason, failReason));
+                        .set(RefundEntity::getFailReason, failReason)
+                        .set(RefundEntity::getExecutingUntil, null));
     }
 
     public RefundEntity requireByRefundNo(String refundNo) {

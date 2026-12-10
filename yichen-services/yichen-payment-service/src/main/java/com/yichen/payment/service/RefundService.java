@@ -100,6 +100,12 @@ public class RefundService {
         if (STATUS_FAILED.equals(refund.getStatus())) {
             throw new BizException(ErrorCode.REFUND_STATUS_INVALID, "退款失败次数超限，已转人工");
         }
+        // 抢执行租约。并发下（定时重试 + 手工触发同时打进来）只有一个线程能抢到，
+        // 其余直接返回当前状态。没这一步的话每个线程都会调一次渠道——实测 20 并发退出去 10 份钱。
+        if (!persistService.tryAcquireExecution(refundNo)) {
+            log.info("退款单正在被其他线程执行，跳过 refundNo={}", refundNo);
+            return toDto(persistService.requireByRefundNo(refundNo));
+        }
         try {
             refundGateway.refund(refund.getRefundNo(), refund.getPaymentNo(), refund.getAmount());
         } catch (RuntimeException ex) {
@@ -112,8 +118,13 @@ public class RefundService {
             }
             throw new BizException(ErrorCode.REFUND_FAILED, "退款失败，稍后自动重试");
         }
-        persistService.markRefunded(refundNo, LocalDateTime.now());
-        log.info("退款完成 refundNo={} orderNo={} amount={}", refundNo, refund.getOrderNo(), refund.getAmount());
+        // 条件更新失败说明这张单在租约过期后被别人改过（罕见，但会真实发生），
+        // 不能再打「退款完成」的日志，否则排查时会被误导
+        if (persistService.markRefunded(refundNo, LocalDateTime.now())) {
+            log.info("退款完成 refundNo={} orderNo={} amount={}", refundNo, refund.getOrderNo(), refund.getAmount());
+        } else {
+            log.warn("退款单状态已被并发修改，跳过写回 refundNo={}", refundNo);
+        }
         return toDto(persistService.requireByRefundNo(refundNo));
     }
 

@@ -157,6 +157,8 @@ CREATE TABLE IF NOT EXISTS t_refund
     attempts    INT            NOT NULL DEFAULT 0 COMMENT '已尝试次数',
     fail_reason VARCHAR(200)            DEFAULT NULL COMMENT '最后一次失败原因',
     refund_time DATETIME                DEFAULT NULL COMMENT '退款完成时间',
+    -- 执行租约：调渠道前先抢，抢不到说明别的线程正在退，避免同一张单退多次
+    executing_until DATETIME            DEFAULT NULL COMMENT '执行租约到期时间',
     create_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
     update_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     create_by   BIGINT                  DEFAULT NULL,
