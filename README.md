@@ -70,7 +70,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 99 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 122 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 

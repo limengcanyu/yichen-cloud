@@ -31,7 +31,7 @@
 
 ```bash
 mvn verify      # 格式校验 + 静态检查 + 单测，与 CI 完全一致；提交前跑这个
-mvn test        # 只跑单测（当前 99 个）
+mvn test        # 只跑单测（当前 122 个）
 mvn spotless:apply                                      # 格式不合规时自动修
 mvn -pl yichen-services/yichen-inventory-service test   # 单模块
 ```
