@@ -199,14 +199,28 @@ public class PaymentService {
         throw conflict;
     }
 
+    /**
+     * 发支付成功事件。失败只记日志，不能让回调返回 500。
+     *
+     * <p>支付单此时已经是 PAID 并提交了，事件发不出去不代表这次支付没成功；
+     * 抛出去会让渠道收到 500 后不断重试，而重试打进来同样是幂等返回。
+     * 事件丢失由订单侧 PaymentReconcileJob 对账兜底。
+     *
+     * <p>实测：Kafka 容器挂掉时原来这里抛 TimeoutException，回调直接 500。
+     */
     private void publishSucceeded(PaymentEntity payment) {
         PaymentSucceededPayload payload = new PaymentSucceededPayload(
                 payment.getPaymentNo(),
                 payment.getOrderNo(),
                 payment.getAmount(),
                 payment.getPayTime().atZone(ZoneId.systemDefault()).toInstant());
-        eventPublisher.publish(
-                KafkaTopics.PAYMENT_SUCCEEDED, EventEnvelope.of("PAYMENT_SUCCEEDED", payment.getOrderNo(), payload));
+        try {
+            eventPublisher.publish(
+                    KafkaTopics.PAYMENT_SUCCEEDED,
+                    EventEnvelope.of("PAYMENT_SUCCEEDED", payment.getOrderNo(), payload));
+        } catch (RuntimeException ex) {
+            log.error("支付成功事件发送失败 paymentNo={} orderNo={}", payment.getPaymentNo(), payment.getOrderNo(), ex);
+        }
     }
 
     private PaymentCallbackAck ack(PaymentEntity payment, boolean duplicated) {

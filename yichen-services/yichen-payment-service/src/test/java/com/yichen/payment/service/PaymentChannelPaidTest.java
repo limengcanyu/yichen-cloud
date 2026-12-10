@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -34,6 +35,20 @@ class PaymentChannelPaidTest {
         payment.setAmount(new BigDecimal("399.00"));
         payment.setStatus(status);
         return payment;
+    }
+
+    @Test
+    void keepsCallbackSuccessfulWhenEventPublishFails() {
+        when(persistService.requireByPaymentNo("PAY-1")).thenReturn(payment("WAIT_PAY"));
+        when(persistService.markPaidIfWaiting(anyString(), any(), anyString(), anyString()))
+                .thenReturn(true);
+        doThrow(new RuntimeException("kafka is down")).when(eventPublisher).publish(anyString(), any());
+
+        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("399.00"));
+
+        // 支付单已经是 PAID，事件发不出去不能把回调打成 500（渠道会一直重试）
+        assertThat(ack.duplicated()).isFalse();
+        assertThat(ack.paymentNo()).isEqualTo("PAY-1");
     }
 
     @Test
