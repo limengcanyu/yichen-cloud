@@ -5,6 +5,43 @@
 
 ---
 
+## 2026-12-10（第十三轮）：代码规范与 CI
+
+前十二轮的验证全靠手工命令，代码本身没有任何机器校验：没有格式化工具、没有静态检查、没有 CI。
+`OrderService` 里最长一行 147 字符也没人拦。
+
+### 加了什么
+
+- `.editorconfig`：UTF-8、LF、4 空格，YAML 用 2 空格，IDEA/VSCode 直接读到；
+- Spotless + palantir-java-format（120 列、4 空格），绑在 `verify` 阶段；选 palantir 而不是
+  google-java-format，是因为现有代码就是 4 空格，google 的 2 空格会把 200 多个文件全部重排；
+- Checkstyle 22 条规则（`config/checkstyle/checkstyle.xml`）。刻意不追求规则数量，只留"写错了会出事"的：
+  空 catch、`NeedBraces`、`StringLiteralEquality`、`MissingSwitchDefault`、`FallThrough`、
+  `AvoidStarImport`、`EqualsHashCode`、命名约束等。缩进换行这类格式规则一条没加——那是 Spotless 的活，
+  两边重叠只会互相打架；
+- `config/checkstyle/suppressions.xml`：测试方法名按 BDD 习惯写 `should_xxx_when_yyy`，
+  日志字段用 `log`（全项目 26 处统一），这两项豁免，生产代码仍要求标准驼峰与全大写常量；
+- `.github/workflows/build.yml`：JDK 21 + `mvn -B -ntp verify`，push/PR 都跑，失败时上传 surefire 报告。
+
+### 摸到的两个坑
+
+- **`${config_loc}` 在 `mvn checkstyle:check` 下不可用**。官方示例用 `SuppressionFilter` + `${config_loc}`，
+  直接命令行调用目标时该属性未注入，报 `Property ${config_loc} has not been set`。
+  改用插件的 `<suppressionsLocation>` + `${checkstyle.suppressions.file}` 才稳。
+- **首次校验的 7 条违规里，6 条是测试方法名、1 条是 `log` 字段**。这提醒了一件事：
+  规则集的默认值与项目既有约定一定会冲突，与其把代码改成规则的样子，不如先想清楚哪个是对的。
+  测试名和 `log` 保留原样（可读性更好、与 Lombok 一致），改成豁免。
+
+### 验证
+
+- `mvn verify` 全绿，`Total time: 01:35 min`：格式化校验 → 静态检查 → 99 个单测；
+- 格式化影响 173 个文件（1089 增 / 956 删），全部是换行与缩进重排，逻辑零改动，单测前后一致；
+- 提交前确认过 Spring Boot 4.0.10、Spring Cloud 2025.1.5、Spring Cloud Alibaba 2025.1.0.0
+  三个 BOM 在 Maven Central 都能拉到（HTTP 200），CI 不需要额外配镜像。
+
+顺带改了 `InventoryServiceTest` 里的 `FLOW_ORDER` → `flowOrder`：它是给断言用的状态容器，
+不是常量，大写命名会误导。
+
 ## 2026-12-09（第十二轮）：一键启停
 
 前十一轮每次改完代码，都要手工 `jps` 取 pid → `kill -9` → 拼一长串 `nohup` → 轮询健康 → 记日志路径。

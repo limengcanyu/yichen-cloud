@@ -3,6 +3,8 @@
 基于 **Spring Cloud 2025.1.5（Oakwood）+ Spring Boot 4.0.10 + Spring Cloud Alibaba 2025.1.0.0** 的电商域微服务骨架，
 JDK 21、Maven 多模块。跑通的不只是"能启动"，而是完整链路：登录 → 下单 → 扣库存 → 建支付单 → 支付回调 → 订单变已支付。
 
+[![build](https://github.com/limengcanyu/yichen-cloud/actions/workflows/build.yml/badge.svg)](https://github.com/limengcanyu/yichen-cloud/actions/workflows/build.yml)
+
 ## 技术栈
 
 | 能力 | 选型 | 版本/说明 |
@@ -59,6 +61,22 @@ yichen-cloud
 │   └── prometheus/                # 采集配置 + 告警规则（rules.yml）
 └── docs                           # 架构说明、测试规范
 ```
+
+## 工程质量
+
+格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
+
+```bash
+mvn verify           # 格式化校验 + 静态检查 + 99 个单测（CI 执行的就是这条）
+mvn spotless:apply   # 格式不合规时自动修
+```
+
+- **格式化**：Spotless + palantir-java-format，120 列、4 空格，配置在根 `pom.xml`；
+- **静态检查**：Checkstyle 22 条规则，见 `config/checkstyle/checkstyle.xml`。只挑"写错了会出事"的
+  （空 catch、漏花括号、字符串用 `==` 比较、switch 漏 default、`import *`、命名约束），
+  格式类规则交给 Spotless，两边不重叠；
+- **豁免**：测试方法名用 `should_xxx_when_yyy`、日志字段用 `log`，写在 `config/checkstyle/suppressions.xml`；
+- **IDE**：`.editorconfig` 让 IDEA、VSCode 自动对齐缩进与换行，不用手动同步设置。
 
 ## 快速开始
 

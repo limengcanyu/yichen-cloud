@@ -30,9 +30,14 @@
 ## 运行
 
 ```bash
-mvn test                        # 单测全量（当前 99 个）
+mvn verify      # 格式校验 + 静态检查 + 单测，与 CI 完全一致；提交前跑这个
+mvn test        # 只跑单测（当前 99 个）
+mvn spotless:apply                                      # 格式不合规时自动修
 mvn -pl yichen-services/yichen-inventory-service test   # 单模块
 ```
+
+格式或静态规则报错时：`mvn spotless:apply` 能自动修的直接修掉；Checkstyle 报的（空 catch、
+字符串 `==`、漏花括号）需要手工改代码。规则文件在 `config/checkstyle/`。
 
 ## 起停服务
 
