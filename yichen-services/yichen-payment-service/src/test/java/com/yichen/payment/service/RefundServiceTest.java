@@ -90,6 +90,28 @@ class RefundServiceTest {
     }
 
     @Test
+    void createRejectsAmountOverPayment() {
+        when(paymentPersistService.requireByPaymentNo("PAY-1")).thenReturn(payment("PAID", "ORD-1"));
+
+        assertThatThrownBy(() ->
+                        refundService.create(new RefundCreateRequest("ORD-1", "PAY-1", new BigDecimal("499.00"), "超退")))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("超过支付金额");
+        verify(persistService, never()).createOrReuse(any());
+    }
+
+    @Test
+    void createAllowsPartialRefundBelowPaymentAmount() {
+        when(paymentPersistService.requireByPaymentNo("PAY-1")).thenReturn(payment("PAID", "ORD-1"));
+        when(persistService.createOrReuse(any())).thenAnswer(invocation -> invocation.getArgument(0));
+
+        RefundInfoDTO dto =
+                refundService.create(new RefundCreateRequest("ORD-1", "PAY-1", new BigDecimal("0.01"), "部分退款"));
+
+        assertThat(dto.amount()).isEqualByComparingTo("0.01");
+    }
+
+    @Test
     void createReusesExistingRefundAfterUniqueKeyConflict() {
         when(paymentPersistService.requireByPaymentNo("PAY-1")).thenReturn(payment("PAID", "ORD-1"));
         RefundEntity existing = refund("REQUIRED", 0);

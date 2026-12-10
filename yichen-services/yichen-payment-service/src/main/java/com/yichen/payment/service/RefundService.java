@@ -57,6 +57,13 @@ public class RefundService {
         if (!payment.getOrderNo().equals(request.orderNo())) {
             throw new BizException(ErrorCode.REFUND_STATUS_INVALID, "订单号与支付单不匹配");
         }
+        // 上限必须是支付单金额。不校验的话调用方传多少就退多少，退 499 对一笔 399 的单也照建，
+        // 这是直接的资金损失。下限（>0）由 @Valid 挡，这里只管上界。
+        // 允许 amount < 支付金额（部分退款）：退款单按 order_no 唯一，不存在同一单多次退款累加超退。
+        if (request.amount().compareTo(payment.getAmount()) > 0) {
+            throw new BizException(
+                    ErrorCode.REFUND_STATUS_INVALID, "退款金额 " + request.amount() + " 超过支付金额 " + payment.getAmount());
+        }
 
         RefundEntity refund = new RefundEntity();
         refund.setRefundNo("REF"
