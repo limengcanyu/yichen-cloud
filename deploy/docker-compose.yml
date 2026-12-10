@@ -16,6 +16,7 @@ x-java-env: &java-env
 services:
   mysql:
     image: mysql:8.4
+    mem_limit: 512m
     environment:
       MYSQL_ROOT_PASSWORD: yichen123456
       TZ: Asia/Shanghai
@@ -34,6 +35,7 @@ services:
 
   redis:
     image: redis:7.4-alpine
+    mem_limit: 192m
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "${REDIS_PORT:-6379}:6379"
@@ -45,6 +47,7 @@ services:
 
   nacos:
     image: nacos/nacos-server:v3.1.1
+    mem_limit: 768m
     environment:
       MODE: standalone
       # 本地开发关闭鉴权；生产环境务必打开并配置用户名密码与鉴权密钥
@@ -83,6 +86,16 @@ services:
       KAFKA_LOG_RETENTION_HOURS: 72
     ports:
       - "${KAFKA_PORT:-29092}:29092"
+    mem_limit: 640m
+    # 之前没有 healthcheck，depends_on 只能写 service_started，业务服务起来时 broker 可能还没好。
+    # 用 broker 的 API 版本查询判就绪：端口通了不代表 broker 能接请求，这一条能。
+    healthcheck:
+      test:
+        ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
 
   zipkin:
     image: openzipkin/zipkin:3
@@ -137,6 +150,7 @@ services:
     environment:
       <<: *java-env
       SERVER_PORT: "8088"
+    mem_limit: 576m
     ports:
       - "8088:8088"
     depends_on:
@@ -158,6 +172,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
+    mem_limit: 576m
     ports:
       - "8200:8200"
     depends_on:
@@ -179,6 +194,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
+    mem_limit: 576m
     ports:
       - "8201:8201"
     depends_on:
@@ -202,6 +218,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
+    mem_limit: 576m
     ports:
       - "8202:8202"
     depends_on:
@@ -225,6 +242,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
+    mem_limit: 576m
     ports:
       - "8203:8203"
     depends_on:
@@ -248,6 +266,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
+    mem_limit: 576m
     ports:
       - "8204:8204"
     depends_on:
@@ -258,7 +277,7 @@ services:
       redis:
         condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8204'"]
       interval: 10s
@@ -276,6 +295,7 @@ services:
       # 验退款失败重试链用：前 N 次渠道调用失败，间隔多久重试
       YICHEN_REFUND_MOCK_FAIL_TIMES: ${YICHEN_REFUND_MOCK_FAIL_TIMES:-0}
       YICHEN_REFUND_RETRY_INTERVAL: ${YICHEN_REFUND_RETRY_INTERVAL:-60s}
+    mem_limit: 576m
     ports:
       - "8205:8205"
     depends_on:
@@ -286,7 +306,7 @@ services:
       redis:
         condition: service_healthy
       kafka:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/8205'"]
       interval: 10s
