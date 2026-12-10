@@ -89,7 +89,7 @@
 | 支付成功通知订单 | Kafka 事件，消费端"先查幂等标记、后写标记"；事件在支付事务**提交后**发送，避免双写不一致 |
 | 回调丢失 | `PaymentQueryJob`（支付侧）每 60 秒反查渠道：`WAIT_PAY` 且建单超 2 分钟的单子，渠道已收款且金额一致才推进；与真回调撞车靠条件更新保证只生效一次 |
 | 消费失败 | 固定间隔重试 2 次（共 3 次），仍失败投递 `<topic>.DLT`；业务结论（订单不存在/状态非法）直接确认消费并记 error，不进重试循环 |
-| 事件丢失 | `PaymentReconcileJob` 每 60 秒捞"建单超 2 分钟仍未支付"的订单，按订单号问支付服务要真实状态，已支付则补齐（`markPaid` 幂等） |
+| 事件丢失 | `PaymentReconcileJob` 每 60 秒捞"建单超 2 分钟仍未支付"的订单，按订单号问支付服务要真实状态，已支付则补齐（`markPaid` 幂等）；单次执行内以 id 游标连续补最多 10 批（500 单）/ 20 秒，避免吞吐被锁在"50 单/分钟"追不上下单速度 |
 | 支付建单并发 | `uk_order_status(order_no,status)` 唯一索引兜底，撞键后在新事务里回查重试（不在同一事务里回查，避免读不到对方未提交的行） |
 | 订单超时关单 | `OrderTimeoutCloseJob`（60 秒一轮）扫"超过 `timeout-minutes` 仍未支付"的订单；关单前先查支付服务，已付款的推进成 `PAID`，只有确认没付款才关单；关单后回补库存，失败按 `release_attempts` 重试，超 5 次转人工 |
 | 关单与支付撞车 | 关单用条件更新 `WHERE status='PENDING_PAYMENT'`，0 行说明已被推进；若支付事件晚于关单到达，消费端识别 `CANCELLED` 并调 `RefundClient` 建退款单（`t_refund` 的 `uk_order_no` 保证一单最多一笔） |
@@ -139,6 +139,10 @@ PENDING_PAYMENT ──支付成功事件──> PAID
   并把签名算法版本号纳入待签串，方便渠道轮换密钥。
 - **真实查单接口**：`ChannelQueryGateway` 目前是内存模拟实现；接真实渠道时换成调用渠道查单 API 的实现，
   并按渠道做限流（查单是主动打对方接口，别把对方打挂），`PaymentQueryJob` 不用改。
+- **消费者启动与 MQ 解耦**：`@KafkaListener` 的 consumer 在上下文启动阶段就解析 `bootstrap.servers`，
+  主机名无法解析时抛 `ConfigException` 直接让应用起不来。payment 只有懒加载的 producer 不受影响，
+  order 有消费者就会卡住。正式方案是把 listener 容器设为 `auto-startup=false`，在 `ApplicationReadyEvent`
+  之后带重试地启动，失败只记 error 不阻断启动，Kafka 恢复后自动接上。
 - **退款建单的可靠投递**：订单侧调 `RefundClient` 失败只留 ERROR 日志，靠人工补。正式方案应改为本地消息表 + 定时补发，
   或直接用事务消息，把"订单关单"和"退款单落地"做成最终一致。
 - **退款列表与通知**：现在只有订单详情带退款快照；需要"我的退款"独立列表页时，应在支付服务加 `GET /api/refunds?page`，

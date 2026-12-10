@@ -5,6 +5,98 @@
 
 ---
 
+## 2026-12-10（第三十轮）：对账吞吐被 50 单/分钟锁死，以及一个更严重的意外发现
+
+这轮本来只想量一下 `PaymentReconcileJob` 的 `BATCH_SIZE=50` 是不是真瓶颈，结果是瓶颈，
+而且量出了一个比原始问题更严重的缺陷（见第四节，未修，留给下一轮）。
+
+### 一、原始设计能跑通，但吞吐严重不匹配
+
+停 Kafka，用 10 并发下单+支付造 120 单积压（下单 12.7 秒完成，回调全部 200、事件全部丢失），
+然后盯 `PENDING_PAYMENT → PAID` 的曲线：
+
+| 时刻 | 对账日志 | 累计补齐 |
+|---|---|---|
+| 19:22:16 | `扫描=20 补齐=20` | 20 |
+| 19:23:17 | `扫描=50 补齐=50` | 70 |
+| 19:24:17 | `扫描=50 补齐=50` | 120 |
+
+三轮、间隔精确 60 秒、4 分钟补完，无订单被误关（`CANCELLED=0`）。第一轮只补 20 是因为
+120 单实际创建于 19:20:14~19:20:25（跨 11 秒），2 分钟门槛卡在 19:20:16，只放过最早那 20 单——
+这里特意核对了 `min/max(create_time)` 和两个容器的 `date`，确认不是时钟偏差。
+
+关键数据是单轮耗时：**50 单只要 0.3~0.7 秒**。也就是 60 秒周期里 59 秒是空闲，
+吞吐却被 `BATCH_SIZE` 硬卡在 50 单/分钟，而实测下单能力是 **567 单/分钟**。
+差了 11 倍：Kafka 挂 5 分钟积压约 2800 单，按原设计要补 56 分钟，而 15 分钟关单线早就到了。
+（关单任务会先查支付状态、已付则 `markPaid`，所以不会真丢钱，但用户要盯着"待支付"最长 15 分钟。）
+
+### 二、改法：单次执行内连续补多批
+
+调大 `BATCH_SIZE` 不够——它只改变单批大小，不改变"一轮只跑一次"的结构。改为在
+`reconcilePaymentStatus()` 内部循环，直到捞不满一批或超出预算：
+
+- `MAX_BATCHES_PER_RUN = 10`（单轮最多 500 单）
+- `MAX_DURATION_MILLIS = 20_000`（时间预算，防止 Feign 变慢时长时间占用 `scheduling-1`）
+- 翻页用 **id 递增游标**（`gt(id, cursor)`），不是重复 `limit 50`。原因是后者在积压里混着
+  "真没付"的订单时会一直捞到同一批，补不动还占满批次；游标保证一轮内不重复扫。
+  雪花 ID 由单实例生成、单调递增，可当游标；主键异常时直接结束本轮而不是空转。
+
+**动到的文件**：`yichen-services/yichen-order-service/.../job/PaymentReconcileJob.java`
+（拆出 `fetchBatch(cursor)` / `reconcile(candidates)`），
+`PaymentReconcileJobTest.java` 加 `should_continue_into_next_batch_when_current_batch_is_full`、
+`should_stop_at_max_batches_even_if_backlog_remains` 两个用例（原 3 个用例补 `setId`）。
+
+### 三、改造后实测：120 单从 3 轮压到 1 轮
+
+同样条件再造 120 单（10.3 秒完成，Kafka 仍停）：
+
+```
+19:36:16  PENDING=120
+19:36:37  PENDING=0          ← 一次跳完
+对账补偿完成 扫描=120 补齐=120
+```
+
+单轮耗时 **1.32 秒**（19:36:30.395 → 19:36:31.718，3 批）。端到端从下单到全部 `PAID`
+用了 2 分 3 秒，其中 2 分钟是 `MIN_AGE_MINUTES` 门槛，已经到理论最快。
+
+| | 改造前 | 改造后 |
+|---|---|---|
+| 120 单补齐 | 3 轮 / 4 分钟 | 1 轮 / 1.32 秒 |
+| 吞吐上限 | 50 单/分钟 | 500 单/轮（实测 120 单只占 1.3 秒） |
+
+### 四、意外发现：Kafka 容器不存在时 order-service 起不来（未修，下轮处理）
+
+为了省时间用 `docker compose up -d --no-deps order-service` 重建容器（Kafka 当时停着），
+容器 `Exited (1)`。日志：
+
+```
+Caused by: org.apache.kafka.common.config.ConfigException:
+    No resolvable bootstrap urls given in bootstrap.servers
+  at KafkaMessageListenerContainer$ListenerConsumer.<init>
+  at KafkaListenerEndpointRegistry.start
+```
+
+原因：`@KafkaListener` 的 consumer 在 **Spring 上下文启动阶段**就创建并解析 `kafka:9092`，
+容器不存在导致主机名无法解析，直接抛异常把整个 context 拉垮。
+payment 只有懒加载的 producer，所以第二十九轮"Kafka 停着启动 payment"能过；order 有消费者，过不了。
+
+影响面比第二十三轮那个"Kafka 挂了不影响下单"更大：那条验的是 Kafka 已启动后挂掉，
+而这条是 **order-service 自己重启时 Kafka 不在，它压根起不来，整条交易链路不可用**。
+compose 里 `depends_on.kafka: service_healthy` 挡住了正常路径，但挡不住
+Kafka 被 OOM 杀掉后无人重启、K8s 下 Kafka 未就绪、运维单独重启单个服务这几种情况。
+
+本轮不修，原因是它属于另一处独立改动（消费者延迟启动 + 失败不阻断 + 后续自动重连），
+按"一次只做一个组件"留到下一轮，避免和对账改造混在一个提交里说不清。
+
+### 验证
+
+- 单测：`PaymentReconcileJobTest` 3 → 5，全仓库 **136 → 138**，`mvn verify` 通过。
+- 改造前：120 单 / 3 轮 / 4 分钟；改造后：120 单 / 1 轮 / 1.32 秒。两次都是 Kafka 全程停止，
+  证明对账不依赖 MQ。
+- 无订单被误关（两次实验 `CANCELLED` 均为 0），库存前后一致（1001 由 199 消耗后手工重置）。
+
+---
+
 ## 2026-12-10（第二十九轮）：服务重启后的第一笔支付，事件必丢
 
 这轮三个目的：验证上一轮那个 try-catch 的兜底是否真存在、给容器补上资源和就绪约束、
