@@ -120,6 +120,23 @@ class OrderServiceMergeItemsTest {
         assertThat(response.totalAmount()).isEqualByComparingTo("2298.00");
     }
 
+    /**
+     * 入参校验必须发生在加幂等锁之前。
+     *
+     * <p>反过来写（先 markIfAbsent 加锁、校验放在 try 外面）时，校验抛异常不会有任何代码去释放锁，
+     * 这个 key 就被占到 TTL 结束（10 分钟）。用户改对参数后拿同一个 key 重试，一直收到"重复提交"。
+     * 正常路径完全看不出来，只有"先发错请求、再用同一个 key 发对的"才会暴露。
+     */
+    @Test
+    void should_not_take_idempotent_lock_when_item_validation_fails() {
+        assertThatThrownBy(() -> orderService.create(
+                        request(new OrderItemRequest(1001L, 600), new OrderItemRequest(1001L, 600)), "dup-key"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("999");
+
+        verify(cacheHelper, never()).markIfAbsent(any(), any());
+    }
+
     private CreateOrderRequest request(OrderItemRequest... items) {
         return new CreateOrderRequest(List.of(items), null);
     }

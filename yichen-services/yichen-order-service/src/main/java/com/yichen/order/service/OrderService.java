@@ -91,8 +91,11 @@ public class OrderService {
 
     public OrderResponse create(CreateOrderRequest request, String idempotencyKey) {
         Long userId = UserContext.requireUserId();
-        boolean idempotentLocked = acquireIdempotentLock(idempotencyKey);
+        // 先做入参校验再加幂等锁：mergeItems 抛异常时锁还没加，不会把 key 占住。
+        // 反过来写（先加锁、校验在 try 外）会让一次参数错误把这个 key 锁满整个 TTL，
+        // 用户拿同一个 key 重试一直收到"重复提交"，10 分钟内下不了单。
         List<OrderItemRequest> mergedItems = mergeItems(request.items());
+        boolean idempotentLocked = acquireIdempotentLock(idempotencyKey);
         try {
             String orderNo = OrderNoGenerator.next();
 
