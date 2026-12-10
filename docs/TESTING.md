@@ -246,6 +246,27 @@ python3 scripts/stress-order.py --stock 5 --concurrency 20
 - 别用 `update ... set available=5, version=version+1` 之外的方式改库存——`version` 是乐观锁依据，
   不 +1 会让并发的 `updateById` 全部失配。
 
+## 多商品交叉下单怎么验
+
+```bash
+python3 scripts/stress-multi-item.py                    # 5 轮 × 20 并发
+python3 scripts/stress-multi-item.py --concurrency 30
+```
+
+两个商品、顺序相反、同时进场：奇数号买 [A,B]，偶数号买 [B,A]。
+单商品压测永远压不出交叉等待，这类死锁只有反向顺序才会出现。
+
+断言三项：每单都 200（出现 503/500 基本就是死锁被抛出来了）、两个商品库存各减少
+成功单数、库存服务日志没有 Deadlock。
+
+### 这套用例做过负控
+
+把 `InventoryService.normalize()` 的 `TreeMap` 换成 `LinkedHashMap`（保持入参顺序、
+不排序）后重建，同参数跑 30 并发：**118 单失败、日志 65 次 Deadlock**，
+而且失败足够多之后熔断器打开，后续几轮直接 0 成功。恢复排序后 150 单全绿。
+
+所以这个脚本确实是有效的，不是空转。改动库存侧加锁逻辑后必须重跑。
+
 ## Kafka 挂掉怎么验
 
 ```bash

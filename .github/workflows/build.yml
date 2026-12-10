@@ -110,6 +110,11 @@ jobs:
           $COMPOSE exec -T redis redis-cli DEL yichen:inventory:1001
           python3 scripts/stress-order.py --stock 5 --concurrency 20
 
+      # 两个商品、顺序相反、同时进场，专门压库存侧的加锁顺序；
+      # 单商品压测永远压不出这类死锁
+      - name: 交叉下单压测（两商品反向顺序并发）
+        run: python3 scripts/stress-multi-item.py --concurrency 20 --rounds 3
+
       - name: 故障注入（停库存服务，验 503 / 熔断 / 自动恢复）
         run: |
           $COMPOSE exec -T mysql mysql -uroot -pyichen123456 \
