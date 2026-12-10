@@ -57,6 +57,7 @@ yichen-cloud
 │   ├── alert-forward.py           # 告警转发：Alertmanager → 飞书/钉钉群机器人
 │   ├── stress-order.py            # 并发抢购压测：N 并发抢 M 件，校验不超卖、失败原因准确
 │   ├── stress-multi-item.py       # 交叉下单：两商品反向顺序并发，验库存侧加锁顺序不死锁
+│   ├── verify-pay-close-race.py   # 竞态：迟到支付自动退款 / 支付后关单不误杀 / 库存守恒
 │   ├── verify-degrade.py          # 故障注入：停掉库存服务，验 503 语义 / 熔断 / 恢复 / 库存不动
 │   ├── verify-mq-down.py          # 故障注入：停掉 Kafka，验下单不受影响、库存准确、恢复后 offset 增长
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
@@ -259,6 +260,7 @@ http://127.0.0.1:8088/swagger-ui.html
 python3 scripts/smoke.py                 # 26 项：健康 + 鉴权 + 主链路 + 越权 + 取消 + 退款可见 + 库存一致性
 python3 scripts/stress-order.py --stock 5 --concurrency 20   # 并发抢购：20 抢 5，必须 5 成功 + 15 个 3001
 python3 scripts/stress-multi-item.py                        # 两商品反向顺序并发，验不死锁
+python3 scripts/verify-pay-close-race.py                    # 支付与关单竞态，验终态与退款
 python3 scripts/verify-degrade.py                           # 故障注入：停库存服务，验降级与自动恢复
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言

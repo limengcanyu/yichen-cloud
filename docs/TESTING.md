@@ -246,6 +246,33 @@ python3 scripts/stress-order.py --stock 5 --concurrency 20
 - 别用 `update ... set available=5, version=version+1` 之外的方式改库存——`version` 是乐观锁依据，
   不 +1 会让并发的 `updateById` 全部失配。
 
+## 支付与关单竞态怎么验
+
+```bash
+python3 scripts/verify-pay-close-race.py            # 两个场景，约 5 分钟
+python3 scripts/verify-pay-close-race.py --skip-b   # 只验迟到支付，约 3 分钟
+```
+
+订单超时边缘时关单任务和支付回调会同时改状态，出错的后果是钱货两空。
+脚本从两个方向验：
+
+**A 关单先到**：下单 → 改 `create_time` 到 16 分钟前 → 等真正的关单任务关掉它 →
+再发支付回调。断言订单仍是 CANCELLED、自动建了退款单、库存不再变动。
+
+**B 支付先到**：多单同时处于超时窗口、支付回调并发打入。断言终态只有 PAID/CANCELLED，
+且 `最终库存 == 基线 - 下单数 + 被关单数`。等式偏大是"付了钱还回补了库存"，
+偏小是"关了单没回补"，两种都是缺陷。
+
+### 两个注意点
+
+- 基线库存一定要在**下单之前**读。先下单再读会把已扣的量算进基线，等式永远差一个下单数，
+  看起来像业务 bug，其实是用例写错。
+- B 里支付通常总是先到（回调即时、关单 60 秒一轮），验到的是"已支付的单不会被误杀"，
+  不是毫秒级交错。后者由 `UPDATE ... WHERE status='PENDING_PAYMENT'` 的单语句原子性保证，
+  不需要压。
+
+改关单任务、`markPaid`/`markCancelled` 的条件、或退款自动建单逻辑后必须重跑。
+
 ## 多商品交叉下单怎么验
 
 ```bash

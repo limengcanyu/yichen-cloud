@@ -124,6 +124,11 @@ jobs:
 
       # 停 Kafka 时不需要 order-service 重启，元数据还在 producer 缓存里；
       # 但这个用例能抓住"把发消息改成同步等待"这类回归——那种改动会让下单直接被 Kafka 拖住。
+      # 订单在超时边缘时，关单任务和支付回调会同时改状态。这里等真的关单任务跑一轮，
+      # 不是模拟——所以这个步骤要 3-4 分钟，是整条流水线里最慢的一步
+      - name: 支付与关单竞态（迟到支付必须退款 / 支付后关单不误杀）
+        run: python3 scripts/verify-pay-close-race.py --rounds 3
+
       - name: 消息中间件故障注入（停 Kafka，验下单不受影响）
         run: python3 scripts/verify-mq-down.py
 
