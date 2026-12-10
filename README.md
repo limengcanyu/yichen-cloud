@@ -101,7 +101,7 @@ compose 里没有写死 `container_name`，容器名由项目名生成（`yichen
 | Zipkin | http://127.0.0.1:9411 | 链路查询 |
 | Prometheus | http://127.0.0.1:9090 | 指标与告警规则 |
 | Alertmanager | http://127.0.0.1:9093 | 告警分组与分发 |
-| Grafana | http://127.0.0.1:3000 | admin / admin |
+| Grafana | http://127.0.0.1:3000 | admin / admin，看板「Yichen 服务概览」已预置 |
 | MySQL | 127.0.0.1:3307 | root / yichen123456 |
 | Kafka | 127.0.0.1:29092 | 宿主机入口 |
 
@@ -291,6 +291,9 @@ Feign 拦截器自动携带，同时透传用户令牌与 traceId。
   `scripts/alert-sink.py`（落盘 `/tmp/yichen-alerts.jsonl`），`scripts/verify-alert.sh` 会停掉
   inventory 实测一遍 firing 与 resolved。换飞书/钉钉只改 `deploy/alertmanager/alertmanager.yml`
   的 receiver，但两家机器人的报文格式与 Alertmanager 不同，需要一个适配层。
+- Grafana 看板靠 provisioning 注入（`deploy/grafana/`），容器起来就有「Yichen 服务概览」：
+  在线实例、总 QPS、5xx 比例、429 速率四个数字，加各服务 QPS / P95 / 堆内存 / 实例存活四张图，
+  告警触发时图上会有标注。不用手工点，改 JSON 后重启 grafana 生效。
 
 ## 版本与升级注意
 

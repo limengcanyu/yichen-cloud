@@ -192,3 +192,25 @@ Prometheus 规则命中 → Alertmanager 分组 → webhook 推给接收端
 
 换真实群机器人时改 `deploy/alertmanager/alertmanager.yml` 的 receiver。注意飞书/钉钉机器人的
 报文结构和 Alertmanager 的 webhook 格式不同，直接把 URL 指过去会 400，中间需要一个适配层。
+
+## 压测怎么跑
+
+用 `ab`（macOS 自带）打网关，一次看限流与延迟：
+
+```bash
+# 1) 验证限流：auth 路由 10 QPS
+printf '{"username":"demo","password":"admin123"}' > /tmp/login.json
+ab -n 200 -c 10 -p /tmp/login.json -T application/json http://127.0.0.1:8088/api/auth/login
+
+# 2) 看延迟：商品列表无限流
+TOKEN=$(curl -s -X POST http://127.0.0.1:8088/api/auth/login -H 'Content-Type: application/json' \
+  -d '{"username":"demo","password":"admin123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['data']['accessToken'])")
+ab -n 1000 -c 20 -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8088/api/products
+```
+
+解读时注意两点：
+
+- **限流是 fail-fast，不是排队**。`Requests per second` 显示的是客户端发出速率（实测 469/s），
+  其中绝大多数是立刻被拒的 429，真正放行的就是 10 QPS。看 `Non-2xx responses` 才准；
+- 指标要等 Prometheus 下一次抓取（15s）才看得到，压完立刻查 `status="429"` 会是空的。
+  另外被限流的请求 `uri` 标签是 `UNKNOWN`——拒绝发生在路由匹配之前，指标里区分不出是哪个路由。

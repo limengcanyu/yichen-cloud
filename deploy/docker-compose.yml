@@ -108,3 +108,7 @@ services:
       GF_USERS_ALLOW_SIGN_UP: "false"
     ports:
       - "3000:3000"
+    volumes:
+      # 数据源与看板都靠 provisioning 注入，容器起来就有点板，不用手工点
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
