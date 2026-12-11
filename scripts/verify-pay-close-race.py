@@ -203,13 +203,19 @@ def scenario_concurrent(token, rounds, failures, base):
     if bad_cb:
         failures.append("B: %d 个回调没被受理: %s" % (len(bad_cb), bad_cb[0]))
 
-    # 等关单任务至少跑一轮 + Kafka 消费
-    time.sleep(130)
-
+    # 等关单任务至少跑一轮 + Kafka 消费。
+    # 这里原来是写死的 time.sleep(130)，但关单任务 60 秒一轮，多数时候 70 秒内就都到终态了，
+    # 剩下 60 秒纯粹在空等。改成轮询：达标立刻返回，没达标最多等到和原来一样的时长。
+    # 终态（PAID / CANCELLED）不会再变，所以轮询不会漏掉中间状态。
+    deadline = time.time() + 130
     states = {}
-    for o in orders:
-        st = order_status(o["orderNo"])
-        states[o["orderNo"]] = st
+    while True:
+        states = {o["orderNo"]: order_status(o["orderNo"]) for o in orders}
+        if all(v in ("PAID", "CANCELLED") for v in states.values()):
+            break
+        if time.time() >= deadline:
+            break
+        time.sleep(3)
     counts = {}
     for st in states.values():
         counts[st] = counts.get(st, 0) + 1
