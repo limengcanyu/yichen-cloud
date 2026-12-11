@@ -110,6 +110,11 @@ jobs:
       - name: 冒烟（26 项）
         run: python3 scripts/smoke.py
 
+      # 链路追踪的失效是静默的：配置写错只打一条 WARN 然后继续丢 span，
+      # 业务全 200，只有真排障时才发现 trace 是断的或不存在的。
+      - name: 链路追踪（一次下单，五方服务同一条 trace）
+        run: python3 scripts/verify-trace.py
+
       - name: 并发抢购（20 并发抢 5，必须不超卖）
         run: |
           $COMPOSE exec -T mysql mysql -uroot -pyichen123456 \
