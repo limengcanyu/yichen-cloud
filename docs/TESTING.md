@@ -896,3 +896,74 @@ order 路由 70 并发 → 50 个 200、20 个 429
 
 任一条成立，正确做法是把 refresh 拆成独立路由单独定阈值（比如 30），
 而不是把 auth 整体调大——整体调大等于把防爆破边界一起放开。
+
+## 配置改了，不重启能生效吗
+
+能，但只有明确写成"每轮现读"的地方能。默认情况下**不能**，而且日志会骗你。
+
+判断一个配置能不能热刷，看它怎么被读取：
+
+| 读法 | 改 Nacos 后 |
+|---|---|
+| `@Value` 注入构造器参数、赋给 `final` 字段 | 不生效，要重启 |
+| `@ConfigurationProperties` 且 bean 没 `@RefreshScope` | 不生效，要重启 |
+| 每次执行时 `environment.getProperty(...)` | **立即生效** |
+| `@Scheduled` 的 `initial-delay` / `interval` | 永远不生效（启动时解析一次） |
+
+### 现象：日志说成功了
+
+```bash
+# 发布一条配置（注意 tenant=public，不带的话读的是空 namespace）
+curl -X POST http://127.0.0.1:8848/nacos/v1/cs/configs \
+  --data-urlencode "dataId=yichen-order-service.yaml" \
+  --data-urlencode "group=YICHEN" \
+  --data-urlencode "tenant=public" \
+  --data-urlencode "type=yaml" \
+  --data-urlencode "content=yichen:
+  order:
+    timeout-minutes: 1
+"
+
+# 回读（同样要带 tenant=public）
+curl -s "http://127.0.0.1:8848/nacos/v1/cs/configs?dataId=yichen-order-service.yaml&group=YICHEN&tenant=public"
+```
+
+服务日志会立刻打印：
+
+```
+[Nacos Config] Receive Nacos config change: dataId=yichen-order-service.yaml, group=YICHEN
+Refresh keys changed: [yichen.order.timeout-minutes]
+```
+
+**这两行只说明 Environment 更新了，不说明业务代码用上了。** 这是最容易误判的地方。
+
+### 怎么验"真的生效了"
+
+```bash
+python3 scripts/verify-config-refresh.py
+```
+
+脚本做的是：发布 1 分钟阈值 → 造单并把 `create_time` 挪到 3 分钟前 → 等关单任务 →
+断言订单变 `CANCELLED` → **断言 order 容器 `StartedAt` 没变** → 恢复配置。
+
+最后那条断言不能省。没有它，"重启后读到新值"也能让脚本通过，测的就不是热刷新了。
+
+手工验的时候，反向也要做一次：改回 15 分钟，再造一单挪到 3 分钟前，订单应该**不动**。
+只做正向的话，"配置只生效一次"这类问题会漏掉。
+
+### 为什么阈值配 0 不会把所有单关掉
+
+`OrderTimeoutCloseJob.resolveTimeoutMinutes()` 对 `<= 0` 的配置直接回退到 15 分钟并打 warn：
+
+```
+超时关单阈值配置异常，回退到默认值 15 分钟 actual=0
+```
+
+因为 0 会让所有待支付订单在下一轮被立刻关掉，等于把支付入口关了。这种配置错误应该在
+日志里喊出来，而不是默默执行。
+
+### Nacos 3.1.1 的两个坑
+
+- v1 的 `GET /nacos/v1/cs/configs` **必须带 `tenant=public`**。不带的话读的是空 namespace，
+  一直返回 `config data not exist`——而同一时刻 POST 是成功的，非常容易误判成"写失败"。
+- v2 / v3 的配置 API 返回 410，提示改用 `/v3/admin/cs/config`。要抓接口优先用 v1。

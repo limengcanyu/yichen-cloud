@@ -5,6 +5,86 @@
 
 ---
 
+## 2026-12-11（第三十五轮）：`refreshEnabled=true` 一直是摆设
+
+上一轮查限流时顺手看了一眼 Nacos，发现两件事：配置中心里**一条业务配置都没有**
+（`config.import` 全带 `optional:`，空着也能启动），以及 `OrderTimeoutCloseJob` 的超时阈值
+是构造器注入的 `final` 字段。当时只是怀疑，这一轮把它验实了。
+
+### 一、现象：日志说刷新成功，行为一点没变
+
+往 Nacos 里发布 `yichen-order-service.yaml`，order 服务的日志立刻响应：
+
+```
+[Nacos Config] Receive Nacos config change: dataId=yichen-order-service.yaml, group=YICHEN
+[Nacos Config] Load config[dataId=yichen-order-service.yaml, group=YICHEN] success
+Refresh keys changed: [yichen.order.timeout-minutes]
+```
+
+Environment 确实更新了。然后把 `timeout-minutes` 改成 **0**（意思是所有待支付单下一轮就该被关），
+造一单，等 75 秒——订单还是 `PENDING_PAYMENT`，什么都没发生。
+
+改回新代码后再看同一张单：重启后读到 Nacos 的 1 分钟，它被关了。
+同一张单，两种表现，把"配置下发通了、业务代码没接住"这件事钉死了。
+
+### 二、根因：两层链路，只通了第一层
+
+| 环节 | 状态 |
+|---|---|
+| Nacos 变更 → `Environment` | **通**（`Refresh keys changed` 就是证据） |
+| `Environment` → 已初始化的 bean 字段 | **断** |
+
+`@Value` 注入到构造器参数后就是个普通字段，Spring Cloud 刷新时只会重建
+`@RefreshScope` 的 bean，普通的单例不会被重建，所以字段永远是启动那一刻的值。
+这类问题的恶劣之处在于**日志是成功的**——只有去查行为才发现没生效。
+
+### 三、改法：定时任务每轮现读
+
+`OrderTimeoutCloseJob` 把阈值从构造器参数改成每轮 `environment.getProperty(...)`。
+定时任务天然每轮都该用最新阈值，现读比挂 `@RefreshScope` 简单，也不会有"刷新时 bean 正好在执行"
+导致的半新半旧。
+
+顺手加了一个保护：**阈值 ≤ 0 时回退到默认 15 分钟并打 warn**。0 或负数会让所有待支付订单
+在下一轮被立刻关掉，等于把支付入口关了——这种配置错误不该靠人去发现。
+
+动到的文件：
+
+- `OrderTimeoutCloseJob`：构造器参数换成 `Environment`，新增 `resolveTimeoutMinutes()`
+- `OrderTimeoutCloseJobTest`：6 → 9 用例（热刷新后下一轮用新值、缺配置用默认、配成 0 回退默认）
+
+### 四、实跑：正向 + 反向
+
+| 步骤 | 结果 |
+|---|---|
+| 发布 `timeout-minutes: 1`，造单并把 create_time 挪到 3 分钟前 | 34 秒后被关单任务关闭，日志 `超时阈值=1分钟` |
+| 改回 `timeout-minutes: 15`，再造一单挪到 3 分钟前 | 订单保持 `PENDING_PAYMENT`（3 < 15，不该关） |
+
+反向验证不能省。只做正向的话，"配置只生效一次"或者"改成 1 之后再也改不回来"这类问题会被漏掉。
+
+顺带确认了：整个过程中 order-service 容器的 `StartedAt` 没变——**没重启**，确实是热刷新。
+
+### 五、已知限制
+
+- `@Scheduled` 的 `initial-delay` / `interval` 仍是启动时解析的，改这两项要重启。
+  这是框架层限制，`fixedDelayString` 只支持启动期占位符替换。
+- 只有 `OrderTimeoutCloseJob` 改成了现读。其他 `@Value` 字段（如 payment 的回调配置、
+  JWT 有效期）仍然是启动时固定——它们要么不该热改，要么改了没有安全边界，暂不动。
+- Nacos 里至今没有 `yichen-common.yaml`，公共配置仍然全部来自各服务的 `application.yml`。
+
+### 六、接进 CI
+
+新增 `scripts/verify-config-refresh.py`，在最后（Kafka 故障注入之后）执行：发布 1 分钟阈值 →
+造单挪时间 → 最多等 150 秒 → 断言被关单 → **断言容器 `StartedAt` 没变** → 恢复/删除配置。
+
+那条 `StartedAt` 断言是必需的：没有它，"重启后读到新值"也能让脚本通过，
+测的就不是热刷新了。
+
+写脚本时踩了两个 Nacos 3.1.1 的坑：v1 的 `GET /nacos/v1/cs/configs` **必须带 `tenant=public`**
+（不带读的是空 namespace，一直返回 `config data not exist`，而 POST 却成功）；v2/v3 的配置 API
+已经变成 410，提示改用 `/v3/admin/cs/config`。
+
+---
+
 ## 2026-12-11（第三十四轮）：限流生效了，但没人知道；失效了，更没人知道
 
 `GatewayRateLimitConfiguration` 里写着三条规则（auth 10、order 50、payment 30 QPS），
