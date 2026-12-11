@@ -3,6 +3,73 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-11（第四十五轮）：关单任务每轮只关 50 单
+
+上一轮排查 CI 超时挖出来的：`findTimeoutUnpaid` 是 `orderByAsc(id)` + `limit 50`，
+`closeTimeoutOrders()` 只取一批就结束，配合 `fixedDelay 60s`，吞吐上限就是
+**3000 单/小时**。
+
+### 一、问题有多大
+
+| 积压 | 旧实现清完需要 | 库存释放延迟 |
+|---|---|---|
+| 200 单 | 4 轮 / 4 分钟 | 最老的订单等 4 分钟 |
+| 2000 单 | 40 轮 / 40 分钟 | 末位订单等 40 分钟 |
+| 大促瞬时 2 万单 | 6.7 小时 | 基本上这天别想释放了 |
+
+库存不释放意味着可售库存持续减少——**卖得越多、能卖的越少**，这是自伤。
+
+### 二、为什么不改排序
+
+上一轮我在文档里写"顺带把排序从 id 改成 create_time"，这轮动手时发现不行：
+多批扫描要用**游标翻页**（`where id > cursor`），游标必须建在唯一且单调的列上，
+`create_time` 会重复（同一毫秒批量下单），得做成 `(create_time, id)` 复合游标，
+逻辑复杂度换不来收益——id 自增顺序本来就≈创建顺序，语义是等价的。
+
+真正的问题是"每轮只看一批"，不是"看错了顺序"。
+
+### 三、改法：复用对账任务已经跑熟的写法
+
+`PaymentReconcileJob` 早就是"游标翻页 + 多批 + 时间预算"，关单任务照抄：
+
+```java
+private static final int MAX_BATCHES_PER_RUN = 10;      // 500 单/轮
+private static final long MAX_DURATION_MILLIS = 20_000L; // 到点就停
+
+long cursor = 0L;
+for (int batch = 0; batch < MAX_BATCHES_PER_RUN; batch++) {
+    List<OrderEntity> candidates = persistService.findTimeoutUnpaid(deadline, cursor, BATCH_SIZE);
+    if (candidates.isEmpty()) break;
+    // ...原有单笔处理逻辑不变...
+    if (candidates.size() < BATCH_SIZE) break;   // 没满说明后面没了
+    cursor = candidates.get(candidates.size() - 1).getId();
+    if (System.currentTimeMillis() >= budgetEnd) break;  // 留给下一轮
+}
+```
+
+`OrderPersistService.findTimeoutUnpaid` 签名加了 `cursor` 参数，查询多一个 `.gt(id, cursor)`。
+
+单笔处理逻辑（查支付 → 已付推进 PAID / 未付关单回补 / 查不到跳过）一行没动，
+这是有意的：那块逻辑踩过"已付款订单被关掉"的坑，不在这轮范围里。
+
+### 四、验证
+
+单测 +2（共 11 个）：满批必须继续捞下一批、游标是上一批最后一个 id；未满批必须停，
+积压清空后不能每轮多打一次空查。
+
+实跑（`scripts/verify-close-throughput.py`，新建）：
+
+| 积压 | 结果 | 耗时 |
+|---|---|---|
+| 200 单 | 一轮全部关闭，库存全部回补 | 60 秒（等任务启动） |
+| 120 单 | 一轮全部关闭 | **11 秒** |
+
+负向验证：把 `MAX_BATCHES_PER_RUN` 改回 `1`，重建后跑 120 单——`[FAIL] B 一轮内全部关闭
+— 只关了 100/120 单，105 秒`（105 秒跨了两轮，每轮 50），库存只补回 100 件。恢复 10 后 3/3。
+
+脚本已接进 CI（`BACKLOG=120`），排在库存缓存之后、热刷新之前——它跑完队列是干净的，
+顺带把上一轮"热刷新被积压挤到队尾"的隐患也压掉了。
+
 ## 2026-12-11（第四十四轮）：CI 红了一次，账要算到关单队列头上
 
 第四十三轮 push 后 CI 红：run `48770315253` 集成 job 718 秒，挂在最后一步"配置热刷新"。

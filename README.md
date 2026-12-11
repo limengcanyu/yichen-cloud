@@ -71,6 +71,7 @@ yichen-cloud
 │   ├── verify-trace.py            # 链路追踪：一次下单，五方服务必须同属一条 trace
 │   ├── verify-grafana.py          # 看板：数据源/面板/每条查询真的能出数（429 需真限流）
 │   ├── verify-cache.py            # 库存缓存：扣减/回补失效、并发一致性、击穿、穿透、订单自清理
+│   ├── verify-close-throughput.py # 关单吞吐：积压 N 单必须一轮清完，不能每轮只关 50 个
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -86,7 +87,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 157 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 159 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -284,6 +285,7 @@ bash    scripts/verify-alert-rules.sh                        # 告警：规则�
 python3 scripts/verify-trace.py                              # 链路追踪：五方服务同属一条 trace（2 秒）
 python3 scripts/verify-grafana.py                            # Grafana 看板：面板真的有数（35 秒）
 python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性 + 自清理（50 秒）
+python3 scripts/verify-close-throughput.py                   # 关单吞吐：200 单积压必须一轮清完（90 秒）
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见
