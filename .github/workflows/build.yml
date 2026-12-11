@@ -68,12 +68,14 @@ jobs:
       - name: 构建镜像
         run: $COMPOSE build
 
-      # 不起 prometheus / alertmanager / grafana / zipkin：业务链路不依赖它们，
-      # 少四个容器能让 7 个 JVM 在 runner 上跑得宽松些。
+      # 业务链路不依赖 prometheus / alertmanager，但告警验证需要它们：
+      # promtool 从 prometheus 镜像里借（跑规则单元测试），路由探针要把告警真推给
+      # alertmanager 再看接收端有没有收到。grafana 仍然不起——看板不影响任何断言。
       - name: 启动全栈
         run: |
           $COMPOSE up -d mysql redis nacos kafka \
-            gateway auth user-service product-service inventory-service order-service payment-service
+            gateway auth user-service product-service inventory-service order-service payment-service \
+            prometheus alertmanager
 
       - name: 等待服务健康
         run: |

@@ -27,7 +27,15 @@ ROUTE_TIMEOUT="${ROUTE_TIMEOUT:-50}"
 pass=0
 fail=0
 ok() { printf '  \033[32m✓\033[0m %s\n' "$1"; pass=$((pass + 1)); }
-bad() { printf '  \033[31m✗\033[0m %s\n' "$1"; fail=$((fail + 1)); }
+bad() {
+  printf '  \033[31m✗\033[0m %s\n' "$1"
+  # 失败原因同时发成 GitHub annotation：步骤日志要 admin 权限才拉得到，
+  # annotation 可以从 check-runs API 直接读，排查时不用再翻网页
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "::error::$(printf '%s' "$1" | head -c 400 | tr '\n' ' ')"
+  fi
+  fail=$((fail + 1))
+}
 info() { printf '  · %s\n' "$1"; }
 
 SINK_PID=""
@@ -62,7 +70,7 @@ docker cp "$ROOT/deploy/prometheus/rules_test.yml" "$PROM_CONTAINER:/tmp/rules_t
 if docker exec -u 0 "$PROM_CONTAINER" /bin/promtool test rules /tmp/rules_test.yml >/tmp/yichen-promtool.log 2>&1; then
   ok "5 条规则按预期触发/不触发（含反向断言：正常时不报警）"
 else
-  bad "promtool 测试失败，详情："
+  bad "promtool 测试失败：$(head -c 300 /tmp/yichen-promtool.log | tr '\n' ' ')"
   sed 's/^/    /' /tmp/yichen-promtool.log | head -30
 fi
 
