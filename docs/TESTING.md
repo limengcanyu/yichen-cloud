@@ -1157,3 +1157,46 @@ order 自己的 `KafkaConsumerConfiguration` 里。product 用的是自动配置
 
 结论：不要试图断言"错误处理器内部长什么样"，直接构造一条消息、调三次 `handleOne`、
 断言 `kafkaTemplate.send` 收到的 topic。**验证行为，不验证结构**。
+
+## 告警怎么测：拆成两段
+
+告警链路是 `Prometheus 规则命中 → Alertmanager 分组 → webhook`。整条跑一次要 3～4 分钟
+（scrape 15s + `for: 1m` + group_wait 10s），不可能挂在每次提交上。
+
+拆成两段，各用各的办法：
+
+| 段 | 怎么测 | 耗时 | 覆盖什么 |
+| --- | --- | --- | --- |
+| 规则表达式 | `promtool test rules` + 模拟序列 | 1 秒 | 指标名/label 拼错、阈值符号反了、for 时长 |
+| 路由投递 | `POST /api/v2/alerts` + 本地 sink | 15 秒 | receiver 地址、路由匹配、webhook 可达 |
+| 端到端 | `verify-alert.sh`（停服务真等） | 3～4 分钟 | 上面全部 + Prometheus 能抓到目标 |
+
+前两段进 CI（`scripts/verify-alert-rules.sh`），第三段留本地。
+
+### promtool 测试必须带反向断言
+
+只写"满足条件要报警"是不够的——把 `> 0.85` 写成 `< 0.85`，正向用例照样通过。
+所以每个规则都要补一段"全部正常值 → 不能报警"的 `exp_alerts: []`。
+
+验证测试本身有没有效，最简单的办法是**故意改坏一条规则再跑**：
+
+```bash
+sed 's/> 0.05/> -1/' rules.yml > bad_rules.yml
+promtool test rules bad_test.yml   # 必须 FAIL
+```
+
+如果改坏了还绿，说明测试是空的。
+
+### Alertmanager 的两个行为要知道
+
+1. **按 fingerprint 去重**：labels 完全相同的告警在 `repeat_interval`（1h）内只推一次。
+   探针脚本复用固定 instance 时，第二次跑必然收不到，看着像"路由坏了"。
+   用带时间戳的 instance 每次造新指纹。
+2. **client 配置不校验可达性**：receiver 的 webhook 地址写错，Alertmanager 启动照样成功，
+   只在投递失败时打日志。所以必须真推一条、真看接收端有没有收到。
+
+### 探针脚本不要复用来源不明的进程
+
+9099 上如果残留着上一次的接收端（写的是别的文件），脚本复用后去 grep 自己的新文件，
+永远是空的，看起来像"没收到告警"。现在的做法是先问它 `GET /health`（接收端会回报
+`out` 和 `pid`），写的地方不一致就报错退出，交给人决定要不要杀。

@@ -3,6 +3,74 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-11（第四十轮）：告警规则改坏一个阈值，要等 3 分钟才知道
+
+`verify-alert.sh` 那 13 项一直不在 CI，理由是慢：scrape 15s + `for 1m` + group_wait 10s，
+验一次要 3～4 分钟。但"不验"的代价是——告警规则写错了没人知道，而告警本来就是低频的，
+错了也不会有人立刻发现。
+
+这轮换个思路：把这条链路拆成两段，快的进 CI，慢的留本地。
+
+### 一、规则表达式用 promtool 测，秒级
+
+Prometheus 自带 `promtool test rules`，可以用模拟序列直接验每条表达式在什么情况下触发，
+不用真起服务、不用等时间。`deploy/prometheus/rules_test.yml` 覆盖 5 条规则：
+
+| 规则 | 造的数据 | 断言 |
+| --- | --- | --- |
+| YichenServiceDown | `up` 从 1 变 0 | 1 分钟内不报（for 未满），2 分钟报 |
+| YichenHttp5xxRateHigh | 500 每分钟 100、200 每分钟 900 | 10% > 5% 触发 |
+| YichenRateLimited | 429 每分钟 120（2/s） | > 0.5/s 触发 |
+| YichenJvmHeapHigh | used 900 / max 1000 | 90% > 85% 触发 |
+| 反向断言 | 全部正常值 | 四条都不能触发 |
+
+最后那段反向断言是必须的：没有它，把 `> 0.85` 写成 `< 0.85` 测试照样绿。
+
+**负向验证**：把 5xx 的 `> 0.05` 故意改成 `> -1` 再跑，promtool 报错并被反向断言那段抓住
+（`time: 20m, exp:[], got:[...]`）。测试不是空的。
+
+### 二、路由用 Alertmanager API 探，15 秒
+
+规则再对，如果 receiver 地址写错、路由匹配不上，告警还是发不出去。这段不用等 Prometheus：
+
+```
+POST /api/v2/alerts  → Alertmanager 分组（group_wait 10s）→ webhook → 本地 sink
+```
+
+`scripts/verify-alert-rules.sh` 干这件事，实测 15 秒。
+
+### 三、踩的三个坑
+
+1. **全角标点吃变量**：`$PROBE_NAME，等分组推送` 里的逗号被当成变量名的一部分，
+   bash 报 `PROBE_NAME，: unbound variable`。这坑之前记录过，还是又踩了两次，
+   现在脚本里凡是紧跟中文的都用 `${VAR}`。
+2. **Alertmanager 按 fingerprint 去重**：同一个 alertname + labels 在 `repeat_interval`（1h）
+   内只推一次。第二次跑必然收不到，看起来像"路由坏了"。改用带时间戳的 instance 制造新指纹。
+3. **端口复用会看错文件**：9099 上残留着上次的 sink（写的是另一个路径），脚本复用它之后
+   `grep` 的是自己的新文件，永远为空。现在先 `GET /health`（sink 会回报自己的 `out` 和 `pid`），
+   写的地方不一致就报错退出，不硬杀进程——本机杀进程可能被系统权限挡住，CI 是干净环境不会走到这。
+
+### 四、实跑
+
+```
+== 1. 规则表达式（promtool 单元测试，模拟序列） ==
+  ✓ 5 条规则按预期触发/不触发（含反向断言：正常时不报警）
+== 2. 路由：Alertmanager → webhook 接收端 ==
+  ✓ 已启动接收端（pid 46861，写 /tmp/yichen-alerts.jsonl）
+  ✓ 接收端收到了这条告警（路由 + webhook 地址都通）
+结果：5 通过，0 失败      real 0m15.4s
+```
+
+连跑两次都过，第二次正确复用同文件接收端。
+
+### 五、还差什么
+
+这套覆盖：指标名/label 拼错、阈值符号写反、receiver 地址错、路由匹配不上。
+**没覆盖**：Prometheus 抓不到目标（scrape 配置错、目标没起）。那只能靠 `verify-alert.sh`
+端到端跑——它留在本地，需要时再跑。
+
+`alert-sink.py` 的 `/health` 顺手加了 `pid` 字段，冲突时能直接告诉你杀谁。
+
 ## 2026-12-11（第三十九轮）：死信队列接了两年，从没真通过一次
 
 上一轮说 `replay-dlt.sh` 这条链路没在真实运行里跑过。这轮去跑，一跑就是两个 bug。
