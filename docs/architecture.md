@@ -140,9 +140,9 @@ PENDING_PAYMENT ──支付成功事件──> PAID
 - **真实查单接口**：`ChannelQueryGateway` 目前是内存模拟实现；接真实渠道时换成调用渠道查单 API 的实现，
   并按渠道做限流（查单是主动打对方接口，别把对方打挂），`PaymentQueryJob` 不用改。
 - **消费者启动与 MQ 解耦**：`@KafkaListener` 的 consumer 在上下文启动阶段就解析 `bootstrap.servers`，
-  主机名无法解析时抛 `ConfigException` 直接让应用起不来。payment 只有懒加载的 producer 不受影响，
-  order 有消费者就会卡住。正式方案是把 listener 容器设为 `auto-startup=false`，在 `ApplicationReadyEvent`
-  之后带重试地启动，失败只记 error 不阻断启动，Kafka 恢复后自动接上。
+  主机名无法解析时会抛 `ConfigException` 直接让应用起不来。现已改为 `spring.kafka.listener.auto-startup=false`
+  + `KafkaConsumerStarter` 在应用就绪后启动、失败重试（以 `isRunning()` 为判据），Kafka 恢复后自动接上。
+  仍待处理：新 consumer 要等旧成员 `session.timeout.ms` 过期才能完成 rebalance，重启后有约 45 秒消费空窗。
 - **退款建单的可靠投递**：订单侧调 `RefundClient` 失败只留 ERROR 日志，靠人工补。正式方案应改为本地消息表 + 定时补发，
   或直接用事务消息，把"订单关单"和"退款单落地"做成最终一致。
 - **退款列表与通知**：现在只有订单详情带退款快照；需要"我的退款"独立列表页时，应在支付服务加 `GET /api/refunds?page`，

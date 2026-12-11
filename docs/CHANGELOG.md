@@ -5,6 +5,79 @@
 
 ---
 
+## 2026-12-11（第三十一轮）：MQ 不可用时服务起不来，改造过程中又踩到一个假成功
+
+上一轮验对账时用 `--no-deps` 单独重建 order-service，容器直接 `Exited (1)`。
+这轮把它修掉，结果第一版改法在实测中失效——`start()` 不抛异常不等于起来了。
+
+### 一、问题：消费者把整个应用拖下水
+
+```
+ConfigException: No resolvable bootstrap urls given in bootstrap.servers
+  at KafkaMessageListenerContainer$ListenerConsumer.<init>
+  at KafkaListenerEndpointRegistry.startIfNecessary
+  at DefaultLifecycleProcessor.doStart
+```
+
+`@KafkaListener` 的容器随 `SmartLifecycle` 在上下文 refresh 阶段启动，consumer 构造时就要解析
+`bootstrap.servers`。Kafka 容器不存在 → 主机名无法解析 → 抛异常 → 应用退出。
+payment 只有懒加载的 producer，所以第二十九轮"Kafka 停着启动 payment"能过；order 有消费者，过不了。
+
+影响面：消费只是异步旁路，下单支付主线不经过 MQ，却因为 broker 不在而整体不可用。
+
+### 二、改法：关掉自动启动，就绪后自己起、失败重试
+
+- `yichen-common/yichen-common-mq/.../config/KafkaConsumerStarter.java`（新建）：
+  监听 `ApplicationReadyEvent`，逐个 `container.start()`；失败不抛、每 10 秒重试，成功后停掉重试线程。
+- `MqAutoConfiguration.java`：注册该 bean（无监听容器时是空操作）。
+- order-service `application.yml`：`spring.kafka.listener.auto-startup: false`。
+
+用 `container.start()` 而不是 `registry.start()`，因为后者在部分版本会跳过 `autoStartup=false` 的容器，
+正好是这里要启动的那批。
+
+### 三、实测踩坑：`start()` 不抛异常，不代表消费者起来了
+
+第一版只按"start() 是否抛异常"判定成功。实测日志：
+
+```
+08:54:48 WARN  启动失败 成功=0/1 原因=Failed to construct kafka consumer
+08:54:58 INFO  已启动 trigger=定时重试 容器数=1     ← Kafka 还停着
+```
+
+第二次 `start()` 静默返回，代码据此判定成功并关掉重试线程——**消费者从此永久失联，
+Kafka 恢复也不会接上**。这比原来的"起不来"更隐蔽：应用 healthy、下单正常，只是再也收不到事件。
+
+改法：`start()` 之后再查 `container.isRunning()`，没进入运行态也算失败；抛异常时先 `stop()` 清理
+半初始化状态再等下一轮。单测补了 `should_report_failure_when_container_started_but_not_running`。
+
+### 四、最终验证
+
+| 步骤 | 结果 |
+|---|---|
+| Kafka 停着，`up -d --no-deps order-service` | **healthy 50 秒**（改造前 `Exited (1)`） |
+| 消费者首启 | 正确报失败并重试，没有假成功 |
+| `compose start kafka` | 10 秒内日志出现 `已启动 trigger=定时重试` |
+| 下单 + 支付回调 | 下单 0.535s、回调 0.295s、订单 **0.68 秒**变 `PAID` |
+
+另外量到两个副作用，都不是缺陷但要记下来：
+
+- **rebalance 有 44 秒空窗**。服务重启后新 consumer 07:58:57 开始 `(Re-)joining group`，
+  08:59:41 才 `Successfully joined`，正好等旧成员的 `session.timeout.ms`（默认 45 秒）过期。
+  这期间的支付事件不丢，offset 还在，只是延迟消费。
+- **容器日志会累积**。`docker compose stop` 不删容器，再次 `up` 复用同一个容器，`docker logs`
+  会连着上一次运行的日志。我一度被 08:53:44 那条"启动成功"误导，以为是同一进程里成功了又失败。
+  排查这类问题先看 `docker inspect` 的 `Created` / `StartedAt`，或者 `docker compose down` 后重来。
+- 顺带看到 payment 启动时 `Kafka 生产者预热失败 topic=yichen-order-created`：全栈刚起来时
+  Kafka 虽已 healthy，元数据请求尚不可用，预热 3×500ms 窗口不够。第一笔 `ORDER_CREATED` 会丢，
+  该 topic 目前没有消费者，先不动；接消费者时需要一起处理。
+
+### 验证
+
+- 单测：common-mq 3 → 8（新增 `KafkaConsumerStarterTest` 5 个用例），全仓库 **138 → 143**，`mvn verify` 通过。
+- 四组实测见上表，全部在 Kafka 真实停止/启动的容器环境里完成。
+
+---
+
 ## 2026-12-10（第三十轮）：对账吞吐被 50 单/分钟锁死，以及一个更严重的意外发现
 
 这轮本来只想量一下 `PaymentReconcileJob` 的 `BATCH_SIZE=50` 是不是真瓶颈，结果是瓶颈，

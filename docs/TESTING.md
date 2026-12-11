@@ -430,6 +430,49 @@ python3 scripts/verify-mq-down.py            # 停 Kafka → 下 5 单 → 恢�
 
 正确写法是轮询到出现为止（带一个上限），不要 `sleep 固定秒数` 也不要查一次就断言。
 
+## MQ 没起来时服务还能不能启动
+
+上面验的是「Kafka 运行中被停掉」。还有一条更狠的分支：**Kafka 容器根本不存在时重启业务服务**。
+
+这是消费者特有的问题。`@KafkaListener` 的容器在上下文 refresh 阶段启动，consumer 构造时就要解析
+`bootstrap.servers`；主机名解析不了直接抛 `ConfigException`，应用以退出码 1 退出。
+只有 producer 的服务不受影响（懒加载），所以不能拿 payment 的表现推断 order。
+
+验法（关键是不让 compose 帮忙拉依赖）：
+
+```bash
+cd deploy
+MYSQL_PORT=3307 docker compose stop kafka
+MYSQL_PORT=3307 docker compose stop order-service
+MYSQL_PORT=3307 docker compose up -d --no-deps order-service   # --no-deps：不自动拉起 kafka
+docker inspect --format '{{.State.Health.Status}}' yichen-cloud-order-service-1
+```
+
+要求：容器最终 `healthy`（本项目 50 秒），日志里是 `Kafka 消费者启动失败...10 秒后重试`，
+而不是 `Exited (1)`。
+
+恢复验证：
+
+```bash
+MYSQL_PORT=3307 docker compose start kafka
+docker logs yichen-cloud-order-service-1 2>&1 | grep "定时重试 容器数"   # 10 秒内应出现
+```
+
+然后下一单、打支付回调，订单应在 1 秒内变 `PAID`——这一步不能省，`已启动` 的日志不代表真能消费。
+
+### 三个会让你误判的坑
+
+**一、`start()` 不抛异常不等于启动了。** 实测过 broker 不可解析时 `container.start()` 静默返回，
+容器并未进入运行态。只看异常会判成成功、关掉重试线程，消费者永久失联。必须再查 `isRunning()`。
+
+**二、`docker compose stop` 不删容器，日志会累积。** 再次 `up` 复用同一个容器，`docker logs`
+里会同时出现上一次运行的输出，看起来像"同一进程里成功了又失败"。判断是不是同一次运行，
+先看 `docker inspect --format '{{.Created}} {{.State.StartedAt}}'`。
+
+**三、接上之后还有约 45 秒空窗。** 新 consumer 要等旧成员的 `session.timeout.ms`（默认 45 秒）
+过期才能完成 rebalance。日志表现是 `(Re-)joining group` 与 `Successfully joined` 相隔 40 多秒。
+这期间的事件不丢（offset 还在），只是延迟消费；别把这段延迟当成"消费者没起来"。
+
 ### 为什么耗时会有两种表现
 
 `send()` 只在元数据不可用时才阻塞：
