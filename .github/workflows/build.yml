@@ -161,6 +161,11 @@ jobs:
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
         run: python3 scripts/verify-dlt.py
 
+      # 完整告警链路（停服务等真告警）要 3~4 分钟，不适合每次提交都跑。
+      # 这里用 promtool 验规则表达式（模拟序列，秒级）+ 直接调 Alertmanager API 验路由。
+      - name: 告警规则与路由（promtool 单元测试 + webhook 探针）
+        run: bash scripts/verify-alert-rules.sh
+
       - name: 消息中间件故障注入（停 Kafka，验下单不受影响）
         run: python3 scripts/verify-mq-down.py
 

@@ -67,6 +67,7 @@ yichen-cloud
 │   ├── verify-config-refresh.py   # 配置热刷新：改 Nacos 阈值不重启即生效（断言容器未重启）
 │   ├── verify-warmup.py           # 生产者预热：Kafka 停着能启动、恢复后第一笔事件不丢
 │   ├── verify-dlt.py              # 死信：两个消费者都进 <topic>.DLT、重放能把订单救回
+│   ├── verify-alert-rules.sh      # 告警：promtool 验规则表达式 + 探针验路由投递
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -276,6 +277,7 @@ python3 scripts/verify-config-refresh.py                     # 配置热刷新�
 python3 scripts/verify-warmup.py                             # 生产者预热：Kafka 停着能起、恢复后首条事件不丢
 python3 scripts/verify-sales.py                              # 商品销量：按件数累加、重投不重复累加
 python3 scripts/verify-dlt.py                                # 死信：进 DLT / 重放救回 / 重放不删消息
+bash    scripts/verify-alert-rules.sh                        # 告警：规则表达式 + 路由投递（15 秒）
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见

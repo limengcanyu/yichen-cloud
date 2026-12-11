@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# 告警链路的快验证（约 20 秒）：规则表达式 + 路由配置。
+#
+# 完整链路（停服务 → Prometheus 规则命中 → Alertmanager 分组 → webhook）要 3~4 分钟：
+# scrape_interval 15s + for 1m + group_wait 10s，全是生产配置，为 CI 改短就没意义了。
+# 那部分留在 verify-alert.sh 本地跑。这里只验两件最容易坏、又最快能查出来的事：
+#
+#   1. 规则表达式对不对 —— promtool 用模拟序列跑单元测试，秒级；
+#   2. 路由能不能把告警送到接收端 —— 直接调 Alertmanager API 塞一条，不用等 scrape。
+#
+# 这两段能覆盖的失效：指标名/label 名改错、阈值符号写反、receiver 地址写错、
+# webhook_configs 配漏。覆盖不到的：Prometheus 抓不到目标（那是 verify-alert.sh 和监控覆盖的事）。
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROM="${PROM:-http://127.0.0.1:9090}"
+AM="${AM:-http://127.0.0.1:9093}"
+SINK_PORT="${SINK_PORT:-9099}"
+OUT="${OUT:-/tmp/yichen-alerts.jsonl}"
+PROM_CONTAINER="${PROM_CONTAINER:-yichen-cloud-prometheus-1}"
+PROBE_NAME="YichenRouteProbe"
+# 每次用不同的 instance：Alertmanager 按 fingerprint（labels 全集）去重，
+# 同一个指纹在 repeat_interval（1h）内只会推一次，复用 instance 会以为"路由坏了"
+PROBE_INSTANCE="probe-$(date +%s)-$$:0"
+ROUTE_TIMEOUT="${ROUTE_TIMEOUT:-50}"
+
+pass=0
+fail=0
+ok() { printf '  \033[32m✓\033[0m %s\n' "$1"; pass=$((pass + 1)); }
+bad() { printf '  \033[31m✗\033[0m %s\n' "$1"; fail=$((fail + 1)); }
+info() { printf '  · %s\n' "$1"; }
+
+SINK_PID=""
+cleanup() {
+  # 探针告警必须解除，否则 Alertmanager 会按 repeat_interval 每小时重推一次
+  curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+    -d "[{\"labels\":{\"alertname\":\"$PROBE_NAME\",\"instance\":\"$PROBE_INSTANCE\",\"severity\":\"info\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
+  if [ -n "$SINK_PID" ]; then
+    kill "$SINK_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+echo "== 0. 前置检查 =="
+code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$PROM/-/ready")
+[ "$code" = "200" ] && ok "Prometheus 就绪" || { bad "Prometheus 不可达（$PROM）"; exit 1; }
+code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$AM/-/ready")
+[ "$code" = "200" ] && ok "Alertmanager 就绪" || { bad "Alertmanager 不可达（$AM）"; exit 1; }
+
+echo
+echo "== 1. 规则表达式（promtool 单元测试，模拟序列） =="
+if ! docker ps --format '{{.Names}}' | grep -qx "$PROM_CONTAINER"; then
+  bad "找不到容器 $PROM_CONTAINER，promtool 只能从它里面借"
+  echo
+  echo "结果：$pass 通过，$fail 失败"
+  exit 1
+fi
+
+docker cp "$ROOT/deploy/prometheus/rules.yml" "$PROM_CONTAINER:/tmp/rules.yml" >/dev/null
+docker cp "$ROOT/deploy/prometheus/rules_test.yml" "$PROM_CONTAINER:/tmp/rules_test.yml" >/dev/null
+# 容器内进程是 nobody，docker cp 过去的文件默认 root:root 600，要 -u 0 才读得了
+if docker exec -u 0 "$PROM_CONTAINER" /bin/promtool test rules /tmp/rules_test.yml >/tmp/yichen-promtool.log 2>&1; then
+  ok "5 条规则按预期触发/不触发（含反向断言：正常时不报警）"
+else
+  bad "promtool 测试失败，详情："
+  sed 's/^/    /' /tmp/yichen-promtool.log | head -30
+fi
+
+echo
+echo "== 2. 路由：Alertmanager → webhook 接收端 =="
+# 9099 上可能残留着上一次跑留下的实例，写的是别的文件。复用它会让断言看错地方，
+# 所以先问它写哪儿：不一致就报出来，别硬杀（本机杀进程可能被系统权限挡住，
+# 而 CI 是干净环境，不会走到这个分支）。
+existing=$(curl -s -m 2 "http://127.0.0.1:$SINK_PORT" || true)
+if [ -n "$existing" ]; then
+  ex_out=$(printf '%s' "$existing" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("out",""))' 2>/dev/null || true)
+  ex_pid=$(printf '%s' "$existing" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("pid",""))' 2>/dev/null || true)
+  if [ "$ex_out" = "$OUT" ]; then
+    info "复用已有接收端（pid ${ex_pid}，写 ${OUT}）"
+  else
+    bad "端口 ${SINK_PORT} 被另一个接收端占用：pid=${ex_pid} 写的是 ${ex_out}"
+    info "它不是本脚本的落盘文件，继续跑会看错地方。先 kill ${ex_pid} 再重试"
+    echo
+    echo "结果：$pass 通过，$fail 失败"
+    exit 1
+  fi
+else
+  : > "$OUT"
+  nohup python3 "$ROOT/scripts/alert-sink.py" --port "$SINK_PORT" --out "$OUT" >/tmp/yichen-alert-route-sink.log 2>&1 &
+  SINK_PID=$!
+  sleep 1
+  curl -s -o /dev/null -m 2 "http://127.0.0.1:$SINK_PORT" \
+    || { bad "接收端没起来，看 /tmp/yichen-alert-route-sink.log"; exit 1; }
+  ok "已启动接收端（pid ${SINK_PID}，写 ${OUT}）"
+fi
+
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[{\"labels\":{\"alertname\":\"$PROBE_NAME\",\"instance\":\"$PROBE_INSTANCE\",\"severity\":\"info\"},\"annotations\":{\"summary\":\"路由连通性探针\"},\"startsAt\":\"$now\"}]"
+info "已向 Alertmanager 塞入一条 ${PROBE_NAME}，等分组推送（group_wait 10s）"
+
+seen=0
+for ((i = 0; i < ROUTE_TIMEOUT; i += 3)); do
+  if grep -q "$PROBE_INSTANCE" "$OUT" 2>/dev/null; then
+    seen=1
+    break
+  fi
+  sleep 3
+done
+
+if [ "$seen" = "1" ]; then
+  ok "接收端收到了这条告警（路由 + webhook 地址都通）"
+else
+  bad "等了 ${ROUTE_TIMEOUT}s 没收到，检查 deploy/alertmanager/alertmanager.yml 的 receiver 地址"
+  info "Alertmanager 当前告警：$(curl -s "$AM/api/v2/alerts" | head -c 200)"
+fi
+
+echo
+echo "结果：$pass 通过，$fail 失败"
+[ "$fail" -eq 0 ]

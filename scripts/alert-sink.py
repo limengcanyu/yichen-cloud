@@ -12,6 +12,7 @@
 """
 import argparse
 import json
+import os
 import sys
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,7 +57,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
-        self.wfile.write(json.dumps({"ok": True, "out": ARGS.out}).encode())
+        self.wfile.write(json.dumps({"ok": True, "out": ARGS.out, "pid": os.getpid()}).encode())
 
     def log_message(self, *args):  # 关掉默认的每请求一行日志，避免刷屏
         pass
