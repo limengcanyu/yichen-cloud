@@ -62,6 +62,7 @@ yichen-cloud
 │   ├── verify-refund.py           # 退款：金额上限 / 部分退款 / 同单幂等 / 并发只打一次款
 │   ├── verify-degrade.py          # 故障注入：停掉库存服务，验 503 语义 / 熔断 / 恢复 / 库存不动
 │   ├── verify-mq-down.py          # 故障注入：停掉 Kafka，验下单不受影响、库存准确、恢复后 offset 增长
+│   ├── verify-sales.py            # 商品销量：按件数累加 / 同一条事件重投不重复累加
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -77,7 +78,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 147 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 150 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -266,6 +267,7 @@ python3 scripts/verify-pay-close-race.py                    # 支付与关单竞
 python3 scripts/verify-idempotency.py                       # 幂等：同 key 并发只成一单
 python3 scripts/verify-refund.py                            # 退款：金额上限 / 并发只打一次款
 python3 scripts/verify-degrade.py                           # 故障注入：停库存服务，验降级与自动恢复
+python3 scripts/verify-sales.py                              # 商品销量：按件数累加、重投不重复累加
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见
@@ -311,7 +313,9 @@ Feign 拦截器自动携带，同时透传用户令牌与 traceId。
 2. 调用库存服务整单扣减（库存侧乐观锁 + 重试，宁可失败也不超卖）。
 3. 本地短事务落订单与明细（`OrderPersistService`，远程调用不放在事务里）。
 4. 创建支付单；任一步失败 → 立即调用库存回滚，并释放幂等键。
-5. 支付成功后支付服务发 `payment-succeeded` 事件，订单服务幂等消费后置为 `PAID`。
+5. 下单成功发 `order-created` 事件（商品服务消费后累加销量，允许滞后与丢失，见
+   `docs/TESTING.md` 的「事件流能不能当账看」）；支付成功后支付服务发 `payment-succeeded` 事件，
+   订单服务幂等消费后置为 `PAID`。
 6. 待支付超过 `yichen.order.timeout-minutes`（默认 15 分钟）由 `OrderTimeoutCloseJob` 关单并回补库存；
    关单前先查支付服务，用户已付款的单会推进成 `PAID` 而不是关掉。
 7. 用户也可以主动 `POST /api/orders/{orderNo}/cancel`：只能取消自己的待支付订单，

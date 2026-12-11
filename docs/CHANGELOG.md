@@ -5,6 +5,90 @@
 
 ---
 
+## 2026-12-11（第三十三轮）：给 ORDER_CREATED 接上第一个消费者
+
+`yichen-order-created` 这个 topic 从建起来就是空转的：order 服务发，没有任何 `@KafkaListener`
+收。第三十二轮写完结算状态后回头看它，决定给它一个真正的消费者——**商品销量统计**。
+
+顺手把一个此前没人算过的账算清楚了：这条链路到底丢了多少事件。
+
+### 一、实测：938 单只留下 39 条事件
+
+```
+select count(*) from yichen_order.t_order                     -> 938
+kafka-get-offsets.sh --topic yichen-order-created --time -1   -> 39
+```
+
+这不是消费端丢的（当时根本没有消费者）。是生产端丢的，而且全都有账可查：
+第二十二～三十轮的每一个故障注入实验（停 Kafka 验下单、造 120 单积压、验降级）都在
+Kafka 停着的状态下真的下过单，下单成功、事件永久丢失。这正是"可用性优先"的代价，
+也是为什么销量只能当趋势看、不能当账看。
+
+`t_product` 里 1001 实际卖出 906 件，接入消费者后回放全部 27 条历史事件，销量是 27。
+差的那部分不是 bug，是那段 Kafka 挂着的时间。
+
+### 二、实现：三个取舍
+
+| 决定 | 原因 |
+|---|---|
+| 累加走 `sales_count = sales_count + ?` | 同商品的多个订单事件会被不同线程同时处理，读改写必然丢更新 |
+| 幂等用 `eventId` 标记，消费成功后才写 | 与支付事件消费者同一套做法，不引入第二套语义 |
+| **不主动清商品详情缓存** | 热商品一有人下单就清缓存等于把缓存废掉；销量允许滞后，靠 10 分钟 TTL 自然更新 |
+
+动到的文件：
+
+- `deploy/sql/01-schema.sql`：`t_product` 加 `sales_count BIGINT NOT NULL DEFAULT 0`
+- `ProductEntity` / `ProductResponse`：加 `salesCount`
+- `ProductMapper`：新增 `incrementSales(productId, quantity)`，`@Update` 原子累加
+- `ProductService.toResponse`：补映射，null 兜底 0
+- `yichen-product-service/pom.xml`：加 `yichen-common-mq`
+- `OrderCreatedListener`（新建）：消费 `ORDER_CREATED`，group `yichen-product-service`
+- product 的 `application.yml`：加 `spring.kafka`，**`listener.auto-startup: false`**
+- `OrderCreatedListenerTest`（新建，3 用例）
+
+`auto-startup: false` 不是照抄：第三十一轮踩过的坑在这里会原样复现——容器在 refresh 阶段
+构造 consumer，Kafka 主机名解析失败会把整个应用拉垮。所以照样交给 `KafkaConsumerStarter`
+在就绪后启动并重试。
+
+**schema 变更要注意**：`sales_count` 写在 `CREATE TABLE IF NOT EXISTS` 里，已经建好的库不会自动加列。
+本地库要手工 `ALTER TABLE yichen_product.t_product ADD COLUMN sales_count BIGINT NOT NULL DEFAULT 0`，
+或者重建 volume。CI 每次全新起库，不受影响。
+
+### 三、实跑：五个场景
+
+| 场景 | 结果 |
+|---|---|
+| 下单 1001 x1 + 1002 x2 | 0.25 秒内 1001 +1、1002 +2 |
+| 10 并发同商品各 1 件 | 10 单全成功，销量 +10，无丢更新 |
+| 重投同一条事件（同 `eventId`） | 销量不动，日志"重复事件，跳过累加" |
+| 重启 product | 28 秒 healthy，销量不变，LAG=0（offset 已提交，不重放） |
+| Kafka 停着启动 product | 24 秒 healthy（未 Exited），恢复后 10 秒内消费者接上 |
+
+最后一个场景是第三十一轮的回归：product 现在也有 `@KafkaListener` 了，如果有谁把
+`auto-startup` 改回默认，这里会立刻红。
+
+### 四、已知代价：详情页销量最多滞后 10 分钟
+
+```
+DB:  sales_count = 38
+接口（缓存命中）: 28
+```
+
+这是刻意选的：宁可滞后，也不要每次下单都去清缓存。运营看到的销量会慢一拍，
+但不会因为一个大促把商品详情缓存全部打穿。要做成实时的，就得让销量走单独的短 TTL 缓存，
+那是另一个量级的改动。
+
+### 五、接进 CI
+
+新增 `scripts/verify-sales.py`（2 项断言：按件数累加、重投不重复累加），
+插在退款链路之后、Kafka 故障注入之前——必须排在停 Kafka 的实验前面。
+
+写这个脚本时踩了一个坑：`kafka-run-class.sh kafka.tools.GetOffsetShell` 在这个镜像里
+返回空、退出码却是 0，脚本会把"读不到 offset"当成"topic 为空"而悄悄跳过重复投递的验证。
+换成 `kafka-get-offsets.sh` 才拿到真实 offset。
+
+---
+
 ## 2026-12-11（第三十二轮）：钱退了，订单还显示"已支付"
 
 原本打算补 `ORDER_CREATED` 的消费者，翻退款链路时发现一个更该先处理的问题：

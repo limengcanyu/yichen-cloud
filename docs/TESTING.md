@@ -778,3 +778,74 @@ curl -X POST http://127.0.0.1:9100/alert -H 'Content-Type: application/json' -d 
 投递失败返回 **502** 让 Alertmanager 重试而不是静默丢消息。
 
 真实群里收到什么，只能有了 webhook 才能确认——这一步没有绕过办法。
+
+## 事件流能不能当账看
+
+不能。这条结论是量出来的，不是推的。
+
+`yichen-order-created` 从建起来就没有消费者，直到接了商品销量统计才第一次有人读它。
+接入时发现库里有 938 单，topic 里只有 39 条事件：
+
+```bash
+docker compose -f deploy/docker-compose.yml exec -T mysql \
+    mysql -uroot -pyichen123456 -N -e "select count(*) from yichen_order.t_order"
+
+docker compose -f deploy/docker-compose.yml exec -T kafka \
+    /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:9092 \
+    --topic yichen-order-created --time -1
+```
+
+差的那些全是在 Kafka 停着的时候下的单。系统刻意允许这样：Kafka 不可用时下单要成功，
+代价是那段时间的事件永久丢失。所以任何"从事件流重算"的东西——销量、榜单、报表——
+都只能是趋势，对不上账是设计的一部分，不是缺陷。
+
+要用事件流做账，得先有 outbox（业务写库和事件同事务落盘，再由后台补发）。
+那是另一个量级的改造，目前没做。
+
+### 怎么验销量累加本身是对的
+
+```bash
+python3 scripts/verify-sales.py
+```
+
+脚本做两件事：
+
+1. 下 `1001 x2 + 1002 x1`，断言两个商品的 `sales_count` 分别 +2、+1（按件数，不是按下单次数）；
+2. 把刚下这单的事件从 topic 原样读出来、重新写回去，断言销量一动不动。
+
+第 2 条是关键。Kafka 是至少一次投递，rebalance 也会让同一条消息被处理两次，
+销量一旦多加没有回滚路径。
+
+手工验的时候容易看错的地方：
+
+```bash
+# 要看数据库，别看接口
+docker compose -f deploy/docker-compose.yml exec -T mysql \
+    mysql -uroot -pyichen123456 -N -e "select id, sales_count from yichen_product.t_product"
+```
+
+商品详情有 10 分钟缓存，而消费者**故意不清缓存**（清的话热商品一有人下单就把缓存打穿）。
+所以接口返回的销量会滞后，DB 才是当前值：
+
+```bash
+# 要立刻看到最新销量，先删缓存
+docker compose -f deploy/docker-compose.yml exec -T redis redis-cli DEL yichen:product:1001
+```
+
+### 并发下单会不会丢更新
+
+不会，因为累加是数据库侧原子自增（`sales_count = sales_count + ?`），不是读出来加完再写回。
+实测 10 并发对同一商品各下 1 单，10 单全成功，销量正好 +10。
+
+这条要是写成"先 select 再 update"，20 并发下大概率少加几件，而且日志里什么都看不出来。
+
+### 重启和 Kafka 停机
+
+product 也配了 `listener.auto-startup: false`，消费者交给 `KafkaConsumerStarter` 在就绪后启动。
+两个场景都验过：
+
+- Kafka 停着 `docker compose restart product-service` → 24 秒 healthy，不会 Exited；
+- `docker compose start kafka` → 10 秒内消费者接上。
+
+注意重启后 offset 是从 Kafka 提交位点续的，不会重放历史消息，销量不会重复累加。
+如果哪天看到重启后销量翻倍，先查消费组的 `CURRENT-OFFSET` 是不是被重置成 0 了。
