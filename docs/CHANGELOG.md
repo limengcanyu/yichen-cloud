@@ -3,6 +3,87 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-11（第四十一轮）：一条 trace 都没有，两个 bug 互相掩护
+
+一直以为链路追踪是好的：每个服务的 `application.yml` 都配了采样率 1.0 和 zipkin endpoint，
+pom 里也有 `spring-boot-starter-zipkin`，响应头里还带着 `X-Trace-Id`。看着什么都不缺。
+
+实跑一查：`GET /api/v2/services` 返回 `[]`。Zipkin 里一个服务都没有，从项目第一天起就没上报成功过。
+
+### 一、endpoint 属性名在 Boot 4 改了，旧名被静默忽略
+
+各服务写的是 `management.zipkin.tracing.endpoint`。反编译 `ZipkinProperties` 才看到它绑的是
+`management.tracing.export.zipkin`：
+
+```
+@ConfigurationProperties(value = "management.tracing.export.zipkin")
+private String endpoint;   // 默认 http://localhost:9411/api/v2/spans
+```
+
+旧名字在 metadata 里还留着（`default=None`），但没有废弃映射注解，绑定器直接不理它。
+于是 endpoint 静默回落到默认的 `localhost:9411`——容器里连自己的 9411，当然连不上。
+
+失效症状只有一行 WARN，而且只打首次：
+
+```
+Dropped 5 spans due to ConnectException()
+All subsequent errors will be logged at FINE level.
+```
+
+之后所有上报失败都不再打日志，业务全 200。这就是"配置看起来完整"的典型样子。
+
+改动：7 个服务（gateway / auth / user / product / inventory / order / payment）的
+`application.yml`，把 `management.zipkin.tracing.endpoint` 提到
+`management.tracing.export.zipkin.endpoint`。
+
+### 二、链路还是断的：`feign-micrometer` 根本不在依赖里
+
+endpoint 修好后 order 能上报了，但一次下单的 trace 里只有 gateway 和 order，inventory 完全没出现。
+
+`dependency:tree` 里 `feign-micrometer` 计数为 0。没有它，Feign 调用不产生 CLIENT span，
+也不会把 traceId 放进请求头——下游只能起一条全新的 trace，链路在进程边界断掉。
+
+改动：`yichen-common/yichen-common-openfeign/pom.xml` 加 `io.github.openfeign:feign-micrometer`
+（版本由 Spring Cloud BOM 管理）。开关 `spring.cloud.openfeign.micrometer.enabled` 默认就是 true，
+不需要额外配置。
+
+### 三、改完 pom 不加 clean，打包是空转的
+
+加完依赖重新打包，镜像里依然没有这个 jar。原因：`maven-jar-plugin` 只比对 `target/classes`
+的时间戳，不关心 pom 变没变，判定 up-to-date 就跳过重打包——整个模块构建 0.575 秒，
+`BUILD SUCCESS`，但 jar 还是旧的。
+
+而且第一次判断时被自己的写法骗了：`mvn ... | tail -3; echo "pkg=$?"` 拿的是 `tail` 的退出码。
+
+改动：改用 `mvn clean package`，并在验证时直接 `unzip -l target/*.jar | grep feign-micrometer`
+确认 jar 内容，而不是只看构建成功。
+
+### 四、验证
+
+新增 `scripts/verify-trace.py`（8 项，本地 1.6 秒）：一次下单后拿响应头的 traceId，去
+Zipkin 查这条 trace，断言
+
+| 检查 | 内容 |
+| --- | --- |
+| A | 响应头带 `X-Trace-Id` |
+| B | Zipkin 能查到这条 trace |
+| C | gateway / order / inventory / product / payment 五方都在 |
+| D | 所有 span 的 traceId 与入口一致 |
+| E | 三个下游各有对应路径的 SERVER span |
+| F | order 侧至少有 3 个 Feign CLIENT span |
+
+实跑结果：36 个 span，五方服务，order 侧 3 个 CLIENT（`http get` 查商品、`http post` 扣库存、
+`http post` 建支付）。
+
+写入时碰到异步上报的时序问题：span 是各服务独立 flush 的，脚本只判"trace 非空"会在 gateway
+到达时就返回，把正常链路误判成断链（第一次跑 3/8）。等待条件改成"必需服务到齐"。
+
+负向验证：`docker compose stop zipkin` 后脚本输出
+`[FAIL] 0 Zipkin 可达 — 连不上 http://127.0.0.1:9411`，恢复后 8/8。第一版在 Zipkin 连接被拒时
+抛未捕获的 `URLError` 直接崩栈，加了前置探测才给得出人话。
+
+已接入 CI，位置在冒烟之后。
+
 ## 2026-12-11（第四十轮）：告警规则改坏一个阈值，要等 3 分钟才知道
 
 `verify-alert.sh` 那 13 项一直不在 CI，理由是慢：scrape 15s + `for 1m` + group_wait 10s，

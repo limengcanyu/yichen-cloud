@@ -1200,3 +1200,59 @@ promtool test rules bad_test.yml   # 必须 FAIL
 9099 上如果残留着上一次的接收端（写的是别的文件），脚本复用后去 grep 自己的新文件，
 永远是空的，看起来像"没收到告警"。现在的做法是先问它 `GET /health`（接收端会回报
 `out` 和 `pid`），写的地方不一致就报错退出，交给人决定要不要杀。
+
+## 链路追踪怎么验（verify-trace.py，8 项，约 2 秒）
+
+链路追踪的失效是静默的：上报失败只打一条 WARN，之后连 WARN 都没有；业务全 200，
+响应头也照样带 traceId（那是网关自己生成的，跟有没有上报无关）。所以只能实跑。
+
+```bash
+python3 scripts/verify-trace.py            # 默认 http://127.0.0.1:9411
+ZIPKIN_URL=http://zipkin:9411 python3 scripts/verify-trace.py
+```
+
+脚本先 `GET /api/v2/services` 确认 Zipkin 活着（并重试 15 秒等它起来），再登录下单，
+从响应头取 `X-Trace-Id`，去 `/api/v2/trace/{id}` 取这条 trace 做六类断言：
+
+1. 响应头有 `X-Trace-Id`；
+2. Zipkin 里查得到这条 trace；
+3. gateway / order / inventory / product / payment 五方都在；
+4. 所有 span 的 traceId 与入口一致；
+5. 三个下游各有对应路径的 SERVER span（`/internal/inventory/deduct`、`/internal/products/`、
+   `/internal/payments`）；
+6. order 侧至少有 3 个 Feign CLIENT span。
+
+### 坑一：等待条件要写"服务到齐"，不是"trace 非空"
+
+每个服务有独立的异步 reporter，span 分批到达。只判非空会在 gateway 那一批到达时就返回，
+把正常的五服务 trace 判成断链——第一版就是这么错的，3/8 通过。
+
+### 坑二：Boot 4 的 zipkin 属性名变了
+
+`management.zipkin.tracing.endpoint` 是 Boot 3.4 的名字，Boot 4 绑的是
+`management.tracing.export.zipkin.endpoint`。旧名在 metadata 里仍有条目，但没有废弃映射，
+写了等于没写，endpoint 静默回落到 `http://localhost:9411`。
+
+判断方法：`unzip -p spring-boot-zipkin-<ver>.jar META-INF/spring-configuration-metadata.json`，
+看哪个属性 default 是真实的 URL、哪个是 None。或者直接反编译 `ZipkinProperties` 看
+`@ConfigurationProperties` 的 value。
+
+### 坑三：改了 pom 不加 clean，jar 不会重打
+
+`maven-jar-plugin` 只比对 `target/classes` 时间戳，不检查依赖是否变化。加了依赖但源码没改，
+模块 0.5 秒构建完、`BUILD SUCCESS`，jar 里却没有新依赖。
+
+判断方法：`unzip -l target/*.jar | grep <新依赖>`，别只看构建是否成功。
+
+### 负向验证
+
+```bash
+cd deploy && docker compose stop zipkin
+TRACE_WAIT_SECONDS=5 python3 scripts/verify-trace.py   # 必须 FAIL，且只有一条「Zipkin 可达」
+cd deploy && docker compose start zipkin
+```
+
+### 为什么这一轮没有加单测
+
+正确性在跨进程传播上，进程内单测观测不到。硬写只能断言"某个类在 classpath 上"，
+删掉依赖时它照样绿（前提是有人同时删了测试）。真正的守卫是上面这个脚本，已在 CI 冒烟之后执行。
