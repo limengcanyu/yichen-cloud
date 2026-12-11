@@ -165,6 +165,11 @@ jobs:
       - name: 商品销量累加（按件数 / 重复投递不重复累加）
         run: python3 scripts/verify-sales.py
 
+      # 缓存错了不会报错，只会让人看到"还有货"然后下单被拒。
+      # 这里守的是：扣减和回补都要删缓存，并发读加扣减之后缓存值必须等于数据库值。
+      - name: 库存缓存一致性（扣减/回补失效 · 并发一致性 · 击穿 · 穿透）
+        run: CACHE_ROUNDS=3 python3 scripts/verify-cache.py
+
       # 死信链路失效是静默的：DeadLetterPublishingRecoverer 默认后缀是 -dlt 不是 .DLT，
       # 写错时消息进了另一个 topic，replay-dlt.sh 读 .DLT 读到空还会正常退出。
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
