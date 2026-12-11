@@ -15,7 +15,7 @@ JDK 21、Maven 多模块。跑通的不只是"能启动"，而是完整链路：
 | 网关 | Spring Cloud Gateway | `spring-cloud-starter-gateway-server-webflux`（5.x 新坐标） |
 | 服务调用 | OpenFeign + LoadBalancer | 配合 Resilience4j 熔断降级 |
 | 容错 | Resilience4j | Feign `fallbackFactory` 降级 |
-| 限流 | Sentinel（网关侧） | 内置路由级 QPS 规则（10/50/30），可接 Nacos 数据源动态覆盖 |
+| 限流 | Sentinel（网关侧） | 路由级 QPS 规则（10/50/30），429 统一错误体，CI 有实跑断言 |
 | 消息 | Kafka | Spring for Apache Kafka，消费幂等 + 3 次重试 + DLT + 定时对账补偿 |
 | 持久层 | MyBatis-Plus | 3.5.17（`mybatis-plus-spring-boot4-starter`）+ 乐观锁 |
 | 缓存/锁 | Redis | StringRedisTemplate + JSON，附轻量分布式锁 |
@@ -63,6 +63,7 @@ yichen-cloud
 │   ├── verify-degrade.py          # 故障注入：停掉库存服务，验 503 语义 / 熔断 / 恢复 / 库存不动
 │   ├── verify-mq-down.py          # 故障注入：停掉 Kafka，验下单不受影响、库存准确、恢复后 offset 增长
 │   ├── verify-sales.py            # 商品销量：按件数累加 / 同一条事件重投不重复累加
+│   ├── verify-ratelimit.py        # 网关限流：auth 10 / order 50 QPS、429 统一错误体、窗口恢复
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -267,6 +268,7 @@ python3 scripts/verify-pay-close-race.py                    # 支付与关单竞
 python3 scripts/verify-idempotency.py                       # 幂等：同 key 并发只成一单
 python3 scripts/verify-refund.py                            # 退款：金额上限 / 并发只打一次款
 python3 scripts/verify-degrade.py                           # 故障注入：停库存服务，验降级与自动恢复
+python3 scripts/verify-ratelimit.py                          # 网关限流：阈值是否真的拦住、429 体是否正确
 python3 scripts/verify-sales.py                              # 商品销量：按件数累加、重投不重复累加
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
