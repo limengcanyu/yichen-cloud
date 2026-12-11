@@ -159,6 +159,11 @@ jobs:
       - name: 消息中间件故障注入（停 Kafka，验下单不受影响）
         run: python3 scripts/verify-mq-down.py
 
+      # 旧的预热是同步试 3 次就放弃：服务比 Kafka 先起来时全失败，恢复后也没人再试，
+      # 第一笔支付事件照样丢。改成后台退避重试后，这里守「Kafka 停了能起、恢复后第一笔不丢」。
+      - name: 生产者预热（Kafka 停着能启动，恢复后第一笔事件不丢）
+        run: python3 scripts/verify-warmup.py
+
       # refreshEnabled=true 曾经是摆设：Nacos 改完配置，Environment 确实更新了（日志有 Refresh keys changed），
       # 但构造器注入的 final 字段不会变，要重启才生效。这里守的就是「不重启也生效」。
       - name: 配置热刷新（改 Nacos 阈值，不重启也要生效）
