@@ -35,6 +35,11 @@ public class OrderTimeoutCloseJob {
 
     private static final Logger log = LoggerFactory.getLogger(OrderTimeoutCloseJob.class);
     private static final int BATCH_SIZE = 50;
+    /** 一轮最多扫多少批。50 × 10 = 500 单/轮，积压时比"每轮固定 50 单"快一个数量级 */
+    private static final int MAX_BATCHES_PER_RUN = 10;
+    /** 一轮最多跑多久。到点就停，剩下的留给下一轮，别让一个任务占着调度线程 */
+    private static final long MAX_DURATION_MILLIS = 20_000L;
+
     private static final int MAX_RELEASE_ATTEMPTS = 5;
     private static final String STATUS_PAID = "PAID";
     private static final String TIMEOUT_MINUTES_KEY = "yichen.order.timeout-minutes";
@@ -62,39 +67,56 @@ public class OrderTimeoutCloseJob {
     public void closeTimeoutOrders() {
         long timeoutMinutes = resolveTimeoutMinutes();
         LocalDateTime deadline = LocalDateTime.now().minusMinutes(timeoutMinutes);
-        List<OrderEntity> candidates = persistService.findTimeoutUnpaid(deadline, BATCH_SIZE);
-        if (candidates.isEmpty()) {
-            return;
-        }
+        long budgetEnd = System.currentTimeMillis() + MAX_DURATION_MILLIS;
+        long cursor = 0L;
+        int scanned = 0;
         int closed = 0;
         int paidLate = 0;
-        for (OrderEntity order : candidates) {
-            try {
-                PaymentInfoDTO payment = queryPayment(order.getOrderNo());
-                if (payment != null && STATUS_PAID.equals(payment.status())) {
-                    // 付了钱只是事件没送到：推进成 PAID，不关单
-                    if (persistService.markPaid(order.getOrderNo(), payment.paymentNo())) {
-                        paidLate++;
-                        log.warn("关单前发现已支付，订单已补齐为 PAID orderNo={}", order.getOrderNo());
+        // 单批 50 单，积压 200 单要跑 4 轮才清得完，而每轮间隔 60 秒——
+        // 高峰时段订单积压得比关得快，库存迟迟不释放。这里改成一轮多批，按 id 游标翻页。
+        for (int batch = 0; batch < MAX_BATCHES_PER_RUN; batch++) {
+            List<OrderEntity> candidates = persistService.findTimeoutUnpaid(deadline, cursor, BATCH_SIZE);
+            if (candidates.isEmpty()) {
+                break;
+            }
+            scanned += candidates.size();
+            for (OrderEntity order : candidates) {
+                try {
+                    PaymentInfoDTO payment = queryPayment(order.getOrderNo());
+                    if (payment != null && STATUS_PAID.equals(payment.status())) {
+                        // 付了钱只是事件没送到：推进成 PAID，不关单
+                        if (persistService.markPaid(order.getOrderNo(), payment.paymentNo())) {
+                            paidLate++;
+                            log.warn("关单前发现已支付，订单已补齐为 PAID orderNo={}", order.getOrderNo());
+                        }
+                        continue;
                     }
-                    continue;
+                    if (payment == null && hasPaymentNo(order)) {
+                        log.warn("无法确认支付状态，本轮跳过该订单 orderNo={}", order.getOrderNo());
+                        continue;
+                    }
+                    if (persistService.markCancelled(order.getOrderNo())) {
+                        closed++;
+                        log.info("订单超时关闭 orderNo={} 超时阈值={}分钟", order.getOrderNo(), timeoutMinutes);
+                        stockReleaseService.release(order.getOrderNo());
+                    }
+                } catch (RuntimeException ex) {
+                    // 单笔失败不影响整批，下一轮还会捞到
+                    log.warn("超时关单处理失败 orderNo={}", order.getOrderNo(), ex);
                 }
-                if (payment == null && hasPaymentNo(order)) {
-                    log.warn("无法确认支付状态，本轮跳过该订单 orderNo={}", order.getOrderNo());
-                    continue;
-                }
-                if (persistService.markCancelled(order.getOrderNo())) {
-                    closed++;
-                    log.info("订单超时关闭 orderNo={} 超时阈值={}分钟", order.getOrderNo(), timeoutMinutes);
-                    stockReleaseService.release(order.getOrderNo());
-                }
-            } catch (RuntimeException ex) {
-                // 单笔失败不影响整批，下一轮还会捞到
-                log.warn("超时关单处理失败 orderNo={}", order.getOrderNo(), ex);
+            }
+            Long lastId = candidates.get(candidates.size() - 1).getId();
+            if (candidates.size() < BATCH_SIZE || lastId == null || lastId <= 0L) {
+                break;
+            }
+            cursor = lastId;
+            if (System.currentTimeMillis() >= budgetEnd) {
+                log.warn("超时关单超出单次时间预算，剩余积压留给下一轮 已扫描={} 已关闭={}", scanned, closed);
+                break;
             }
         }
         if (closed > 0 || paidLate > 0) {
-            log.info("超时关单完成 扫描={} 关闭={} 补付={}", candidates.size(), closed, paidLate);
+            log.info("超时关单完成 扫描={} 关闭={} 补付={}", scanned, closed, paidLate);
         }
     }
 

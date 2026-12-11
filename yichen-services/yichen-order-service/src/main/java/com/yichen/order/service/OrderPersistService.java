@@ -127,10 +127,12 @@ public class OrderPersistService {
     }
 
     /** 待关单的超时订单：仍待支付且建单时间早于截止时间 */
-    public List<OrderEntity> findTimeoutUnpaid(LocalDateTime deadline, int limit) {
+    public List<OrderEntity> findTimeoutUnpaid(LocalDateTime deadline, long cursor, int limit) {
         return orderMapper.selectList(new LambdaQueryWrapper<OrderEntity>()
                 .eq(OrderEntity::getStatus, STATUS_PENDING_PAYMENT)
                 .lt(OrderEntity::getCreateTime, deadline)
+                // 按 id 游标翻页：一轮里不重复捞同一批，也不会因为 offset 深分页而变慢
+                .gt(OrderEntity::getId, cursor)
                 .orderByAsc(OrderEntity::getId)
                 .last("limit " + limit));
     }

@@ -3,9 +3,12 @@ package com.yichen.order.job;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -39,7 +42,7 @@ class OrderTimeoutCloseJobTest {
 
     @Test
     void should_mark_paid_instead_of_closing_when_already_paid() {
-        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of(order("OD1", "PAY1")));
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD1", "PAY1")));
         when(paymentClient.getByOrderNo("OD1"))
                 .thenReturn(Result.ok(new PaymentInfoDTO("PAY1", "OD1", BigDecimal.TEN, "PAID", Instant.now())));
         when(persistService.markPaid("OD1", "PAY1")).thenReturn(true);
@@ -53,7 +56,7 @@ class OrderTimeoutCloseJobTest {
 
     @Test
     void should_close_and_release_stock_when_still_waiting_payment() {
-        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of(order("OD2", "PAY2")));
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD2", "PAY2")));
         when(paymentClient.getByOrderNo("OD2"))
                 .thenReturn(Result.ok(new PaymentInfoDTO("PAY2", "OD2", BigDecimal.TEN, "WAIT_PAY", null)));
         when(persistService.markCancelled("OD2")).thenReturn(true);
@@ -66,7 +69,7 @@ class OrderTimeoutCloseJobTest {
 
     @Test
     void should_skip_when_payment_status_unknown_for_order_with_payment_no() {
-        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of(order("OD3", "PAY3")));
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD3", "PAY3")));
         when(paymentClient.getByOrderNo("OD3")).thenReturn(Result.ok(null));
 
         job.closeTimeoutOrders();
@@ -77,7 +80,7 @@ class OrderTimeoutCloseJobTest {
 
     @Test
     void should_close_when_no_payment_order_was_ever_created() {
-        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of(order("OD4", null)));
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD4", null)));
         when(persistService.markCancelled("OD4")).thenReturn(true);
 
         job.closeTimeoutOrders();
@@ -88,7 +91,7 @@ class OrderTimeoutCloseJobTest {
 
     @Test
     void should_count_attempt_when_release_fails() {
-        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of(order("OD5", null)));
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD5", null)));
         when(persistService.markCancelled("OD5")).thenReturn(true);
         when(stockReleaseService.release("OD5")).thenThrow(new IllegalStateException("inventory down"));
 
@@ -108,6 +111,45 @@ class OrderTimeoutCloseJobTest {
         verify(stockReleaseService).release("OD6");
     }
 
+    /**
+     * 积压 80 单：满批 50 单必须继续捞第二批。旧实现每轮只处理 50 单，
+     * 200 单积压要 4 轮、4 分钟才清完，库存跟着延后释放。
+     */
+    @Test
+    void should_keep_fetching_next_batch_while_full() {
+        when(persistService.findTimeoutUnpaid(any(), eq(0L), anyInt())).thenReturn(orders(1, 50));
+        when(persistService.findTimeoutUnpaid(any(), eq(50L), anyInt())).thenReturn(orders(51, 30));
+        when(persistService.markCancelled(anyString())).thenReturn(true);
+
+        job.closeTimeoutOrders();
+
+        // 游标是上一批最后一个 id，不是 0 也不是 offset
+        verify(persistService).findTimeoutUnpaid(any(), eq(50L), anyInt());
+        verify(persistService, times(80)).markCancelled(anyString());
+    }
+
+    /** 批没满说明后面没有了，不能再发一次空查——积压清空后每轮都多打一次库是无谓的 */
+    @Test
+    void should_stop_when_batch_is_partial() {
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(orders(1, 30));
+        when(persistService.markCancelled(anyString())).thenReturn(true);
+
+        job.closeTimeoutOrders();
+
+        verify(persistService, times(1)).findTimeoutUnpaid(any(), anyLong(), anyInt());
+        verify(persistService, times(30)).markCancelled(anyString());
+    }
+
+    private List<OrderEntity> orders(long fromId, int count) {
+        return java.util.stream.LongStream.range(fromId, fromId + count)
+                .mapToObj(id -> {
+                    OrderEntity o = order("OD" + id, null);
+                    o.setId(id);
+                    return o;
+                })
+                .toList();
+    }
+
     private OrderEntity order(String orderNo, String paymentNo) {
         OrderEntity order = new OrderEntity();
         order.setOrderNo(orderNo);
@@ -122,7 +164,7 @@ class OrderTimeoutCloseJobTest {
      */
     @Test
     void should_use_new_timeout_on_next_run_after_config_change() {
-        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of());
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of());
 
         environment.setProperty("yichen.order.timeout-minutes", "30");
         job.closeTimeoutOrders();
@@ -140,7 +182,7 @@ class OrderTimeoutCloseJobTest {
 
     @Test
     void should_fallback_to_default_when_timeout_missing() {
-        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of());
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of());
         MockEnvironment empty = new MockEnvironment();
         new OrderTimeoutCloseJob(persistService, paymentClient, stockReleaseService, empty).closeTimeoutOrders();
 
@@ -151,7 +193,7 @@ class OrderTimeoutCloseJobTest {
     /** 阈值配成 0 或负数会让所有待支付单下一轮被立刻关掉，等于关掉支付入口，必须按配错处理 */
     @Test
     void should_fallback_to_default_when_timeout_not_positive() {
-        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of());
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of());
         environment.setProperty("yichen.order.timeout-minutes", "0");
         job.closeTimeoutOrders();
 
@@ -161,7 +203,8 @@ class OrderTimeoutCloseJobTest {
 
     private LocalDateTime captureDeadline() {
         ArgumentCaptor<LocalDateTime> captor = ArgumentCaptor.forClass(LocalDateTime.class);
-        verify(persistService, org.mockito.Mockito.atLeastOnce()).findTimeoutUnpaid(captor.capture(), anyInt());
+        verify(persistService, org.mockito.Mockito.atLeastOnce())
+                .findTimeoutUnpaid(captor.capture(), anyLong(), anyInt());
         return captor.getValue();
     }
 }
