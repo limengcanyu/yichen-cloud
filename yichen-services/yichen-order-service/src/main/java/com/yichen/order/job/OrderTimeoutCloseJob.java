@@ -10,8 +10,8 @@ import java.time.LocalDateTime;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.core.env.Environment;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -37,27 +37,30 @@ public class OrderTimeoutCloseJob {
     private static final int BATCH_SIZE = 50;
     private static final int MAX_RELEASE_ATTEMPTS = 5;
     private static final String STATUS_PAID = "PAID";
+    private static final String TIMEOUT_MINUTES_KEY = "yichen.order.timeout-minutes";
+    private static final long DEFAULT_TIMEOUT_MINUTES = 15;
 
     private final OrderPersistService persistService;
     private final PaymentClient paymentClient;
     private final OrderStockReleaseService stockReleaseService;
-    private final long timeoutMinutes;
+    private final Environment environment;
 
     public OrderTimeoutCloseJob(
             OrderPersistService persistService,
             PaymentClient paymentClient,
             OrderStockReleaseService stockReleaseService,
-            @Value("${yichen.order.timeout-minutes:15}") long timeoutMinutes) {
+            Environment environment) {
         this.persistService = persistService;
         this.paymentClient = paymentClient;
         this.stockReleaseService = stockReleaseService;
-        this.timeoutMinutes = timeoutMinutes;
+        this.environment = environment;
     }
 
     @Scheduled(
             initialDelayString = "${yichen.order.timeout-close.initial-delay:45s}",
             fixedDelayString = "${yichen.order.timeout-close.interval:60s}")
     public void closeTimeoutOrders() {
+        long timeoutMinutes = resolveTimeoutMinutes();
         LocalDateTime deadline = LocalDateTime.now().minusMinutes(timeoutMinutes);
         List<OrderEntity> candidates = persistService.findTimeoutUnpaid(deadline, BATCH_SIZE);
         if (candidates.isEmpty()) {
@@ -115,6 +118,30 @@ public class OrderTimeoutCloseJob {
             }
         }
         log.info("库存回补重试完成 扫描={} 成功={}", pending.size(), released);
+    }
+
+    /**
+     * 每轮现读，不缓存在字段里。
+     *
+     * <p>Nacos 改配置时 Spring Cloud 会把新值写进 Environment（日志里的 {@code Refresh keys changed}），
+     * 但不会重建已经初始化好的 bean——构造器注入的 final 字段永远是启动那一刻的值。
+     * 定时任务天然每轮都该用最新阈值，直接读 Environment 比挂 {@code @RefreshScope} 简单，
+     * 也不会有"刷新时 bean 正好在执行"导致的半新半旧。
+     *
+     * <p>注意 {@code @Scheduled} 的 initial-delay / interval 仍然是启动时解析的，
+     * 改这两项要重启——框架层的限制，不是这里能解决的。
+     */
+    private long resolveTimeoutMinutes() {
+        Long configured = environment.getProperty(TIMEOUT_MINUTES_KEY, Long.class);
+        if (configured == null) {
+            return DEFAULT_TIMEOUT_MINUTES;
+        }
+        if (configured <= 0) {
+            // 0 或负数会让所有待支付订单在下一轮被立刻关掉，等于把支付入口关了，按配错处理
+            log.warn("超时关单阈值配置异常，回退到默认值 {} 分钟 actual={}", DEFAULT_TIMEOUT_MINUTES, configured);
+            return DEFAULT_TIMEOUT_MINUTES;
+        }
+        return configured;
     }
 
     /** 有支付单号的订单，才可能已经付过钱 */

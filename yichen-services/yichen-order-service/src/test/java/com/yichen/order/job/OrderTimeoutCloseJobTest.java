@@ -1,5 +1,6 @@
 package com.yichen.order.job;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -15,9 +16,13 @@ import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.service.OrderPersistService;
 import com.yichen.order.service.OrderStockReleaseService;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.springframework.mock.env.MockEnvironment;
 
 /**
  * 超时关单：付了钱的不能关；真没付的才关单并回补库存；支付状态查不到时宁可不关。
@@ -27,8 +32,10 @@ class OrderTimeoutCloseJobTest {
     private final OrderPersistService persistService = mock(OrderPersistService.class);
     private final PaymentClient paymentClient = mock(PaymentClient.class);
     private final OrderStockReleaseService stockReleaseService = mock(OrderStockReleaseService.class);
+    private final MockEnvironment environment =
+            new MockEnvironment().withProperty("yichen.order.timeout-minutes", "15");
     private final OrderTimeoutCloseJob job =
-            new OrderTimeoutCloseJob(persistService, paymentClient, stockReleaseService, 15);
+            new OrderTimeoutCloseJob(persistService, paymentClient, stockReleaseService, environment);
 
     @Test
     void should_mark_paid_instead_of_closing_when_already_paid() {
@@ -107,5 +114,54 @@ class OrderTimeoutCloseJobTest {
         order.setPaymentNo(paymentNo);
         order.setStatus("PENDING_PAYMENT");
         return order;
+    }
+
+    /**
+     * 热刷新的核心断言：Nacos 改完配置后 Environment 里是新值，下一轮 job 必须用新值。
+     * 旧实现把阈值锁在构造器参数里，改了配置要重启才生效——这正是这轮修的东西。
+     */
+    @Test
+    void should_use_new_timeout_on_next_run_after_config_change() {
+        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of());
+
+        environment.setProperty("yichen.order.timeout-minutes", "30");
+        job.closeTimeoutOrders();
+        LocalDateTime deadlineWith30 = captureDeadline();
+
+        environment.setProperty("yichen.order.timeout-minutes", "2");
+        job.closeTimeoutOrders();
+        LocalDateTime deadlineWith2 = captureDeadline();
+
+        assertThat(Duration.between(deadlineWith30, LocalDateTime.now()))
+                .isBetween(Duration.ofMinutes(29), Duration.ofMinutes(31));
+        assertThat(Duration.between(deadlineWith2, LocalDateTime.now()))
+                .isBetween(Duration.ofMinutes(1), Duration.ofMinutes(3));
+    }
+
+    @Test
+    void should_fallback_to_default_when_timeout_missing() {
+        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of());
+        MockEnvironment empty = new MockEnvironment();
+        new OrderTimeoutCloseJob(persistService, paymentClient, stockReleaseService, empty).closeTimeoutOrders();
+
+        assertThat(Duration.between(captureDeadline(), LocalDateTime.now()))
+                .isBetween(Duration.ofMinutes(14), Duration.ofMinutes(16));
+    }
+
+    /** 阈值配成 0 或负数会让所有待支付单下一轮被立刻关掉，等于关掉支付入口，必须按配错处理 */
+    @Test
+    void should_fallback_to_default_when_timeout_not_positive() {
+        when(persistService.findTimeoutUnpaid(any(), anyInt())).thenReturn(List.of());
+        environment.setProperty("yichen.order.timeout-minutes", "0");
+        job.closeTimeoutOrders();
+
+        assertThat(Duration.between(captureDeadline(), LocalDateTime.now()))
+                .isBetween(Duration.ofMinutes(14), Duration.ofMinutes(16));
+    }
+
+    private LocalDateTime captureDeadline() {
+        ArgumentCaptor<LocalDateTime> captor = ArgumentCaptor.forClass(LocalDateTime.class);
+        verify(persistService, org.mockito.Mockito.atLeastOnce()).findTimeoutUnpaid(captor.capture(), anyInt());
+        return captor.getValue();
     }
 }
