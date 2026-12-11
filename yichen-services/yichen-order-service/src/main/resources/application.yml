@@ -65,6 +65,11 @@ spring:
       auto-offset-reset: earliest
     listener:
       ack-mode: record
+      # 关掉容器随上下文启动，改由 KafkaConsumerStarter 在应用就绪后启动并重试。
+      # 原因：@KafkaListener 的 consumer 在 refresh 阶段就要解析 bootstrap.servers，
+      # Kafka 容器不存在时主机名无法解析，直接抛 ConfigException 让应用起不来——
+      # 而消费是异步旁路，不该拖垮下单支付主线。实测见 docs/TESTING.md。
+      auto-startup: false
 
 mybatis-plus:
   configuration:

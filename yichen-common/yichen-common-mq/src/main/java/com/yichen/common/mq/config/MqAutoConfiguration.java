@@ -7,6 +7,7 @@ import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean;
 import org.springframework.context.annotation.Bean;
+import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.kafka.core.KafkaTemplate;
 import tools.jackson.databind.ObjectMapper;
 
@@ -35,5 +36,15 @@ public class MqAutoConfiguration {
     @ConditionalOnMissingBean
     public ApplicationRunner kafkaProducerWarmUp(DomainEventPublisher publisher) {
         return args -> publisher.warmUp();
+    }
+
+    /**
+     * 消费端延迟启动：配合 {@code spring.kafka.listener.auto-startup=false}，
+     * 避免 broker 不可解析时把应用启动拉垮。没有监听容器时是个空操作。
+     */
+    @Bean
+    @ConditionalOnMissingBean
+    public KafkaConsumerStarter kafkaConsumerStarter(KafkaListenerEndpointRegistry registry) {
+        return new KafkaConsumerStarter(registry);
     }
 }
