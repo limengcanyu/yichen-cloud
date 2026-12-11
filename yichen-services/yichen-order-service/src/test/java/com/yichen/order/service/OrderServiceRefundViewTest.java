@@ -163,6 +163,62 @@ class OrderServiceRefundViewTest {
         verify(refundClient, never()).getByOrderNo(anyString());
     }
 
+    /**
+     * 全额退款后订单表里仍然是 PAID（钱退出去了、状态没变），这里必须给出 REFUNDED，
+     * 否则用户看到的还是"已支付"，以为钱没退。
+     */
+    @Test
+    void should_show_refunded_settlement_when_full_amount_refunded() {
+        when(persistService.requireByOrderNo("OD10")).thenReturn(order("OD10", "PAID"));
+        when(persistService.itemsOf("OD10")).thenReturn(items());
+        when(refundClient.getByOrderNo("OD10"))
+                .thenReturn(Result.ok(new RefundInfoDTO("REF10", "OD10", "PAY1", BigDecimal.TEN, "REFUNDED", 1, null)));
+
+        var response = orderService.detail("OD10");
+
+        assertThat(response.status()).isEqualTo("PAID");
+        assertThat(response.settlementStatus()).isEqualTo("REFUNDED");
+    }
+
+    @Test
+    void should_show_partially_refunded_when_amount_less_than_order_total() {
+        when(persistService.requireByOrderNo("OD11")).thenReturn(order("OD11", "PAID"));
+        when(persistService.itemsOf("OD11")).thenReturn(items());
+        when(refundClient.getByOrderNo("OD11"))
+                .thenReturn(Result.ok(
+                        new RefundInfoDTO("REF11", "OD11", "PAY1", new BigDecimal("5.00"), "REFUNDED", 1, null)));
+
+        var response = orderService.detail("OD11");
+
+        assertThat(response.settlementStatus()).isEqualTo("PARTIALLY_REFUNDED");
+    }
+
+    /** 退款单还在执行中，钱没出去，不能提前说"已退款"。 */
+    @Test
+    void should_keep_paid_settlement_while_refund_in_progress() {
+        when(persistService.requireByOrderNo("OD12")).thenReturn(order("OD12", "PAID"));
+        when(persistService.itemsOf("OD12")).thenReturn(items());
+        when(refundClient.getByOrderNo("OD12"))
+                .thenReturn(
+                        Result.ok(new RefundInfoDTO("REF12", "OD12", "PAY1", BigDecimal.TEN, "REFUNDING", 1, null)));
+
+        var response = orderService.detail("OD12");
+
+        assertThat(response.settlementStatus()).isEqualTo("PAID");
+    }
+
+    @Test
+    void should_map_plain_states_to_settlement_view() {
+        when(persistService.itemsOf("OD13")).thenReturn(items());
+        when(persistService.itemsOf("OD14")).thenReturn(items());
+        when(persistService.requireByOrderNo("OD13")).thenReturn(order("OD13", "CANCELLED"));
+        when(persistService.requireByOrderNo("OD14")).thenReturn(order("OD14", "PENDING_PAYMENT"));
+        when(refundClient.getByOrderNo("OD13")).thenReturn(Result.ok(null));
+
+        assertThat(orderService.detail("OD13").settlementStatus()).isEqualTo("CLOSED");
+        assertThat(orderService.detail("OD14").settlementStatus()).isEqualTo("UNPAID");
+    }
+
     @Test
     void should_reject_other_users_order_before_querying_refund() {
         when(persistService.requireByOrderNo("OD8")).thenReturn(order("OD8", "CANCELLED", 999L));

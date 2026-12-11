@@ -56,6 +56,11 @@ public class OrderService {
     private static final String STATUS_PENDING_PAYMENT = "PENDING_PAYMENT";
     private static final String STATUS_PAID = "PAID";
     private static final String STATUS_CANCELLED = "CANCELLED";
+    private static final String SETTLEMENT_UNPAID = "UNPAID";
+    private static final String SETTLEMENT_PAID = "PAID";
+    private static final String SETTLEMENT_CLOSED = "CLOSED";
+    private static final String SETTLEMENT_REFUNDED = "REFUNDED";
+    private static final String SETTLEMENT_PARTIALLY_REFUNDED = "PARTIALLY_REFUNDED";
     private static final int MAX_ITEM_QUANTITY = 999;
 
     private final OrderMapper orderMapper;
@@ -140,6 +145,7 @@ public class OrderService {
                 return new OrderResponse(
                         orderNo,
                         STATUS_PENDING_PAYMENT,
+                        SETTLEMENT_UNPAID,
                         totalAmount,
                         payment.paymentNo(),
                         order.getCreateTime(),
@@ -280,6 +286,7 @@ public class OrderService {
         return new OrderResponse(
                 order.getOrderNo(),
                 order.getStatus(),
+                settlementStatusOf(order, refund),
                 order.getTotalAmount(),
                 order.getPaymentNo(),
                 order.getCreateTime(),
@@ -288,6 +295,26 @@ public class OrderService {
                                 item.getProductId(), item.getProductName(), item.getPrice(), item.getQuantity()))
                         .toList(),
                 refund);
+    }
+
+    /**
+     * 结算视角的状态。订单表里没有"已退款"，全额退款后 {@code status} 仍是 {@code PAID}——
+     * 钱已经退了、订单还显示已支付，用户会以为没退。这里把退款信息合进去，给前端一个能直接展示的值。
+     *
+     * <p>只认 {@code REFUNDED}：退款单还在 REQUIRED/REFUNDING 说明钱没出去，不能提前说"已退款"；
+     * FAILED 已经转人工，同样不能。金额等于订单金额算全额，否则算部分退款。
+     */
+    private String settlementStatusOf(OrderEntity order, RefundInfoDTO refund) {
+        if (refund != null && SETTLEMENT_REFUNDED.equals(refund.status())) {
+            boolean full = refund.amount() != null && refund.amount().compareTo(order.getTotalAmount()) >= 0;
+            return full ? SETTLEMENT_REFUNDED : SETTLEMENT_PARTIALLY_REFUNDED;
+        }
+        return switch (order.getStatus()) {
+            case STATUS_PENDING_PAYMENT -> SETTLEMENT_UNPAID;
+            case STATUS_PAID -> SETTLEMENT_PAID;
+            case STATUS_CANCELLED -> SETTLEMENT_CLOSED;
+            default -> order.getStatus();
+        };
     }
 
     /**
