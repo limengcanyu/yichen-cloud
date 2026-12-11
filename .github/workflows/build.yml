@@ -146,6 +146,11 @@ jobs:
           $COMPOSE exec -T redis redis-cli DEL yichen:inventory:1001
           python3 scripts/verify-refund.py
 
+      # ORDER_CREATED 此前没有消费者，是空转链路。接了商品销量统计之后，
+      # 这里守两件事：按件数累加（不是按下单次数），以及同一条消息重投不能加两次。
+      - name: 商品销量累加（按件数 / 重复投递不重复累加）
+        run: python3 scripts/verify-sales.py
+
       - name: 消息中间件故障注入（停 Kafka，验下单不受影响）
         run: python3 scripts/verify-mq-down.py
 
