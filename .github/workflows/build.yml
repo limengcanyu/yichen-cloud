@@ -71,11 +71,13 @@ jobs:
       # 业务链路不依赖 prometheus / alertmanager，但告警验证需要它们：
       # promtool 从 prometheus 镜像里借（跑规则单元测试），路由探针要把告警真推给
       # alertmanager 再看接收端有没有收到。grafana 仍然不起——看板不影响任何断言。
+      # zipkin / grafana 显式列出：之前只是靠 prometheus 的 depends_on 顺带拉起，
+      # 依赖关系一变（比如删掉 prometheus→zipkin），链路和面板验证就会静默失去对象
       - name: 启动全栈
         run: |
-          $COMPOSE up -d mysql redis nacos kafka \
+          $COMPOSE up -d mysql redis nacos kafka zipkin \
             gateway auth user-service product-service inventory-service order-service payment-service \
-            prometheus alertmanager
+            prometheus alertmanager grafana
 
       - name: 等待服务健康
         run: |
@@ -172,6 +174,11 @@ jobs:
       # 这里用 promtool 验规则表达式（模拟序列，秒级）+ 直接调 Alertmanager API 验路由。
       - name: 告警规则与路由（promtool 单元测试 + webhook 探针）
         run: bash scripts/verify-alert-rules.sh
+
+      # 面板坏了不影响业务，所以没人会发现。这里验的是「打开页面真的有数」：
+      # datasource uid 对得上、8 条查询都成功、429 面板在真限流后能出数
+      - name: Grafana 看板（数据源 / 面板 / 查询真的能出数）
+        run: python3 scripts/verify-grafana.py
 
       - name: 消息中间件故障注入（停 Kafka，验下单不受影响）
         run: python3 scripts/verify-mq-down.py

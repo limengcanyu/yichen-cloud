@@ -242,7 +242,8 @@
         "colorMode": "value",
         "graphMode": "area",
         "textMode": "auto"
-      }
+      },
+      "description": "网关 Sentinel 拦截的限流请求速率。无数据表示最近窗口内没有触发过限流，这是正常状态，不是面板故障。"
     },
     {
       "type": "timeseries",
