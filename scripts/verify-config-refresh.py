@@ -154,13 +154,33 @@ def main():
         )
         print(f"造单 {order_no}，create_time 挪到 3 分钟前")
 
-        # 3. 等关单任务跑到这一单。interval 60s + initial-delay 45s，最多等 150 秒
-        deadline = time.time() + 150
+        # 3. 等关单任务跑到这一单。interval 60s + initial-delay 45s。
+        #    关单任务每轮只处理 50 单且按 id 升序取，前面的用例会留下待支付订单，
+        #    所以目标订单可能排在几批之后——预算给到 240 秒，同时打印队列深度，
+        #    下次再超时能一眼看出是"配置没生效"还是"排在队尾没轮到"。
+        deadline = time.time() + 240
         closed = False
+        last_report = 0.0
         while time.time() < deadline:
             if order_status(order_no) == "CANCELLED":
                 closed = True
                 break
+            now = time.time()
+            if now - last_report >= 30:
+                try:
+                    target_id = int(mysql(
+                        f"select id from yichen_order.t_order where order_no='{order_no}';"
+                    ))
+                    behind = int(mysql(
+                        "select count(*) from yichen_order.t_order "
+                        f"where status='PENDING_PAYMENT' and id < {target_id} "
+                        "and create_time < now() - interval 1 minute;"
+                    ))
+                    print(f"  等待中：队列里比目标更老的待支付订单 {behind} 单"
+                          f"（关单任务每轮只处理 50 单）")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  等待中：查队列深度失败 {exc}")
+                last_report = now
             time.sleep(5)
 
         if not closed:
@@ -196,6 +216,8 @@ def main():
     if problems:
         for p in problems:
             print("✗ " + p)
+            # CI 的步骤日志要 admin 权限才拉得到，annotation 是唯一可靠的回读通道
+            print(f"::error::配置热刷新 {p}")
         return 1
     print("全部通过")
     return 0

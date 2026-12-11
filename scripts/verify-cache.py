@@ -192,6 +192,7 @@ def main():
     # E：并发读 + 连续扣减
     mismatches = 0
     total_reads = 0
+    created_orders = []
     for round_no in range(ROUNDS):
         reset(START_STOCK)
         stop = [False]
@@ -208,7 +209,9 @@ def main():
         for t in threads:
             t.start()
         for _ in range(15):
-            place_order(token, 1)
+            st, order_no = place_order(token, 1)
+            if st == 200 and order_no:
+                created_orders.append(order_no)
             time.sleep(0.05)
         stop[0] = True
         for t in threads:
@@ -224,6 +227,20 @@ def main():
         ok("E 并发读加扣减后缓存一致", "{} 轮，{} 次读".format(ROUNDS, total_reads))
     else:
         bad("E 并发读加扣减后缓存一致", "{} / {} 轮不一致".format(mismatches, ROUNDS))
+
+    # 清理自己造的订单。关单任务每轮只处理 50 单且按 id 升序取，
+    # 留下一堆待支付订单会挤占队列，后面的用例可能等不到自己的订单被关。
+    cleaned = 0
+    for order_no in created_orders:
+        st, _ = http(
+            "POST", GATEWAY + "/api/orders/{}/cancel".format(order_no), token=token, body={}
+        )
+        if st == 200:
+            cleaned += 1
+    if cleaned == len(created_orders):
+        ok("H 清理测试订单", "{}/{}".format(cleaned, len(created_orders)))
+    else:
+        bad("H 清理测试订单", "{}/{} 取消成功，残留会挤占关单队列".format(cleaned, len(created_orders)))
 
     # F：击穿。记录打库次数，不做硬断言——没有互斥重建，纯靠写缓存快
     reset(START_STOCK)
