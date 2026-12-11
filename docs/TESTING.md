@@ -1256,3 +1256,50 @@ cd deploy && docker compose start zipkin
 
 正确性在跨进程传播上，进程内单测观测不到。硬写只能断言"某个类在 classpath 上"，
 删掉依赖时它照样绿（前提是有人同时删了测试）。真正的守卫是上面这个脚本，已在 CI 冒烟之后执行。
+
+## Grafana 看板怎么验（verify-grafana.py，11 项，约 35 秒）
+
+```bash
+python3 scripts/verify-grafana.py                       # 默认 http://127.0.0.1:3000 admin/admin
+GRAFANA_URL=http://host:3000 GRAFANA_PASS=xxx python3 scripts/verify-grafana.py
+```
+
+验的不是"配置文件在不在"，而是"打开页面有没有数"：数据源真的注册了、看板真的加载了、
+每条查询真能返回序列、在线实例数真的等于服务数、429 面板在真限流后真的会亮。
+
+### 关键设计：用看板自己的 uid 去查
+
+脚本从 `deploy/grafana/dashboards/yichen-overview.json` 读每个 panel 的 `datasource.uid`，
+拿它去 `/api/datasources/proxy/uid/<uid>/...` 代理查询。**不硬编码 `prometheus`**——
+uid 对不上正是空面板最常见的原因，硬编码会让脚本绕开这个故障、看着通过。
+
+### 坑：`rate(...[1m])` 需要两个采样点
+
+触发一轮 429 之后立刻查面板，永远是空。数据其实在 Prometheus 里（`status="429"` 有 14 条），
+但一轮 burst 全部落在同一个 15 秒 scrape 间隔内，窗口里只有一个样本点，rate 算不出来。
+
+做法：burst → 等 16 秒（跨过一个 scrape）→ 再 burst → 等 18 秒 → 查。
+
+### 空面板不都是故障
+
+「429 速率」在没触发限流时本来就该是空的。面板上加了 `description` 说明这一点，
+避免下一个人把它当故障排查。判断标准是：**稳定指标（up / jvm / 请求数）必须有数，
+事件型指标（429、5xx）只在事件发生时有数**，脚本对两类分别断言。
+
+### 负向验证
+
+```bash
+python3 - <<'PY'
+import json, pathlib
+p = pathlib.Path("deploy/grafana/dashboards/yichen-overview.json")
+d = json.loads(p.read_text())
+for panel in d["panels"]:
+    if isinstance(panel.get("datasource"), dict):
+        panel["datasource"]["uid"] = "bogus-uid"
+p.write_text(json.dumps(d, ensure_ascii=False, indent=2))
+PY
+sleep 35          # provisioning 的 updateIntervalSeconds 是 30，会自动重载
+python3 scripts/verify-grafana.py    # 必须出现 8 条 HTTP 404
+```
+
+恢复文件后再等 35 秒即可回到 11/11，不需要重启 Grafana——顺带证明热重载可用。
