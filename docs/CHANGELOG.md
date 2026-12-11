@@ -5,6 +5,71 @@
 
 ---
 
+## 2026-12-11（第三十二轮）：钱退了，订单还显示"已支付"
+
+原本打算补 `ORDER_CREATED` 的消费者，翻退款链路时发现一个更该先处理的问题：
+第二十七轮只校验了"单笔退款 ≤ 支付金额"，从没看过退款成功之后订单是什么状态。
+
+### 一、实测：全额退款 399，订单状态仍是 PAID
+
+```
+下单一笔 399.00 → 支付 → 建全额退款 → 等 REFUNDED
+查询订单：status=PAID，refund.status=REFUNDED，refund.amount=399.00
+```
+
+钱已经退出去了，订单表里没有任何变化。用户打开订单页看到"已支付"，会以为退款没成功。
+报表按 `status='PAID'` 统计支付额，也会把这笔算进去。
+
+顺带确认了两件原本担心的事，结果都是好的：
+
+- **重复退款建单被挡住了**。第二次对同一支付单发起全额退款，返回的是**同一个** `refundNo`，
+  `t_refund` 上 `uk_order_no` 唯一索引 + `createWithRetry` 的 `DuplicateKeyException` 兜底共同保证。
+- **累计不会超退**。既然一单只有一张退款单，累计金额就不可能超过单笔上限。
+  代价是**部分退款只能做一次**：先退 100，剩下的 299 再也退不了（幂等直接返回已有单）。
+  这是 `RefundService.create` 里写明的取舍，不是缺陷，但要记在文档里。
+
+### 二、改法：不改库，加一个推导出来的结算状态
+
+真正的修法应该是"退款成功后把订单置为 REFUNDED"，但退款在 payment 服务、订单在 order 服务，
+跨服务写状态要引入新的失败模式（调用失败谁补、事件丢了怎么办），风险和收益不匹配。
+
+改为在订单视图里加 `settlementStatus`，由 `status` 与实时查到的 `refund` 推导：
+
+| 订单 `status` | 退款单 | `settlementStatus` |
+|---|---|---|
+| PENDING_PAYMENT | 无 | UNPAID |
+| PAID | 无 / REFUNDING / FAILED | PAID |
+| PAID | REFUNDED，金额 = 订单金额 | **REFUNDED** |
+| PAID | REFUNDED，金额 < 订单金额 | **PARTIALLY_REFUNDED** |
+| CANCELLED | 无 | CLOSED |
+| CANCELLED | REFUNDED | REFUNDED |
+
+只认 `REFUNDED`：退款单停在 `REFUNDING` 说明钱还没出去，不能提前说"已退款"；`FAILED` 已转人工，同理。
+
+**动到的文件**：`order/dto/OrderResponse.java`（加字段）、`order/service/OrderService.java`
+（`settlementStatusOf`），`OrderServiceRefundViewTest` 加 4 个用例。
+
+已知限制：列表接口不查退款（避免每单一次远程调用），所以列表里的 `settlementStatus` 不含退款信息，
+仍是 PAID。要看准确结算状态得进详情。这条写进了 `docs/architecture.md`。
+
+### 三、实测
+
+| 场景 | `status` | `settlementStatus` |
+|---|---|---|
+| 只支付 | PAID | PAID |
+| 部分退款 100（订单 399） | PAID | PARTIALLY_REFUNDED |
+| 全额退款 399 | PAID | REFUNDED |
+
+改造前第一种和第三种在接口上完全一样。
+
+### 验证
+
+- 单测：order 36 → 40，全仓库 **143 → 147**，`mvn verify` 通过。
+- 三种场景都是真实下单 + 真实支付回调 + 真实退款执行，退款走 `RefundRetryJob` 的 60 秒周期。
+- `scripts/smoke.py` 只断言 `status`，新增字段向后兼容，不影响既有用例。
+
+---
+
 ## 2026-12-11（第三十一轮）：MQ 不可用时服务起不来，改造过程中又踩到一个假成功
 
 上一轮验对账时用 `--no-deps` 单独重建 order-service，容器直接 `Exited (1)`。

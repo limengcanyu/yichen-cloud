@@ -123,6 +123,28 @@ PENDING_PAYMENT ──支付成功事件──> PAID
 4. 退款的终态只有"退成功"或"转人工"两个出口：`REFUNDING` 迟早被 `RefundRetryJob` 推进或打上 `FAILED`，
    不存在"静静停在中间态"的退款单。
 
+### 退款不会改订单状态
+
+`t_order.status` 只有上面三种取值。**全额退款后订单仍是 `PAID`**——退款在支付服务、订单在订单服务，
+跨服务写状态要额外引入"调用失败谁补"的问题，收益不抵风险。所以让订单详情额外返回一个推导值：
+
+```
+settlementStatus = f(status, refund)     # refund 为实时查询的退款快照
+  PENDING_PAYMENT                        → UNPAID
+  PAID    + 无退款 / REFUNDING / FAILED   → PAID
+  PAID    + REFUNDED 且金额 = 订单金额     → REFUNDED
+  PAID    + REFUNDED 且金额 < 订单金额     → PARTIALLY_REFUNDED
+  CANCELLED + 无退款                       → CLOSED
+  CANCELLED + REFUNDED                    → REFUNDED
+```
+
+只认 `REFUNDED`：钱没出去之前不能提前报"已退款"。列表接口不查退款（避免 N 次远程调用），
+列表里的 `settlementStatus` 不含退款信息，需要准确值要查详情。
+
+另一个已知限制：`t_refund` 上 `uk_order_no` 唯一，**部分退款只能做一次**，退 100 之后剩下的金额退不了
+（`create` 会幂等返回已有退款单）。要做分次退款得先改唯一键为 `(order_no, refund_no)` 之类，
+再补累计金额校验，属于独立改动。
+
 ## 限流
 
 网关用 Sentinel 的网关适配器，规则在 `GatewayRateLimitConfiguration` 里以代码形式加载（开箱即生效）：

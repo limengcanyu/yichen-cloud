@@ -195,6 +195,39 @@ python3 scripts/verify-refund.py --product 1002
 
 脚本用 `mock-refund` 手动推进状态机，不等 `RefundRetryJob` 的 60 秒，整个跑完二十来秒。
 
+### 退款完成之后，订单显示什么
+
+上面验的是退款单本身。还有一层：**钱退出去了，订单状态变了没有**。
+
+`t_order.status` 只有 `PENDING_PAYMENT / PAID / CANCELLED` 三种取值，全额退款后它仍然是 `PAID`——
+只看这个字段，用户会以为退款没成功。所以订单详情额外返回 `settlementStatus`，由 `status` 加实时退款快照推导。
+
+验法（三种场景，同一套动作）：
+
+```bash
+# 每单：下单 → 支付回调 → 建退款 → 等 REFUNDED → 查订单详情
+# 场景 A：退款金额 = 订单金额
+# 场景 B：退款金额 < 订单金额（如 399 退 100）
+# 场景 C：不退款，只支付
+```
+
+期望：
+
+| 场景 | `status` | `settlementStatus` |
+| --- | --- | --- |
+| C 只支付 | PAID | PAID |
+| B 部分退款 | PAID | PARTIALLY_REFUNDED |
+| A 全额退款 | PAID | REFUNDED |
+
+两个容易踩的点：
+
+**一、退款单不会立刻变 `REFUNDED`。** 建单只写到 `REQUIRED`，真正调渠道是 `RefundRetryJob`
+每 60 秒一轮（`initial-delay` 50s）。轮询最多要等 110 秒，等 30 秒就断言"退款没执行"会误判。
+要快就直接调 `POST /internal/refunds/{refundNo}/mock-refund`。
+
+**二、列表接口不查退款。** 为避免每单一次远程调用，`myOrders` 不填 `refund`，
+因此列表里的 `settlementStatus` 不含退款信息、仍是 `PAID`。要断言结算状态必须查详情。
+
 ### 这条用例证明过什么
 
 加之前，对一笔 399.00 的支付单请求退 499.00 返回 **200**，退款单被建出来；
