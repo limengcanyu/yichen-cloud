@@ -167,18 +167,24 @@ def main():
     if not healthy(INVENTORY_CONTAINER):
         failures.append("库存服务 150 秒内没恢复 healthy")
     else:
-        time.sleep(12)  # 等熔断器从 OPEN 过渡到 HALF_OPEN
+        # 原来是先干等 12 秒（等熔断器 OPEN 冷却 10 秒转 HALF_OPEN）再试探。
+        # 但上面「等库存服务 healthy」本身就要十几秒，这段时间熔断器已经在冷却了，
+        # 再叠加 12 秒是重复等待——实测恢复后第 1 次试探就成功了。
+        # 改成直接试探、被拒就退避重试，总预算 30 秒，语义比死等更贴合真实调用方。
         recovered = None
-        for i in range(5):
-            status, body = place_order(token, "up%d" % i, base)
+        attempt = 0
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            attempt += 1
+            status, body = place_order(token, "up%d" % attempt, base)
             if status == 200:
                 recovered = status
                 break
             time.sleep(3)
         if recovered is None:
-            failures.append("库存恢复后下单仍然失败，未能自动恢复: %s %s" % (status, body))
+            failures.append("库存恢复后 30 秒内下单仍失败，熔断没自动闭合: %s %s" % (status, body))
         else:
-            print("恢复后下单 200（第 %d 次试探成功），熔断自动闭合" % (i + 1))
+            print("恢复后下单 200（第 %d 次试探成功），熔断自动闭合" % attempt)
 
     print()
     if failures:

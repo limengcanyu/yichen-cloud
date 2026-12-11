@@ -94,7 +94,7 @@ jobs:
               echo "全部服务 healthy"
               exit 0
             fi
-            sleep 10
+            sleep 5
           done
           echo "::error::服务在 7 分钟内未全部 healthy"
           $COMPOSE ps
