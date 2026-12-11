@@ -967,3 +967,63 @@ python3 scripts/verify-config-refresh.py
 - v1 的 `GET /nacos/v1/cs/configs` **必须带 `tenant=public`**。不带的话读的是空 namespace，
   一直返回 `config data not exist`——而同一时刻 POST 是成功的，非常容易误判成"写失败"。
 - v2 / v3 的配置 API 返回 410，提示改用 `/v3/admin/cs/config`。要抓接口优先用 v1。
+
+## 事件为什么会被"发不出去"
+
+系统里所有 Kafka 消息都是异步发的，发失败只记一条 error，不影响主流程。这是刻意选的：
+Kafka 挂了要能下单、能支付。代价是**事件会真的丢**，只能靠对账补。
+
+丢的原因不止一种，需要分清：
+
+| 原因 | 现象 | 处理 |
+|---|---|---|
+| Broker 整个不可用 | `事件发送失败 ... TimeoutException` | 对账兜底，2 分钟后订单自己变 PAID |
+| **producer 是冷的** | 同样是 TimeoutException，但只在服务刚重启后的第一笔 | 预热；这是本节的重点 |
+| 消费端处理失败超过重试 | 消息进 `*.DLT` | `scripts/replay-dlt.sh` 重放 |
+
+### "冷的 producer"是什么
+
+`KafkaTemplate` 懒初始化：第一笔 `send()` 才去建连接、拉元数据。而 `max.block.ms` 配的是 500ms
+（为了让 Kafka 挂掉时不拖慢下单），首次拉元数据经常超过这个时间——所以**服务重启后的第一笔**
+必然失败，第二笔就正常了。
+
+预热就是把这个开销挪到启动期。但预热本身有两种写法，差别很大：
+
+```java
+// 错：试 3 次就放弃。服务比 Kafka 先起来时必全失败，恢复后也没人再试
+for (int i = 0; i < 3; i++) { try { partitionsFor(topic); return; } catch (...) { sleep(500); } }
+
+// 对：后台线程退避重试到成功，Kafka 什么时候好、producer 什么时候变热
+new Thread(this::warmUpUntilReady).start();
+```
+
+现在的实现是后者，退避 500ms → 1s → 2s → 4s → 封顶 10s。
+
+### 怎么验
+
+```bash
+python3 scripts/verify-warmup.py
+```
+
+脚本会：停 Kafka → 重建 payment → 断言服务照样起来（如果预热写成了同步阻塞，这里可能直接起不来）
+→ 起 Kafka → 等后台预热自动恢复 → 支付一笔 → 断言 `yichen-payment-succeeded` 的 offset 正好 +1。
+
+**为什么断言 offset 而不是订单状态**：Kafka 恢复后消费者那边还有一段 rebalance 空窗
+（实测约 44 秒，等旧成员 `session.timeout.ms` 过期）。等订单变 PAID 会把"事件丢了"和
+"消费慢了"混在一起，失败了分不清是哪个问题。
+
+手工看的话，认这两行日志：
+
+```
+WARN  Kafka 生产者预热失败，转为后台退避重试（不影响启动，也不影响下单）
+INFO  Kafka 生产者预热成功 耗时=46252ms 尝试=9次（期间 Kafka 曾不可用）
+```
+
+第二行的「期间 Kafka 曾不可用」说明这是恢复后才热起来的，不是启动时一次成功。
+
+### 这个修复没解决什么
+
+预热成功之前发出的消息**仍然会丢**。退避封顶 10 秒，所以最坏有 10 秒窗口。
+要彻底关掉只能上 outbox：业务写库和事件同事务落盘，再由后台补发，事件丢失率才能真正归零。
+
+现在的说法是"窗口从无限缩到 10 秒"，不是"不丢了"。

@@ -5,6 +5,85 @@
 
 ---
 
+## 2026-12-11（第三十六轮）：预热了，但 Kafka 恢复后没人再试
+
+第三十三轮把销量接上 `ORDER_CREATED` 之后，一直有件事没处理：payment 启动时预热失败的日志。
+以前它只是个 warn，现在 event 丢了会变成"销量少算"，值得认真看一遍。
+
+### 一、旧实现的问题：失败即放弃
+
+```java
+for (int attempt = 1; attempt <= 3; attempt++) {
+    try { kafkaTemplate.partitionsFor(topic); return; }
+    catch (RuntimeException ex) { /* sleep 500ms 再试 */ }
+}
+// 3 次都失败 → warn，然后什么都不做
+```
+
+服务比 Kafka 先起来时（`docker compose up -d` 就是这样），这 3 次必然全失败，
+producer 一直是冷的。等 Kafka 起来——**没有任何人会再试一次**。
+
+producer 冷着意味着首条 `send()` 要现场建连接、拉元数据，而 `max.block.ms=500`
+（为了让 Kafka 挂掉时别拖慢下单）根本不够，于是恢复后的第一笔支付事件依然丢，
+订单停在 `PENDING_PAYMENT` 等对账任务 2 分钟后补。
+
+「预热了」和「预热有用」是两件事，旧实现只做到了前一件。
+
+### 二、改法：后台线程退避重试到成功
+
+`DomainEventPublisher.warmUp()` 改成 `warmUpAsync()`：
+
+- `ApplicationRunner` 里调用后立刻返回，**不占启动路径**（以前最长阻塞约 3 秒）；
+- 后台 daemon 线程（`yichen-kafka-warmup`）按 500ms → 1s → 2s → 4s → 封顶 10s 退避，
+  直到两个 topic 都拿到元数据才退出；
+- 首次失败 warn 一次，之后降到 debug——Kafka 长时间不可用时每 10 秒刷一条 warn 会把日志淹掉；
+- 成功时打一条 info 带耗时和尝试次数，运维能直接看到 producer 什么时候变热的；
+- `@PreDestroy` 中断线程，容器重启不留残线程。
+
+动到的文件：
+
+- `DomainEventPublisher`：`warmUp()` → `warmUpAsync()`，新增退避重试与 `shutdown()`
+- `MqAutoConfiguration`：`ApplicationRunner` 改调 `warmUpAsync()`
+- `DomainEventPublisherWarmUpTest`：3 → 5 用例（立刻返回 / 一直重试到成功 / 不抛异常 / 只起一个线程）
+
+### 三、实跑：`docker compose stop kafka` 之后重启 payment
+
+```
+payment healthy after 15s（Kafka 仍停着）
+WARN  Kafka 生产者预热失败，转为后台退避重试（不影响启动，也不影响下单）
+docker compose start kafka          → kafka healthy after 7s
+INFO  Kafka 生产者预热成功 耗时=46252ms 尝试=9次（期间 Kafka 曾不可用）
+```
+
+然后立刻支付一笔：
+
+```
+支付前 PAYMENT_SUCCEEDED offset = 16
+回调 200   耗时 1.514s
+支付后 offset = 17   增量 = 1     ← 事件真的发出去了
+事件发送失败日志：0 条
+```
+
+对比旧代码的已知行为（第三十轮记录）：重启后第一笔支付必丢，订单 145 秒后才靠对账自愈。
+
+### 四、仍然存在的窗口
+
+预热成功之前发出的消息仍可能丢。退避封顶 10 秒，所以 Kafka 恢复后最坏有约 10 秒的窗口，
+这期间正好有支付回调就会丢事件，订单退回对账兜底（延迟 2 分钟）。
+
+要彻底关掉这个窗口只能上 outbox（业务写库和事件同事务落盘，后台补发）。那是另一个量级的改造，
+目前的做法是"把窗口从无限缩到 10 秒"，不是"消灭窗口"——这个区别要写清楚，不能宣称不丢。
+
+### 五、接进 CI
+
+新增 `scripts/verify-warmup.py`：停 Kafka → 重建 payment → 断言服务仍能起来 →
+起 Kafka → 等后台预热自动恢复 → 支付一笔 → 断言 `PAYMENT_SUCCEEDED` 的 offset 正好 +1。
+
+断言用 **topic offset** 而不是"订单变 PAID"，因为 Kafka 恢复后消费者还有一段 rebalance 空窗
+（实测 44 秒），等订单状态会把两个问题混在一起，失败了也分不清是事件丢了还是消费慢了。
+
+---
+
 ## 2026-12-11（第三十五轮）：`refreshEnabled=true` 一直是摆设
 
 上一轮查限流时顺手看了一眼 Nacos，发现两件事：配置中心里**一条业务配置都没有**
