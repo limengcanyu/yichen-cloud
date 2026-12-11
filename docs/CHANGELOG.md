@@ -3,6 +3,78 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-11（第四十六轮）：Redis 一停，缓存变成了单点
+
+看代码时发现的，不用跑就知道：`RedisCacheHelper` 的 `get`/`set`/`delete`/`exists`
+全是裸调 `StringRedisTemplate`，没有一处 catch。
+
+redis 进程一停，`RedisConnectionFailureException` 直接抛到 Controller：
+
+| 接口 | 依赖 | 故障表现 |
+|---|---|---|
+| `GET /api/inventory/{id}` | `cacheHelper.get` | 500 |
+| `GET /api/products/{id}` | `cacheHelper.get` | 500 |
+| `GET /api/users/{id}` | `cacheHelper.get` | 500 |
+| `POST /api/orders` | 扣减后 `delete` + 幂等 `markIfAbsent` | 500 |
+
+**缓存本来是"加速手段"，结果变成了"没有它就不能交易"**——这是最典型的一类可用性事故：
+加缓存的时候只想着快，忘了它挂了会怎样。
+
+### 一、两类方法，两种态度
+
+改的时候想清楚一件事：这个 helper 里有两拨语义完全不同的方法，对故障的反应必须相反。
+
+| 类型 | 方法 | Redis 挂了怎么办 | 为什么 |
+|---|---|---|---|
+| 缓存语义 | `get` `set` `delete` `exists` | **降级**：get 返回 empty、写/删静默、exists 返回 false | 缓存只是快，退化成查库只是慢；抛异常是全站挂 |
+| 锁/幂等语义 | `tryLock` `markIfAbsent` | **失败**：抛 `BizException(503)` | 拿不到锁不能假装拿到。返回 true 会重复扣款，返回 false 会误报"重复提交" |
+
+第二类特别容易写错：直觉会想"降级返回 false 也行吧"，但 `acquireIdempotentLock` 拿到
+false 会抛 `ORDER_DUPLICATE_SUBMIT`——用户明明第一次下单，却被告知"重复提交"，比 503
+更让人困惑，排查也更难。
+
+### 二、改动
+
+只改了一个文件：`yichen-common/yichen-common-cache/.../RedisCacheHelper.java`
+
+- 4 个缓存方法各自包 try-catch，捕获 `RuntimeException` 后按"未命中"处理；
+- `tryLock` 捕获后抛 `BizException(SERVICE_UNAVAILABLE, "缓存不可用，无法保证幂等，请稍后重试")`，
+  全局异常处理器自动映射 503；
+- `unlock` 走静默删除——锁没释放最坏是等 TTL 过期，比中断业务好；
+- 告警加了 5 秒节流：Redis 挂掉时每秒几十次调用，不限流会刷爆日志，真正的原因反而被淹掉。
+
+业务代码一行没动：库存、商品、用户三个查询服务自动受益。
+
+### 三、验证
+
+单测 7 个（`RedisCacheHelperTest`，common-cache 之前一个测试都没有）：mock 模板抛
+`RedisConnectionFailureException`，逐个别断言"该降级的降级、该抛的抛"。
+
+实跑（`scripts/verify-redis-down.py`，新建，6 项）：
+
+| 场景 | 结果 |
+|---|---|
+| A 基线：查库存写缓存 | TTL 298 |
+| B **Redis 停**：查库存 | **200，available=60 与数据库一致** |
+| C Redis 停：查商品详情 | 200 |
+| D Redis 停：下单 | **503 "缓存不可用，无法保证幂等"** |
+| E Redis 起：缓存重建 | TTL 299 |
+| F Redis 起：下单 | 200 |
+
+负向验证：把 `get` 的 try-catch 去掉、只重建 inventory 服务，B 立刻红成
+`status=500 返回=None 数据库=59`——和修复前完全一样。恢复后 6/6。
+
+### 四、有意保留的行为
+
+**Redis 不可用时下单失败（503）**，这不是缺陷：
+
+- 下单幂等靠 Redis SETNX，没有它就无法保证"同一请求只下一单"；
+- 降级到"不检查幂等"等于把重复扣款的风险交给运气；
+- 降级到"数据库唯一索引"需要把幂等键落库、加字段加索引，是另一个量级的改动。
+
+取舍是：**查询可以慢，交易不能错**。如果以后要求下单在 Redis 故障时也可用，
+那要走"幂等键入库"的路线，单独一轮做。
+
 ## 2026-12-11（第四十五轮）：关单任务每轮只关 50 单
 
 上一轮排查 CI 超时挖出来的：`findTimeoutUnpaid` 是 `orderByAsc(id)` + `limit 50`，
