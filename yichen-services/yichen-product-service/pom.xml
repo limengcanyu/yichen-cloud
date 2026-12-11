@@ -39,6 +39,10 @@
             <groupId>com.yichen</groupId>
             <artifactId>yichen-api</artifactId>
         </dependency>
+        <dependency>
+            <groupId>com.yichen</groupId>
+            <artifactId>yichen-common-mq</artifactId>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>

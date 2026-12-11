@@ -68,7 +68,7 @@ class ProductServiceTest {
 
     @Test
     void should_return_cached_product_without_hitting_database() {
-        ProductResponse cached = new ProductResponse(1L, "机械键盘", "外设", new BigDecimal("399.00"), "87 键", "ON_SALE");
+        ProductResponse cached = new ProductResponse(1L, "机械键盘", "外设", new BigDecimal("399.00"), "87 键", "ON_SALE", 0L);
         when(cacheHelper.get(any(), any())).thenReturn(Optional.of(cached));
 
         assertThat(productService.getById(1L)).isSameAs(cached);

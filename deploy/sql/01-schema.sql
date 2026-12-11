@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS t_product
     price       DECIMAL(12, 2) NOT NULL COMMENT '售价（元）',
     description VARCHAR(500)            DEFAULT NULL COMMENT '描述',
     status      VARCHAR(16)    NOT NULL DEFAULT 'ON_SALE' COMMENT 'ON_SALE / OFF_SALE',
+    sales_count BIGINT         NOT NULL DEFAULT 0 COMMENT '累计销量，由订单创建事件异步累加，允许滞后',
     create_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
     update_time DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
     create_by   BIGINT                  DEFAULT NULL,

@@ -22,4 +22,7 @@ public class ProductEntity extends BaseEntity {
 
     /** ON_SALE 在售，OFF_SALE 下架 */
     private String status;
+
+    /** 累计销量。由 {@code ORDER_CREATED} 事件异步累加，允许滞后，不能当实时库存用 */
+    private Long salesCount;
 }

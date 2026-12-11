@@ -100,6 +100,7 @@ public class ProductService {
                 entity.getCategory(),
                 entity.getPrice(),
                 entity.getDescription(),
-                entity.getStatus());
+                entity.getStatus(),
+                entity.getSalesCount() == null ? 0L : entity.getSalesCount());
     }
 }
