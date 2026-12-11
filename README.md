@@ -66,6 +66,7 @@ yichen-cloud
 │   ├── verify-ratelimit.py        # 网关限流：auth 10 / order 50 QPS、429 统一错误体、窗口恢复
 │   ├── verify-config-refresh.py   # 配置热刷新：改 Nacos 阈值不重启即生效（断言容器未重启）
 │   ├── verify-warmup.py           # 生产者预热：Kafka 停着能启动、恢复后第一笔事件不丢
+│   ├── verify-dlt.py              # 死信：两个消费者都进 <topic>.DLT、重放能把订单救回
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -81,7 +82,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 155 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 157 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -274,6 +275,7 @@ python3 scripts/verify-ratelimit.py                          # 网关限流：�
 python3 scripts/verify-config-refresh.py                     # 配置热刷新：改 Nacos 阈值，不重启即生效
 python3 scripts/verify-warmup.py                             # 生产者预热：Kafka 停着能起、恢复后首条事件不丢
 python3 scripts/verify-sales.py                              # 商品销量：按件数累加、重投不重复累加
+python3 scripts/verify-dlt.py                                # 死信：进 DLT / 重放救回 / 重放不删消息
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见

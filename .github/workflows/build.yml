@@ -156,6 +156,11 @@ jobs:
       - name: 商品销量累加（按件数 / 重复投递不重复累加）
         run: python3 scripts/verify-sales.py
 
+      # 死信链路失效是静默的：DeadLetterPublishingRecoverer 默认后缀是 -dlt 不是 .DLT，
+      # 写错时消息进了另一个 topic，replay-dlt.sh 读 .DLT 读到空还会正常退出。
+      - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
+        run: python3 scripts/verify-dlt.py
+
       - name: 消息中间件故障注入（停 Kafka，验下单不受影响）
         run: python3 scripts/verify-mq-down.py
 
