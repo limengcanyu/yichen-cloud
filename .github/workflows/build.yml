@@ -203,6 +203,11 @@ jobs:
       - name: 配置热刷新（改 Nacos 阈值，不重启也要生效）
         run: python3 scripts/verify-config-refresh.py
 
+      # Redis 停掉时：查询必须降级查库（200），下单必须 fail-closed（503）。
+      # 放在最后，因为它是唯一会主动停基础设施的用例。
+      - name: Redis 挂掉降级（查询退化为查库 · 下单 503 不重复扣款）
+        run: python3 scripts/verify-redis-down.py
+
       - name: 失败时导出容器日志
         if: failure()
         run: |
