@@ -100,6 +100,11 @@ jobs:
           $COMPOSE ps
           exit 1
 
+      # 规则写死在 GatewayRateLimitConfiguration 里：routeId 改名、Sentinel 适配器升级都会让它
+      # 静默失效，而失效的症状是「请求全 200」，比限流生效看着更健康。所以必须在 CI 里守住。
+      - name: 网关限流（auth 10 QPS / order 50 QPS / 429 统一错误体）
+        run: python3 scripts/verify-ratelimit.py
+
       - name: 冒烟（26 项）
         run: python3 scripts/smoke.py
 
