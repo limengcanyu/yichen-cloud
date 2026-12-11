@@ -3,6 +3,79 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-11（第三十九轮）：死信队列接了两年，从没真通过一次
+
+上一轮说 `replay-dlt.sh` 这条链路没在真实运行里跑过。这轮去跑，一跑就是两个 bug。
+
+### 一、product 侧根本没有错误处理器
+
+`OrderCreatedListener`（第三十三轮接的销量消费者）注册在 product 服务里，
+但 `DefaultErrorHandler` 只写在 order 的 `KafkaConsumerConfiguration` 里。
+
+product 用的是 Spring Boot 自动配置的容器工厂，默认错误处理器是 **重试 9 次后直接跳过**——
+消息就这么没了，日志里只有一条 warn。症状是"销量少算了"，不会报错，也没有任何指标会红。
+
+### 二、更糟的：死信 topic 名字是错的
+
+order 里那行看起来没问题：
+
+```java
+DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(kafkaTemplate);
+```
+
+但 `DeadLetterPublishingRecoverer` 的**默认后缀是 `-dlt`**，不是 `.DLT`。
+所以失败消息实际进的是 `yichen-payment-succeeded-dlt`，而 `replay-dlt.sh` 读的是
+`yichen-payment-succeeded.DLT`——读到 0 条，打印「没有待重放的消息」，**退出码 0**。
+
+也就是说：这条链路从来没通过，但每次运行都显示正常。比没做更危险，因为它会让人以为"我们处理过死信了"。
+
+### 三、改法
+
+1. 把错误处理器从 order 挪到 `yichen-common-mq` 的 `MqAutoConfiguration`，
+   两个消费者自动都有，`@ConditionalOnMissingBean` 保留服务自己覆盖的余地；
+2. 显式指定目标 topic：
+
+```java
+new DeadLetterPublishingRecoverer(kafkaTemplate,
+        (record, ex) -> new TopicPartition(record.topic() + ".DLT", record.partition()));
+```
+
+3. 删掉 `order/config/KafkaConsumerConfiguration.java`（已迁走）。
+
+### 四、测试写成"走一次真实投递"
+
+`MqAutoConfigurationErrorHandlerTest` 没有断言 Bean 存在就完事，而是构造一条消息、
+连续调三次 `handleOne`，然后**断言 `kafkaTemplate.send` 收到的 topic 是
+`yichen-payment-succeeded.DLT`**。
+
+写这个测试时踩了两下：
+
+- `getBackOff()` 不是公开 API，`recoverer` 字段也不叫这名字——Spring Kafka 把 recoverer
+  包成了 `BiFunction`，反射按类型也找不到。最后改成验证行为（真实投一次），反而更靠谱；
+- `handleOne` 的签名是 `(Exception, ConsumerRecord, Consumer, MessageListenerContainer)`，
+  不是直觉的 `(record, exception, consumer)`。
+
+common-mq 单测 10 → 12，总数 155 → 157。
+
+### 五、实跑
+
+本地 `python3 scripts/verify-dlt.py`，93 秒内四项全过：
+
+```
+A. 投一条解析不了的消息，2 秒后出现在 yichen-payment-succeeded.DLT
+B. 下单 → 合法事件只放进 DLT（订单仍 PENDING_PAYMENT）
+   → 跑 replay-dlt.sh → 订单变 PAID（重放救回成功）
+C. 重放后 DLT 里的消息仍在（Kafka 不会因为被消费就删）
+D. 投非法消息到 yichen-order-created → 出现在 yichen-order-created.DLT（product 也有死信了）
+```
+
+B 段是这个脚本的核心：它验的不是"脚本能跑"，而是**一条真丢了钱的消息能靠重放救回来**。
+
+### 六、接进 CI
+
+放在"商品销量累加"之后。这条链路的失效特征是"脚本显示 PASS 但什么都没发生"，
+只有断言"DLT 里必须有这条消息"才能守住。
+
 ## 2026-12-11（第三十八轮）：CI 提速的天花板，以及三处"看着像浪费其实是成本"
 
 第三十七轮把竞态脚本从 158 秒压到 31 秒，集成 job 到了 525 秒。这轮继续问：还能省多少？

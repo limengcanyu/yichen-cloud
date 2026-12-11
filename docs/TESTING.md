@@ -1112,3 +1112,48 @@ while True:
 - 要维护"脚本 ↔ 模块"的映射表，映射漏一个就是**静默漏测**——这比多跑几分钟危险得多。
 
 先用脚本提速把它压下来，等没有明显浪费了，再考虑分组。
+
+## 死信队列怎么验证（以及为什么它一直在骗人）
+
+### 一个"看起来在工作"的工具最危险
+
+`replay-dlt.sh` 读不到消息时打印「没有待重放的消息」并 `exit 0`。
+这个行为本身没错——DLT 空着说明没有失败消息。但它掩盖了两件事：
+
+1. 企业里真有可能**从来没有死信**，因为消息根本没进 DLT，而是被默认错误处理器
+   （重试 9 次后跳过）悄悄丢了；
+2. `DeadLetterPublishingRecoverer` **默认后缀是 `-dlt`**，不是 `.DLT`。
+
+两者的症状一模一样：脚本 PASS，什么都不发生。
+
+所以这个工具必须配一个"制造失败"的验证脚本，光有工具不算数。
+
+### verify-dlt.py 验的四件事
+
+```
+A. 投一条解析不了的消息          → 必须出现在 <topic>.DLT
+B. 合法事件放进 DLT 再重放        → 订单必须变 PAID
+C. 重放后 DLT 里的消息仍在        → 证明 Kafka 不会"消费即删"
+D. product 的 ORDER_CREATED 也进 DLT → 证明错误处理器对两个服务都生效
+```
+
+B 段是关键。A 和 C 只证明"消息搬来搬去"，B 证明**一条真丢了钱的消息能救回来**。
+只验 A 的话，replay 脚本即使把消息投到错误的 topic 也会 PASS。
+
+### 为什么错误处理器要放公共模块
+
+第三十三轮给 product 加了 `OrderCreatedListener`，但 `DefaultErrorHandler` 当时写在
+order 自己的 `KafkaConsumerConfiguration` 里。product 用的是自动配置的容器工厂，
+默认错误处理器重试 9 次后静默丢弃。
+
+**配置写在某个服务里，新加的服务就一定会漏**。这类"每个消费者都需要"的东西
+应该放在 `yichen-common-mq` 的 `MqAutoConfiguration` 里，用 `@ConditionalOnMissingBean`
+留出覆盖空间。
+
+### 写测试时踩的坑
+
+- `DefaultErrorHandler.getBackOff()` 不是公开 API；
+- recoverer 被包成 `BiFunction` 存在父类字段里，按类型反射也找不到。
+
+结论：不要试图断言"错误处理器内部长什么样"，直接构造一条消息、调三次 `handleOne`、
+断言 `kafkaTemplate.send` 收到的 topic。**验证行为，不验证结构**。
