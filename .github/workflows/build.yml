@@ -159,6 +159,11 @@ jobs:
       - name: 消息中间件故障注入（停 Kafka，验下单不受影响）
         run: python3 scripts/verify-mq-down.py
 
+      # refreshEnabled=true 曾经是摆设：Nacos 改完配置，Environment 确实更新了（日志有 Refresh keys changed），
+      # 但构造器注入的 final 字段不会变，要重启才生效。这里守的就是「不重启也生效」。
+      - name: 配置热刷新（改 Nacos 阈值，不重启也要生效）
+        run: python3 scripts/verify-config-refresh.py
+
       - name: 失败时导出容器日志
         if: failure()
         run: |
