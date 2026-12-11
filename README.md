@@ -70,7 +70,7 @@ yichen-cloud
 │   ├── verify-alert-rules.sh      # 告警：promtool 验规则表达式 + 探针验路由投递
 │   ├── verify-trace.py            # 链路追踪：一次下单，五方服务必须同属一条 trace
 │   ├── verify-grafana.py          # 看板：数据源/面板/每条查询真的能出数（429 需真限流）
-│   ├── verify-cache.py            # 库存缓存：扣减/回补失效、并发一致性、击穿、穿透
+│   ├── verify-cache.py            # 库存缓存：扣减/回补失效、并发一致性、击穿、穿透、订单自清理
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -283,7 +283,7 @@ python3 scripts/verify-dlt.py                                # 死信：进 DLT 
 bash    scripts/verify-alert-rules.sh                        # 告警：规则表达式 + 路由投递（15 秒）
 python3 scripts/verify-trace.py                              # 链路追踪：五方服务同属一条 trace（2 秒）
 python3 scripts/verify-grafana.py                            # Grafana 看板：面板真的有数（35 秒）
-python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性（60 秒）
+python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性 + 自清理（50 秒）
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见

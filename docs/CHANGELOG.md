@@ -3,6 +3,70 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-11（第四十四轮）：CI 红了一次，账要算到关单队列头上
+
+第四十三轮 push 后 CI 红：run `48770315253` 集成 job 718 秒，挂在最后一步"配置热刷新"。
+单测 50 秒绿，缓存步骤本身 20 秒绿，Grafana 35 秒绿——只有热刷新，在同一份代码上前一轮还是绿的。
+
+### 一、排查本身先卡住了
+
+三个通道全断：
+
+| 通道 | 结果 |
+|---|---|
+| `check-runs` 的 `output.annotations` | 0 条——脚本失败只 `print("✗ ...")`，没打 `::error::` |
+| 步骤日志 API | 403，需要 admin 权限 |
+| 本机 `gh` CLI | 没装 |
+
+只能从"718 秒里热刷新占 150 秒超时"这个数反推。
+
+### 二、根因在关单查询的排序
+
+`OrderPersistService.findTimeoutUnpaid` 是：
+
+```java
+.eq(OrderEntity::getStatus, STATUS_PENDING_PAYMENT)
+.lt(OrderEntity::getCreateTime, deadline)
+.orderByAsc(OrderEntity::getId)   // 按 id，不是 create_time
+.last("limit " + limit)           // BATCH_SIZE = 50
+```
+
+`OrderTimeoutCloseJob` 的节奏是 `initial-delay 45s` + `fixedDelay 60s`，**每轮只取 50 单**。
+而本轮新加的 `verify-cache.py` 在热刷新之前跑，5 轮 × 15 单造了 75 个未支付订单（CI 用
+`CACHE_ROUNDS=3`，约 45 单），加上前面冒烟、抢购、幂等、竞态各用例留下的，队列被排满。
+
+热刷新脚本的逻辑是"把目标订单的 `create_time` 挪到 3 分钟前，等它被关"。目标订单是**最后
+创建的，id 最大**，按 `id ASC` 正好排在队尾。150 秒只够跑 2~3 轮、100~150 单，轮不到它。
+
+所以不是热刷新坏了，是**它前面的用例往关单队列里堆了垃圾**。
+
+### 三、修法
+
+| 文件 | 改动 |
+|---|---|
+| `scripts/verify-cache.py` | E 段收集自己创建的订单号，结束前逐个 `POST /cancel` 取消，新增 H 项断言"清理干净" |
+| `scripts/verify-config-refresh.py` | 等待预算 150 → 240 秒；每 30 秒打印一次"队列里比目标更老的待支付订单 N 单"；失败时输出 `::error::` |
+| `scripts/verify-config-refresh.py` | 等待循环里查队列深度，下次超时能一眼区分"配置没生效"和"排在队尾" |
+
+缓存脚本清理后库存也回到起点（取消会回补），不再给后续用例留脏数据。
+
+### 四、验证
+
+清理前后同一份代码、同一个脚本：
+
+| | 待支付订单 | 热刷新耗时 | 结果 |
+|---|---|---|---|
+| 修前 | 75 单积压 | 150 秒超时 | FAIL |
+| 修后 | 0 单 | **11 秒** | PASS，队列深度打印 `0 单` |
+
+`verify-cache.py` 变成 8 项，本地 47 秒，H 项输出 `75/75`。
+
+### 五、遗留：关单吞吐本身有问题
+
+`BATCH_SIZE=50` + `fixedDelay 60s` = 3000 单/小时。大促时订单洪水，未支付订单的关闭会持续
+落后，库存释放跟着延后。这不是测试问题，是能力问题，下一轮单独处理（每轮循环多批 +
+时间预算，参照对账任务的 `MAX_BATCHES_PER_RUN`）。
+
 ## 2026-12-11（第四十三轮）：缓存代码写得很讲究，但没验过
 
 `InventoryService` 里那段缓存处理看着像老手写的：
