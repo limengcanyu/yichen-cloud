@@ -15,6 +15,7 @@ import com.yichen.inventory.entity.InventoryLogEntity;
 import com.yichen.inventory.mapper.InventoryLogMapper;
 import com.yichen.inventory.mapper.InventoryMapper;
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -40,6 +41,8 @@ public class InventoryService {
     private static final Logger log = LoggerFactory.getLogger(InventoryService.class);
     private static final String TYPE_DEDUCT = "DEDUCT";
     private static final String TYPE_ROLLBACK = "ROLLBACK";
+    /** 对账回补：订单不存在但扣减流水还在，把库存加回去时记的类型 */
+    private static final String TYPE_RECONCILE = "RECONCILE";
 
     private final InventoryMapper inventoryMapper;
     private final InventoryLogMapper inventoryLogMapper;
@@ -133,6 +136,47 @@ public class InventoryService {
                         flow.getType(),
                         flow.getCreateTime()))
                 .toList();
+    }
+
+    /**
+     * 对账回补：订单已经不存在，但 DEDUCT 流水还留着。
+     *
+     * <p>场景是跨服务调用超时——order 5 秒放弃并回滚，inventory 的扣减在锁释放后照样提交，
+     * 留下一笔"有扣减、无订单"的流水。这里把它抵掉。
+     *
+     * <p>幂等靠 {@code (order_no, product_id, type='RECONCILE')} 唯一索引：重复调用直接返回 false。
+     * 注意必须先写 RECONCILE 流水再改库存，和 deduct 的顺序保持一致——反过来的话，
+     * 库存加回去了但流水没写成功，下一轮就会再加一次。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean reconcileOrphan(String orderNo, Long productId, int quantity) {
+        InventoryItemRequest item = new InventoryItemRequest(productId, quantity);
+        if (!tryRecordFlow(orderNo, item, TYPE_RECONCILE)) {
+            return false;
+        }
+        increaseOne(item);
+        log.warn("对账回补库存 orderNo={} productId={} quantity={}（订单不存在）", orderNo, productId, quantity);
+        return true;
+    }
+
+    /**
+     * 孤儿扣减流水候选：创建超过 {@code minAgeMinutes} 分钟，且还没有对应的 RECONCILE。
+     *
+     * <p>时间窗口是必须的：刚扣完还没落订单的流水（正常链路中只有毫秒级）不能被当成孤儿，
+     * 否则会把正在进行的订单的库存加回去——那就是超卖。
+     *
+     * <p>按 id 游标翻页，和对账/关单任务同一个套路。
+     */
+    public List<InventoryLogEntity> findOrphanDeductCandidates(int minAgeMinutes, long cursor, int limit) {
+        return inventoryLogMapper.selectList(new LambdaQueryWrapper<InventoryLogEntity>()
+                .eq(InventoryLogEntity::getType, TYPE_DEDUCT)
+                .lt(InventoryLogEntity::getCreateTime, LocalDateTime.now().minusMinutes(minAgeMinutes))
+                .gt(InventoryLogEntity::getId, cursor)
+                .notExists("select 1 from t_inventory_log r where r.order_no = t_inventory_log.order_no"
+                        + " and r.product_id = t_inventory_log.product_id and r.type = '"
+                        + TYPE_RECONCILE + "'")
+                .orderByAsc(InventoryLogEntity::getId)
+                .last("limit " + limit));
     }
 
     /**

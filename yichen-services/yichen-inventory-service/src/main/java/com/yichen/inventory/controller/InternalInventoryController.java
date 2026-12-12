@@ -5,6 +5,8 @@ import com.yichen.api.dto.InventoryDeductResponse;
 import com.yichen.common.core.api.Result;
 import com.yichen.inventory.dto.InventoryFlowResponse;
 import com.yichen.inventory.dto.InventoryResponse;
+import com.yichen.inventory.dto.ReconcileResult;
+import com.yichen.inventory.job.InventoryReconcileJob;
 import com.yichen.inventory.service.InventoryService;
 import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.validation.Valid;
@@ -22,9 +24,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class InternalInventoryController {
 
     private final InventoryService inventoryService;
+    private final InventoryReconcileJob reconcileJob;
 
-    public InternalInventoryController(InventoryService inventoryService) {
+    public InternalInventoryController(InventoryService inventoryService, InventoryReconcileJob reconcileJob) {
         this.inventoryService = inventoryService;
+        this.reconcileJob = reconcileJob;
     }
 
     @PostMapping("/deduct")
@@ -42,6 +46,12 @@ public class InternalInventoryController {
     @GetMapping("/logs/{orderNo}")
     public Result<List<InventoryFlowResponse>> flows(@PathVariable("orderNo") String orderNo) {
         return Result.ok(inventoryService.findFlows(orderNo));
+    }
+
+    /** 手动触发一轮对账。定时任务 10 分钟一次，排查和验证不想等 */
+    @PostMapping("/reconcile")
+    public Result<ReconcileResult> reconcile() {
+        return Result.ok(reconcileJob.reconcile());
     }
 
     @GetMapping("/{productId}")

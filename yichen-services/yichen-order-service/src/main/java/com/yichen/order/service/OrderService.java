@@ -192,6 +192,11 @@ public class OrderService {
         return toResponse(persistService.requireByOrderNo(orderNo), persistService.itemsOf(orderNo));
     }
 
+    /** 内部对账用：只关心订单在不在，不加权限判断（调用方是服务，不是用户） */
+    public boolean exists(String orderNo) {
+        return persistService.existsByOrderNo(orderNo);
+    }
+
     public OrderResponse detail(String orderNo) {
         OrderEntity order = persistService.requireByOrderNo(orderNo);
         Long currentUserId = UserContext.requireUserId();

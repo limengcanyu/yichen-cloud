@@ -126,6 +126,11 @@ public class OrderPersistService {
                         .set(OrderEntity::getReleaseAttempts, attempts + 1));
     }
 
+    /** 订单号是否存在。对账用，走唯一索引，不用把整行查出来 */
+    public boolean existsByOrderNo(String orderNo) {
+        return orderMapper.exists(new LambdaQueryWrapper<OrderEntity>().eq(OrderEntity::getOrderNo, orderNo));
+    }
+
     /** 待关单的超时订单：仍待支付且建单时间早于截止时间 */
     public List<OrderEntity> findTimeoutUnpaid(LocalDateTime deadline, long cursor, int limit) {
         return orderMapper.selectList(new LambdaQueryWrapper<OrderEntity>()
