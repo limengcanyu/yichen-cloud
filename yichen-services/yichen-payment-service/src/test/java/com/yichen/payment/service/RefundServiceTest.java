@@ -30,7 +30,8 @@ class RefundServiceTest {
     private final RefundPersistService persistService = mock(RefundPersistService.class);
     private final PaymentPersistService paymentPersistService = mock(PaymentPersistService.class);
     private final RefundGateway gateway = mock(RefundGateway.class);
-    private final RefundService refundService = new RefundService(persistService, paymentPersistService, gateway);
+    // 200ms 超时足够短，测超时分支不用等 5 秒；也远小于 60 秒租约
+    private final RefundService refundService = new RefundService(persistService, paymentPersistService, gateway, 200L);
 
     @BeforeEach
     void grantLeaseByDefault() {
@@ -199,5 +200,56 @@ class RefundServiceTest {
                 .extracting(ex -> ((BizException) ex).getCode())
                 .isEqualTo(ErrorCode.REFUND_STATUS_INVALID.getCode());
         verify(gateway, never()).refund(anyString(), anyString(), any());
+    }
+
+    @Test
+    void executeMarksUnknownWhenChannelTimesOut() throws Exception {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("REQUIRED", 0));
+        // 渠道卡住 2 秒，远超 200ms 超时
+        org.mockito.Mockito.doAnswer(invocation -> {
+                    Thread.sleep(2000);
+                    return null;
+                })
+                .when(gateway)
+                .refund(anyString(), anyString(), any());
+
+        assertThatThrownBy(() -> refundService.execute("REF-1"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("结果未知");
+        // 关键：不是 recordFailure（那会被自动重试），而是 markUnknown（退出队列等人工）
+        verify(persistService).markUnknown(eq("REF-1"), eq(1), anyString());
+        verify(persistService, never())
+                .recordFailure(anyString(), org.mockito.ArgumentMatchers.anyInt(), anyString(), any());
+        verify(persistService, never()).markRefunded(anyString(), any());
+    }
+
+    @Test
+    void executeRefusesUnknownRefund() {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("UNKNOWN", 1));
+
+        assertThatThrownBy(() -> refundService.execute("REF-1"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("结果未知");
+        // 结果未知的单绝不能再打渠道：可能已经退成功
+        verify(gateway, never()).refund(anyString(), anyString(), any());
+    }
+
+    @Test
+    void resolveUnknownOnlyAcceptsFinalStatus() {
+        assertThatThrownBy(() -> refundService.resolveUnknown("REF-1", "REFUNDING", null))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("REFUNDED 或 FAILED");
+
+        when(persistService.resolveUnknown(eq("REF-1"), eq("REFUNDING"), any())).thenReturn(false);
+        assertThatThrownBy(() -> refundService.resolveUnknown("REF-1", "REFUNDED", null))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("不在结果未知状态");
+    }
+
+    @Test
+    void rejectsChannelTimeoutNotShorterThanLease() {
+        assertThatThrownBy(() -> new RefundService(persistService, paymentPersistService, gateway, 60_000L))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("重复退款");
     }
 }

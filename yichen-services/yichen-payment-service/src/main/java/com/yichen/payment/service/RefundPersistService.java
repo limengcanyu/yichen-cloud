@@ -17,12 +17,14 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class RefundPersistService {
 
+    private static final String STATUS_UNKNOWN = "UNKNOWN";
     private static final String STATUS_REQUIRED = "REQUIRED";
     private static final String STATUS_REFUNDING = "REFUNDING";
     private static final String STATUS_REFUNDED = "REFUNDED";
 
     /** 执行租约时长，够一次渠道调用往返，又不至于进程崩了之后卡太久 */
-    private static final long EXECUTION_LEASE_SECONDS = 60;
+    /** 执行租约秒数。渠道超时必须比它小，见 RefundService 构造器里的校验 */
+    static final long EXECUTION_LEASE_SECONDS = 60;
 
     private final RefundMapper refundMapper;
 
@@ -92,6 +94,45 @@ public class RefundPersistService {
                         .set(RefundEntity::getStatus, status)
                         .set(RefundEntity::getFailReason, failReason)
                         .set(RefundEntity::getExecutingUntil, null));
+    }
+
+    /**
+     * 渠道调用超时：我们不知道钱到底退没退。
+     *
+     * <p>不能当普通失败处理——普通失败下一轮还会自动重试，可"可能已经退成功"的单再打一次就是
+     * 重复退款。所以单独一个状态，退出自动重试队列，只能人工对账后收尾。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void markUnknown(String refundNo, int attempts, String failReason) {
+        refundMapper.update(
+                null,
+                new LambdaUpdateWrapper<RefundEntity>()
+                        .eq(RefundEntity::getRefundNo, refundNo)
+                        .in(RefundEntity::getStatus, STATUS_REQUIRED, STATUS_REFUNDING)
+                        .set(RefundEntity::getAttempts, attempts)
+                        .set(RefundEntity::getStatus, STATUS_UNKNOWN)
+                        .set(RefundEntity::getFailReason, failReason)
+                        .set(RefundEntity::getExecutingUntil, null));
+    }
+
+    /** 人工确认结果未知的单：只允许从 UNKNOWN 改，避免误改正在自动重试的单 */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean resolveUnknown(String refundNo, String status, LocalDateTime refundTime) {
+        LambdaUpdateWrapper<RefundEntity> wrapper = new LambdaUpdateWrapper<RefundEntity>()
+                .eq(RefundEntity::getRefundNo, refundNo)
+                .eq(RefundEntity::getStatus, STATUS_UNKNOWN)
+                .set(RefundEntity::getStatus, status)
+                .set(RefundEntity::getExecutingUntil, null);
+        if (refundTime != null) {
+            wrapper.set(RefundEntity::getRefundTime, refundTime);
+        }
+        return refundMapper.update(null, wrapper) > 0;
+    }
+
+    /** 结果未知的单有几笔（运维看一眼就知道要不要动手） */
+    public long countUnknown() {
+        return refundMapper.selectCount(
+                new LambdaQueryWrapper<RefundEntity>().eq(RefundEntity::getStatus, STATUS_UNKNOWN));
     }
 
     public RefundEntity requireByRefundNo(String refundNo) {

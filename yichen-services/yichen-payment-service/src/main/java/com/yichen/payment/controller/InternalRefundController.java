@@ -11,6 +11,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @Hidden
@@ -34,6 +35,24 @@ public class InternalRefundController {
     @PostMapping("/{refundNo}/mock-refund")
     public Result<RefundInfoDTO> mockRefund(@PathVariable("refundNo") String refundNo) {
         return Result.ok(refundService.execute(refundNo));
+    }
+
+    /**
+     * 人工收尾"结果未知"的退款单。渠道超时后我们不知道钱退没退，只能人工去渠道后台确认，
+     * 然后在这里落定：确实退了传 REFUNDED，确认没退传 FAILED（可以再手工重试）。
+     */
+    @PostMapping("/{refundNo}/resolve")
+    public Result<RefundInfoDTO> resolve(
+            @PathVariable("refundNo") String refundNo,
+            @RequestParam("status") String status,
+            @RequestParam(value = "note", required = false) String note) {
+        return Result.ok(refundService.resolveUnknown(refundNo, status, note));
+    }
+
+    /** 还有几笔退款悬着没定论（运维看一眼就知道要不要动手） */
+    @GetMapping("/unknown/count")
+    public Result<Long> unknownCount() {
+        return Result.ok(refundService.countUnknown());
     }
 
     @GetMapping("/by-order/{orderNo}")

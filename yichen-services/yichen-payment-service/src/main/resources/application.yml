@@ -115,6 +115,13 @@ yichen:
     # 渠道异步通知没有我们的 JWT，改成验签；放行范围只到回调路径
     permit-paths:
       - /payments/callback/**
+  refund:
+    # 渠道调用的硬超时。必须小于执行租约（60 秒），否则租约先过期、别的线程能抢到
+    # 同一张单再打一次款——重复退款。配错时 RefundService 构造器直接启动失败
+    channel-timeout-millis: 5000
+    retry:
+      # 一轮最多跑多久：单笔最坏 5 秒，50 笔就是 250 秒，不设预算这条调度线程会被按死
+      max-duration-millis: 20000
   payment:
     # 主动查单：回调丢失时反查渠道，把"付了钱但订单还是待支付"捞回来
     query:

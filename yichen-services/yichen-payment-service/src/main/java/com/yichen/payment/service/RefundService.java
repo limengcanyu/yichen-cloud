@@ -9,9 +9,16 @@ import com.yichen.payment.entity.RefundEntity;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.UUID;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.LockSupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 
@@ -28,21 +35,46 @@ public class RefundService {
     private static final String STATUS_REFUNDING = "REFUNDING";
     private static final String STATUS_REFUNDED = "REFUNDED";
     private static final String STATUS_FAILED = "FAILED";
+    private static final String STATUS_UNKNOWN = "UNKNOWN";
     private static final int MAX_ATTEMPTS = 3;
     private static final int CREATE_MAX_ATTEMPTS = 3;
     private static final long CREATE_RETRY_PAUSE_MS = 50L;
 
+    /** 渠道调用超时后，这条单既不是"退了"也不是"没退"，只能转人工。 */
     private final RefundPersistService persistService;
+
     private final PaymentPersistService paymentPersistService;
     private final RefundGateway refundGateway;
+
+    /**
+     * 渠道调用放在虚拟线程里跑，好给它一个硬上限。
+     *
+     * <p>虚拟线程执行的是阻塞 IO，不占平台线程；超时后 cancel(true) 能打断 sleep/大部分阻塞调用。
+     * 但**打断不等于渠道没受理**——所以超时一律按"结果未知"处理，见 {@link #execute}。
+     */
+    private final ExecutorService channelExecutor = Executors.newVirtualThreadPerTaskExecutor();
+
+    /**
+     * 渠道调用超时。必须严格小于执行租约（{@code RefundPersistService.EXECUTION_LEASE_SECONDS}），
+     * 否则租约先过期，别的线程能抢到同一张单再打一次款——就是重复退款。
+     */
+    private final long channelTimeoutMillis;
 
     public RefundService(
             RefundPersistService persistService,
             PaymentPersistService paymentPersistService,
-            RefundGateway refundGateway) {
+            RefundGateway refundGateway,
+            @Value("${yichen.refund.channel-timeout-millis:5000}") long channelTimeoutMillis) {
         this.persistService = persistService;
         this.paymentPersistService = paymentPersistService;
         this.refundGateway = refundGateway;
+        this.channelTimeoutMillis = channelTimeoutMillis;
+        if (channelTimeoutMillis >= RefundPersistService.EXECUTION_LEASE_SECONDS * 1000) {
+            // 配错了不启动，比运行起来偶发重复退款好排查
+            throw new IllegalStateException("yichen.refund.channel-timeout-millis=" + channelTimeoutMillis
+                    + " 不能大于等于执行租约 " + RefundPersistService.EXECUTION_LEASE_SECONDS
+                    + " 秒，否则超时前租约已过期，会产生重复退款");
+        }
     }
 
     /**
@@ -100,6 +132,10 @@ public class RefundService {
         if (STATUS_FAILED.equals(refund.getStatus())) {
             throw new BizException(ErrorCode.REFUND_STATUS_INVALID, "退款失败次数超限，已转人工");
         }
+        if (STATUS_UNKNOWN.equals(refund.getStatus())) {
+            // 超时未定论的单不能自动重试：可能已经退成功，再打一次就是重复退款
+            throw new BizException(ErrorCode.REFUND_STATUS_INVALID, "退款结果未知（渠道超时），需人工对账后再处理");
+        }
         // 抢执行租约。并发下（定时重试 + 手工触发同时打进来）只有一个线程能抢到，
         // 其余直接返回当前状态。没这一步的话每个线程都会调一次渠道——实测 20 并发退出去 10 份钱。
         if (!persistService.tryAcquireExecution(refundNo)) {
@@ -107,7 +143,14 @@ public class RefundService {
             return toDto(persistService.requireByRefundNo(refundNo));
         }
         try {
-            refundGateway.refund(refund.getRefundNo(), refund.getPaymentNo(), refund.getAmount());
+            callChannel(refund);
+        } catch (ChannelTimeoutException ex) {
+            // 关键分支：不知道钱退没退。不做 attempts 上限判断、不置 FAILED，
+            // 直接退出自动重试队列，等人工对账。
+            int attempts = (refund.getAttempts() == null ? 0 : refund.getAttempts()) + 1;
+            persistService.markUnknown(refundNo, attempts, abbreviate(ex.getMessage()));
+            log.error("退款渠道超时，结果未知转人工 refundNo={} attempts={} timeout={}ms", refundNo, attempts, channelTimeoutMillis);
+            throw new BizException(ErrorCode.REFUND_FAILED, "退款渠道超时，结果未知，已转人工对账");
         } catch (RuntimeException ex) {
             int attempts = (refund.getAttempts() == null ? 0 : refund.getAttempts()) + 1;
             String status = attempts >= MAX_ATTEMPTS ? STATUS_FAILED : STATUS_REFUNDING;
@@ -126,6 +169,65 @@ public class RefundService {
             log.warn("退款单状态已被并发修改，跳过写回 refundNo={}", refundNo);
         }
         return toDto(persistService.requireByRefundNo(refundNo));
+    }
+
+    /**
+     * 调渠道，带硬超时。超时抛 {@link ChannelTimeoutException}，其它异常原样抛。
+     *
+     * <p>future.cancel(true) 只是发中断信号：渠道可能已经受理了这笔退款。所以调用方必须把超时
+     * 当"结果未知"，不能当"失败"。
+     */
+    private void callChannel(RefundEntity refund) {
+        Future<?> future = channelExecutor.submit(
+                () -> refundGateway.refund(refund.getRefundNo(), refund.getPaymentNo(), refund.getAmount()));
+        try {
+            future.get(channelTimeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException ex) {
+            future.cancel(true);
+            throw new ChannelTimeoutException("渠道调用超过 " + channelTimeoutMillis + " 毫秒未返回");
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            future.cancel(true);
+            throw new ChannelTimeoutException("等待渠道结果时被中断");
+        } catch (ExecutionException ex) {
+            Throwable cause = ex.getCause();
+            if (cause instanceof RuntimeException runtimeException) {
+                throw runtimeException;
+            }
+            throw new IllegalStateException(cause);
+        }
+    }
+
+    /** 渠道调用超时。单独的类型，因为它在业务上不等于失败 */
+    static class ChannelTimeoutException extends RuntimeException {
+        ChannelTimeoutException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * 人工收尾"结果未知"的单。
+     *
+     * <p>只认 REFUNDED / FAILED 两种落点，也只从 UNKNOWN 改——正在自动重试的单不能被这里改掉。
+     * 落成 FAILED 后不再自动重试（attempts 已经到过上限或人工判断渠道确实没退），
+     * 需要再退只能重新发起。
+     */
+    public RefundInfoDTO resolveUnknown(String refundNo, String status, String note) {
+        if (!STATUS_REFUNDED.equals(status) && !STATUS_FAILED.equals(status)) {
+            throw new BizException(ErrorCode.REFUND_STATUS_INVALID, "只能落成 REFUNDED 或 FAILED");
+        }
+        LocalDateTime refundTime = STATUS_REFUNDED.equals(status) ? LocalDateTime.now() : null;
+        if (!persistService.resolveUnknown(refundNo, status, refundTime)) {
+            throw new BizException(ErrorCode.REFUND_STATUS_INVALID, "该退款单不在结果未知状态，不能这样收尾");
+        }
+        if (note != null && !note.isBlank()) {
+            log.info("人工收尾退款单 refundNo={} 落点={} 备注={}", refundNo, status, note);
+        }
+        return toDto(persistService.requireByRefundNo(refundNo));
+    }
+
+    public long countUnknown() {
+        return persistService.countUnknown();
     }
 
     /** 按订单号查退款单，没有返回 null（运维排查用） */
