@@ -24,6 +24,11 @@ CI 机器快慢差很多，绝对阈值要么假红要么形同虚设。
     F IGNORE INDEX 之后至少慢 3 倍（自校准，不依赖机器速度）
     G IGNORE INDEX 的 EXPLAIN 出现 filesort（说明 F 的对照确实退化了）
     H 清理
+    I 造 20 万行支付单（其中 2 万落在最近 60 分钟）
+    J 主动查单走 idx_status_create，而不是主键倒序扫
+    K IGNORE INDEX 之后至少慢 3 倍
+    L 僵尸清理按 id 正序扫，没有 filesort
+    M 清理
 
 用法:
     python3 scripts/verify-query-plan.py
@@ -131,6 +136,40 @@ def seed():
 
 def cleanup():
     sql("DELETE FROM t_refund WHERE refund_no LIKE 'RF-QP-%';")
+    sql("DELETE FROM t_payment WHERE payment_no LIKE 'PAY-QP-%';")
+
+
+PAY_ROWS = 200_000
+# 与 PaymentPersistService#findStaleWaiting 一致（排序键已改成 create_time desc, id desc）
+PAY_QUERY = (
+    "SELECT id, payment_no, status, create_time FROM t_payment"
+    " WHERE deleted = 0 AND status IN ('WAIT_PAY', 'CLOSED')"
+    " AND create_time < NOW() - INTERVAL 2 MINUTE AND create_time >= NOW() - INTERVAL 30 MINUTE"
+    " ORDER BY create_time DESC, id DESC LIMIT 50"
+)
+PAY_QUERY_NO_INDEX = PAY_QUERY.replace(" FROM t_payment", " FROM t_payment IGNORE INDEX (idx_status_create)")
+# 僵尸清理：status 等值 + create_time 上限 + id 正序游标
+ZOMBIE_QUERY = (
+    "SELECT id, payment_no FROM t_payment WHERE deleted = 0 AND status = 'WAIT_PAY'"
+    " AND create_time < NOW() - INTERVAL 60 MINUTE AND id > 0 ORDER BY id ASC LIMIT 100"
+)
+
+
+def seed_payments():
+    sql(
+        "SET SESSION cte_max_recursion_depth = {0};".format(PAY_ROWS + 1)
+        + " INSERT INTO t_payment (id, payment_no, order_no, user_id, amount, status, channel,"
+        " create_time, update_time, deleted, version)"
+        " WITH RECURSIVE seq AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < {0})".format(PAY_ROWS)
+        + " SELECT 9000000000000000000 + n, CONCAT('PAY-QP-', n), CONCAT('OD-PAYQP-', n), 1, 1.00,"
+        " CASE WHEN n % 20 < 3 THEN 'WAIT_PAY' WHEN n % 20 < 5 THEN 'CLOSED'"
+        " WHEN n % 10 = 5 THEN 'FAILED' ELSE 'SUCCESS' END, 'mock',"
+        " CASE WHEN n <= 20000 THEN NOW() - INTERVAL (n % 60) MINUTE"
+        "      WHEN n <= 60000 THEN NOW() - INTERVAL (n % 1440) MINUTE"
+        "      ELSE NOW() - INTERVAL 30 DAY - INTERVAL (n % 100000) MINUTE END,"
+        " NOW(), 0, 0 FROM seq;"
+        " ANALYZE TABLE t_payment;"
+    )
 
 
 def main():
@@ -214,13 +253,66 @@ def main():
     else:
         bad("G 忽略索引后出现 filesort", "对照组没有退化，F 的倍数不可信")
 
-    # H 清理
-    cleanup()
+    # H 清理（t_refund 部分；t_payment 留到 M 一起清）
+    sql("DELETE FROM t_refund WHERE refund_no LIKE 'RF-QP-%';")
     left = sql("SELECT COUNT(*) FROM t_refund WHERE refund_no LIKE 'RF-QP-%';")
     if left == "0":
         ok("H 测试数据已清理", "0 条残留")
     else:
         bad("H 测试数据已清理", "还剩 {} 条".format(left))
+
+    # I 造支付单
+    seed_payments()
+    pay_total = sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QP-%';")
+    if pay_total == str(PAY_ROWS):
+        ok("I 造了 {} 行支付单".format(PAY_ROWS), "2 万行落在最近 60 分钟，窗口内约 2900 笔")
+    else:
+        bad("I 造了 {} 行支付单".format(PAY_ROWS), "实际 {}".format(pay_total))
+        return finish()
+
+    # J 主动查单执行计划
+    pay_key, pay_filesort, pay_rows = explain(PAY_QUERY)
+    if pay_key == "idx_status_create":
+        ok("J 主动查单走 idx_status_create", "rows_examined≈{}".format(pay_rows))
+    else:
+        bad(
+            "J 主动查单走 idx_status_create",
+            "实际用了 {}，rows≈{}（主键倒序扫会在积压时扫穿全表）".format(pay_key or "全表", pay_rows),
+        )
+
+    pay_fast = duration_seconds(PAY_QUERY)
+    pay_slow = duration_seconds(PAY_QUERY_NO_INDEX)
+    if pay_slow >= pay_fast * 5:
+        ok(
+            "K 忽略索引后明显变慢",
+            "{:.1f}ms → {:.1f}ms（{:.0f} 倍）".format(
+                pay_fast * 1000, pay_slow * 1000, pay_slow / pay_fast if pay_fast else 0
+            ),
+        )
+    else:
+        bad(
+            "K 忽略索引后明显变慢",
+            "{:.1f}ms → {:.1f}ms（不到 5 倍）——改排序键没起作用？".format(pay_fast * 1000, pay_slow * 1000),
+        )
+
+    # L 僵尸清理
+    zombie_key, zombie_filesort, zombie_rows = explain(ZOMBIE_QUERY)
+    if not zombie_filesort:
+        ok(
+            "L 僵尸清理没有 filesort",
+            "用了 {}，rows≈{}".format(zombie_key or "全表", zombie_rows),
+        )
+    else:
+        bad("L 僵尸清理没有 filesort", "排序在内存里做，rows≈{}".format(zombie_rows))
+
+    # M 清理
+    cleanup()
+    left_refund = sql("SELECT COUNT(*) FROM t_refund WHERE refund_no LIKE 'RF-QP-%';")
+    left_pay = sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QP-%';")
+    if left_refund == "0" and left_pay == "0":
+        ok("M 测试数据已清理", "t_refund / t_payment 都无残留")
+    else:
+        bad("M 测试数据已清理", "退款 {} 条、支付 {} 条".format(left_refund, left_pay))
 
     return finish()
 
