@@ -2333,3 +2333,58 @@ K 的阈值定 5 倍而不是 3 倍：负向（换回 `order by id`）时倍数�
 脚本自己清理干净后 12/12。
 
 `verify-query-plan.py` 的 M 项就是盯这个：两表都必须 0 残留。
+
+## 体检脚本必须自己收走造数（scripts/verify-query-plan.py）
+
+### 为什么
+
+这个脚本一次往 `yichen_payment` 里塞 30 万行（10 万退款 + 20 万支付），用来把执行计划
+的差异放大到看得见。清理原本只在三个显式调用点：开头、造数失败时、末尾。
+**中间任何一次 `sql()` 抛异常，30 万行就留在库里了。**
+
+这不是假想。上一轮我手工造的 20 万行支付单留了一天，把 `verify-pay-query.py` 里真实的
+测试单挤到了 500 笔之后，那一次跑出 11/12 的假红。
+
+### 改法
+
+```python
+def main():
+    stale = cleanup()
+    if stale:
+        print("  注意：清掉了上次留下的 {} 行造数（上一次没跑完？）".format(stale))
+    try:
+        return run_checks()
+    except KeyboardInterrupt:
+        print("\n中断，正在清理造数…")
+        return 130
+    finally:
+        cleanup()
+```
+
+四点：
+
+1. 清理放进 `finally`，所有 `return finish()` 早退点都覆盖。
+2. `cleanup()` 返回删掉的行数，开跑先报出来——残留是"上一次没跑完"的信号，不该默默清掉。
+3. `SIGTERM` 转 `KeyboardInterrupt`：CI 超时和 `timeout` 发的是 TERM，不转的话 finally 不跑。
+4. `SIGINT`（Ctrl-C）在非交互 shell 的后台任务里会被忽略，所以 TERM 这条必须单独处理。
+
+### 故障注入验证
+
+在造完 20 万支付单之后插一句 `raise`，模拟 EXPLAIN 阶段挂掉：
+
+| 版本 | 退出码 | t_payment 残留 |
+| --- | --- | --- |
+| 无 finally | 1 | 200000 行 |
+| 有 finally | 1 | 0 |
+
+残留检测：手工塞 500 行 `RF-QP-LEFTOUT-`，脚本第一行打印
+"注意：清掉了上次留下的 500 行造数（上一次没跑完？）"，随后 13/13。
+
+### 这条在本机验不了
+
+`SIGTERM` → `KeyboardInterrupt` 无法在这个执行环境里验证：`kill` 送不进子进程。
+`kill -TERM` 一个 `sleep 20`，耗时仍是 20 秒；从 Python 里 `Popen.send_signal(SIGTERM)`
+也观察不到 handler 触发。代码语义正确（PEP 475），但本地没有证据，不能宣称验证过。
+
+**同类脚本（`verify-pay-query.py`、`verify-zombie-cleanup.py` 等）也都有造数，
+清理时机同样只有显式调用点。** 本轮只改了大头这一个，其余留待需要时再逐个核对。
