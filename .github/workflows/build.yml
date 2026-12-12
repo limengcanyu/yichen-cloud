@@ -196,6 +196,11 @@ jobs:
 
       # 死信链路失效是静默的：DeadLetterPublishingRecoverer 默认后缀是 -dlt 不是 .DLT，
       # 写错时消息进了另一个 topic，replay-dlt.sh 读 .DLT 读到空还会正常退出。
+      # 关单只改订单表、不碰支付表，就会留下"订单已取消、支付单还 WAIT_PAY"的僵尸单：
+      # 主动查单的队列头部被它们占死，真正丢了回调的单永远扫不到。这一步验关单和支付单是同步的。
+      - name: 关单与支付单同步（不留僵尸单 / 钱收了不许关）
+        run: python3 scripts/verify-close-sync.py
+
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
         run: python3 scripts/verify-dlt.py
 

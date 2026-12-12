@@ -1767,3 +1767,69 @@ payment 刚重建时网关健康，但 order 侧 Feign 熔断还没恢复，第�
 
 订单超时关单时只改订单状态，没有同步关支付单。这些记录不影响正确性（时间窗外，不再被查），
 但会污染统计口径。彻底的修法是关单时跨服务调 payment 的关闭接口——留给下一轮。
+
+## 关单与支付单同步
+
+超时关单和用户取消都只改订单表。支付表不动，就留下"订单 CANCELLED、支付单 WAIT_PAY"的
+僵尸单——它们是主动查单队列里的死重，而且每天都在新增（实测库里积到 1786 条）。
+
+### 手跑
+
+```bash
+python3 scripts/verify-close-sync.py     # 约 130 秒
+```
+
+三个场景一起造，只等一轮关单任务：
+
+| 场景 | 造法 | 期望 |
+| --- | --- | --- |
+| 超时未付 | 下单 → 订单 `create_time` 前移 16 分钟 | 订单 CANCELLED、支付单 CLOSED |
+| 超时但渠道已收款 | 下单 → `confirmPaid` → 订单时间前移 | 订单 PAID、支付单 PAID、**无退款单** |
+| 主动取消 | 下单 → `POST /orders/{no}/cancel` | 订单 CANCELLED、支付单 CLOSED |
+
+外加两项守门断言：僵尸单计数前后不变、库存与订单状态对得上（已付那单净扣 1，其余净 0）。
+
+### close 接口的顺序为什么是"先问渠道再改库"
+
+| 渠道 | 支付单 | 动作 | 返回 |
+| --- | --- | --- | --- |
+| 已收款 | 任意 | `applyChannelPaid` 补成 PAID | `status=PAID` |
+| 无此交易 | WAIT_PAY | 条件更新 → CLOSED | `closed=true` |
+| 查询失败 | WAIT_PAY | 抛 503 | 让关单任务跳过 |
+
+只查库是不够的：库里 WAIT_PAY 不代表渠道没收到钱，回调可能正在路上。只关库不关渠道，
+用户还能在收银台付第二笔。
+
+### 两侧顺序相反，是有意的
+
+| | 超时关单任务 | 用户主动取消 |
+| --- | --- | --- |
+| 顺序 | close → markCancelled | markCancelled → close |
+| 为什么 | 批量任务可重试，关闭是关单的前置条件 | 用户点了取消就得取消，不能被支付服务抖动卡住 |
+| close 失败 | 跳过这一单，下一轮再来 | 记 ERROR，取消照常生效；支付单还在查单窗口内，真付了会退款兜底 |
+
+### 负向验证
+
+去掉关单任务里的 close（直接 `markCancelled`），4 项红：
+
+```
+✗ D 超时未付：关单同时关支付单 — order=CANCELLED payment=WAIT_PAY
+✗ E 超时但渠道已收款：改为补付，不关单 — order=CANCELLED payment=WAIT_PAY 退款单=0
+✗ F 没有新增僵尸支付单 — 1785 → 1787，多了 2 条
+✗ G 库存与订单状态对得上 — 60 → 60 期望 59
+```
+
+E 是最重的一条：钱收了、单关了、退款单 0 条。
+
+### 历史僵尸怎么查
+
+```sql
+select o.status, count(*)
+  from yichen_payment.t_payment p
+  left join yichen_order.t_order o on p.order_no = o.order_no
+ where p.status = 'WAIT_PAY'
+ group by o.status;
+```
+
+`CANCELLED` 那一行就是僵尸数量。它们是存量的历史数据（本轮只保证不再新增），
+清理需要单独处理。

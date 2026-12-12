@@ -3,6 +3,81 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-12（第五十一轮）：关单不关支付单，等于在给主动查单倒垃圾
+
+上一轮把主动查单改成"倒序 + 30 分钟时间窗"，新单终于能排到队头了。但那只是把僵尸单挡在
+窗口外——库里那 1784 条"订单 CANCELLED、支付单还 WAIT_PAY"的记录一条没少，而且每天都在涨。
+
+顺着问了一句：这些僵尸是谁造的？
+
+超时关单只做三件事：改订单状态、回补库存、发日志。**它从头到尾没碰过支付表**。
+用户主动取消也一样。所以只要有过一次关单，就稳定产出一条僵尸单。
+
+这就解释了一个怪现象：上一轮无论怎么调，`扫描=50 补单=0` 里的"50"永远是同一批单。
+它们不是历史遗留，是每天都在新生的。
+
+**修法：关单前先把支付单关死。**
+
+`payment` 侧新增 `POST /internal/payments/by-order/{orderNo}/close`，内部顺序是
+**先问渠道、再看库**：
+
+| 渠道怎么说 | 支付单当前 | 动作 | 返回 |
+| --- | --- | --- | --- |
+| 已收款 | 任意 | 走 `applyChannelPaid` 补成 PAID | `status=PAID` |
+| 查不到 | WAIT_PAY | 条件更新 WAIT_PAY → CLOSED | `closed=true` |
+| 查询报错 | WAIT_PAY | 抛 503 | — |
+
+`order` 侧关单流程变成：**close → 看返回 → 才 `markCancelled`**。
+
+- 返回 `CLOSED`：支付单关死了，放心关订单；
+- 返回 `PAID`：钱收了，`markPaid` 补付，不关；
+- 返回 `null` 且有支付单号：payment 不可用，跳过这一轮（宁可晚关）；
+- 返回 `WAIT_PAY`：条件更新 0 行，被并发改了，跳过。
+
+为什么不在关单前"查一下状态"就算完：查和关之间有段空窗，用户正好在那一刻付款，
+回调进来时订单已经被关了，只能退款。现在一次调用内部先问渠道再改库，空窗被压在服务端
+一个方法里；渠道说收了钱就直接改补付，根本走不到关单。
+
+用户主动取消是相反的顺序：**先取消、再 best-effort 关支付单**。取消是用户的即时操作，
+不能因为支付服务抖一下就取消不了；万一没关掉，支付单还落在主动查单的 30 分钟窗口里，
+用户真付了钱会被退款兜底。两边顺序不同是有意的，代码注释里写清了。
+
+**验证**（`scripts/verify-close-sync.py`，7 项，约 130 秒）：
+
+三个场景一起造、只等一轮关单任务：真没付款 / 渠道收了钱但回调没来 / 用户主动取消。
+
+```
+[PASS] C 主动取消后支付单同步关闭 — order=CANCELLED payment=CLOSED
+[PASS] D 超时未付：关单同时关支付单 — order=CANCELLED payment=CLOSED
+[PASS] E 超时但渠道已收款：改为补付，不关单 — order=PAID payment=PAID 无退款单
+[PASS] F 没有新增僵尸支付单 — 1786 → 1786
+[PASS] G 库存与订单状态对得上 — 60 → 59（已付那单扣减）
+```
+
+**负向验证**（把关单里的 close 去掉、直接 `markCancelled`）：4 项红。
+
+```
+✗ D 超时未付：关单同时关支付单 — order=CANCELLED payment=WAIT_PAY
+✗ E 超时但渠道已收款：改为补付，不关单 — order=CANCELLED payment=WAIT_PAY 退款单=0
+✗ F 没有新增僵尸支付单 — 1785 → 1787，多了 2 条
+✗ G 库存与订单状态对得上 — 60 → 60 期望 59
+```
+
+E 那一行是这轮最值得看的一行：**钱收了、单关了、退款单 0 条**。不是"系统慢"，是那笔钱
+在系统里没有任何痕迹了——支付单停在 WAIT_PAY，没人查它，也没人退。
+
+动到的文件：
+`yichen-api/.../dto/PaymentCloseResult.java`（新）、`.../client/PaymentClient.java` + 降级类（加 `closeByOrderNo`）、
+`payment/controller/InternalPaymentController.java`、`payment/service/PaymentService.java`（`closeForOrder`，构造器加 `ChannelQueryGateway`）、
+`payment/service/PaymentPersistService.java`（`markClosedIfWaiting`）、
+`order/job/OrderTimeoutCloseJob.java`（close 替代 query）、`order/service/OrderService.java`（取消后 best-effort close）、
+`PaymentCloseTest`（新，8 个）、`OrderTimeoutCloseJobTest`（+2）、`scripts/verify-close-sync.py`。
+
+**没做的**：库里那 1786 条历史僵尸还在，它们的时间戳早已超出查询窗口，不会再被扫，但也
+一条没清。清它们要么写一次性 SQL（`update t_payment set status='CLOSED' where ...`），
+要么加个跨服务的清理任务——前者快但没留流水，后者规范但要再引一个 Feign 调用，
+留到下一轮按"存量数据修复"单独做。
+
 ## 2026-12-12（第五十轮）：回调丢了，主动查单也救不回来——因为它永远排在队尾
 
 上一轮清完孤儿流水，这轮想验"支付回调丢失"这条最贵的链路：用户在渠道付了钱，回调没送到，
