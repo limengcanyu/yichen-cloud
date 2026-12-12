@@ -73,6 +73,7 @@ yichen-cloud
 │   ├── verify-cache.py            # 库存缓存：扣减/回补失效、并发一致性、击穿、穿透、订单自清理
 │   ├── verify-close-throughput.py # 关单吞吐：积压 N 单必须一轮清完，不能每轮只关 50 个
 │   ├── verify-redis-down.py       # Redis 停机：查询降级查库、下单 503 不重复扣款
+│   ├── verify-oversell.py         # 并发抢购：不超卖 + 流水与订单数对齐
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -288,6 +289,7 @@ python3 scripts/verify-grafana.py                            # Grafana 看板：
 python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性 + 自清理（50 秒）
 python3 scripts/verify-close-throughput.py                   # 关单吞吐：200 单积压必须一轮清完（90 秒）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（55 秒，会停 redis）
+python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见
