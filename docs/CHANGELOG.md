@@ -3,6 +3,73 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-12（第五十七轮）：主动查单在扫穿全表
+
+上一轮把 `t_refund` 的索引查清楚后留了个尾巴：`t_payment.findStaleWaiting` 用的
+`idx_status_create` 提供不了 `order by id` 的顺序，多半也在 filesort。这轮验了。
+
+### 猜错了：不是 filesort，是扫穿全表
+
+造 20 万支付单（2 万落在最近 60 分钟），窗口内约 2900 笔。实际情况：
+
+```sql
+where status in ('WAIT_PAY','CLOSED') and create_time between ...
+order by id desc limit 50
+```
+
+`EXPLAIN` 显示 `key=PRIMARY, rows=100899, Extra=Using where; Backward index scan`——
+优化器压根没用 `idx_status_create`，它觉得主键倒序扫更快。**实测 404ms**。
+
+为什么估错：它按 `filtered` 估算"扫 141 行就够 50 条"，但满足条件的行集中在时间窗口里，
+倒序按 id 扫时它们散布在 20 万行各处，实际要扫 10 万行才凑够 50 条。
+
+### 三种改法实测
+
+| 改法 | 计划 | 耗时 |
+| --- | --- | --- |
+| 现状 `order by id desc` | PRIMARY 反向扫，rows≈10 万 | **404 ms** |
+| `FORCE INDEX (idx_status_create)` + 原排序 | 索引 + filesort 2896 行 | 14 ms |
+| **`order by create_time desc, id desc`** | 自动选 idx_status_create，rows=2896 | **12.5 ms** |
+
+选第三种：不用改索引、不用 force hint（MyBatis-Plus 也没法在表名后插 `FORCE INDEX`），
+代价只是把排序键换成 `create_time desc, id desc`。雪花 id 与 create_time 同向，
+"从最新开始"的语义没变，id 作第二键保证同秒稳定。
+
+### 游标必须跟着排序键走
+
+排序改成 `(create_time desc, id desc)` 后，原来只带 `beforeId` 的游标就不成立了——
+跨秒边界时 `id < beforeId` 会跳过或重复同一秒里的单。改成双游标：
+
+```sql
+and (create_time < :t or (create_time = :t and id < :id))
+```
+
+`PaymentQueryJob` 记住末行的 `(create_time, id)` 一起传。顺带加了一条保护：
+末行没有 `create_time` 时直接停，否则游标永远停在原地——死循环。
+
+### 脚本扩到 13 项
+
+`scripts/verify-query-plan.py` 加了支付侧 5 项（I~M）：造 20 万行、断言走
+`idx_status_create`、`IGNORE INDEX` 后慢 5 倍以上、僵尸清理没有 filesort、清理。
+
+实测 13/13：J 显示 `rows_examined≈2896`（之前 100899），K 是 **60ms → 522ms（9 倍）**。
+
+负向：把脚本里的对方 SQL 换回 `order by id desc` → **J/K 红**，11/13。
+J 直接说"实际用了 PRIMARY，rows≈100969（主键倒序扫会在积压时扫穿全表）"。
+
+### 一次自己造成的假红
+
+第一次跑 `verify-pay-query.py` 有 1 项失败。不是代码问题——我手工造的 20 万支付单
+还留在库里，其中 2 万笔落在查单窗口内，把脚本的真实测试单挤到了 500 笔之后，
+那一轮的批次预算没轮到它。清掉造数、等一轮任务跑完，12/12。
+
+教训：**手工造的验证数据必须带走**，不然下一个脚本替你收尸。
+
+回归：`verify-pay-query.py` 12/12、`verify-zombie-cleanup.py` 10/10、
+`verify-close-sync.py` 7/7、`smoke.py` 26/26。单测 payment 76 → 77
+（新增"末行没有 create_time 不翻页"），总 204 → 205。
+
+
 ## 2026-12-12（第五十六轮）：那条每 60 秒跑一次的 SQL，其实在扫全表
 
 上一轮把退款重试改成按 `update_time` 捞单，这轮问一句：它走索引吗？

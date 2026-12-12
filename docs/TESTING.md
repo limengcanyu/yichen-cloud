@@ -2267,3 +2267,69 @@ CI 机器快慢差 3 倍很常见，写死"必须 < 20ms"要么假红要么放�
 - 加索引前先 `EXPLAIN`，别按直觉加复合索引。
 - 待查：`t_payment.findStaleWaiting`（`status IN (...) + create_time 范围 + order by id desc`）
   用的 `idx_status_create` 提供不了 id 顺序，多半同样 filesort，留到下一轮。
+
+## 主动查单的执行计划（scripts/verify-query-plan.py I~M，共 13 项）
+
+### 问题形态
+
+```sql
+where status in ('WAIT_PAY','CLOSED') and create_time between ...
+order by id desc limit 50
+```
+
+`EXPLAIN` 选的是 `PRIMARY` + `Backward index scan`，`rows_examined≈100899`，
+20 万行上 **404 ms**。优化器按 `filtered=0.14%` 估算"扫 141 行就够"，但满足条件的行
+集中在时间窗口里，倒序按 id 扫时分散在整张表，实际要扫 10 万行才凑够 50 条。
+
+### 三种方案
+
+| 方案 | 计划 | 耗时 |
+| --- | --- | --- |
+| `order by id desc`（原） | PRIMARY 反向扫，rows≈10 万 | 404 ms |
+| `FORCE INDEX + 原排序` | 索引 + filesort 2896 行 | 14 ms |
+| `order by create_time desc, id desc` | 自动选 idx_status_create | 12.5 ms |
+
+第三种最干净：不改索引、不加 hint，只是让排序键落在索引里。
+
+### 游标与排序键必须同构
+
+排序键改了，游标就得跟着改，否则跨秒边界会漏单或重复：
+
+```sql
+and (create_time < :before_create_time
+     or (create_time = :before_create_time and id < :before_id))
+```
+
+`PaymentQueryJob` 记住末行的 `(create_time, id)`。单测
+`should_not_page_when_last_row_lacks_create_time` 盯住"末行没有 create_time 就不翻页"，
+防的是游标原地打转的死循环。
+
+### I~M 断言
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| I | 造 20 万支付单 | 2 万落在最近 60 分钟 |
+| J | 走 idx_status_create | rows≈2896（原 100899） |
+| K | IGNORE INDEX 后慢 5 倍以上 | 60ms → 522ms（9 倍） |
+| L | 僵尸清理没有 filesort | PRIMARY，rows≈10 万 |
+| M | 清理 | 两表都无残留 |
+
+K 的阈值定 5 倍而不是 3 倍：负向（换回 `order by id`）时倍数是 2.7 倍，
+正向是 9~15 倍，5 倍两侧都留了余量。
+
+### 负向验证
+
+把脚本里的 PAY_QUERY 换回 `order by id desc`：
+
+**J/K 红**，11/13。J 的信息："实际用了 PRIMARY，rows≈100969（主键倒序扫会在积压时扫穿全表）"。
+
+注意：脚本里的 SQL 是代码的**手写副本**，改 `PaymentPersistService` 时要同步改脚本。
+这也是这类"验证执行计划"脚本的固有代价——它验的是 SQL 形状，不是 Java 代码。
+
+### 造数必须带走
+
+第一次跑 `verify-pay-query.py` 有 1 项失败，原因是手工造来测 EXPLAIN 的 20 万支付单
+还留在库里，2 万笔落在查单窗口内，把真实测试单挤到了 500 笔之后。
+脚本自己清理干净后 12/12。
+
+`verify-query-plan.py` 的 M 项就是盯这个：两表都必须 0 残留。
