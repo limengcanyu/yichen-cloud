@@ -201,6 +201,12 @@ jobs:
       - name: 关单与支付单同步（不留僵尸单 / 钱收了不许关）
         run: python3 scripts/verify-close-sync.py
 
+      # 关单同步只保证"以后不再造"：上一轮之前积下的存量单还在库里。清理不是一条 UPDATE，
+      # 而是逐条去问订单服务——订单 MISSING / CANCELLED 才关，在途单和已付单一律不动，
+      # 每条留一行流水。这一步验时间窗、不误伤、能收敛、重跑不重复记账。
+      - name: 存量僵尸支付单清理（逐条问订单 / 不误伤 / 能收敛）
+        run: python3 scripts/verify-zombie-cleanup.py
+
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
         run: python3 scripts/verify-dlt.py
 
