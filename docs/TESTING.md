@@ -1660,3 +1660,34 @@ select count(*) from yichen_inventory.t_inventory_log l
 ```
 
 只写 `l.type='DEDUCT' and o.id is null` 会把回补过的也算进去，数字永远是 7。
+
+### E 段为什么要改 create_time
+
+E 段验的是"订单真的存在时，它的 DEDUCT 流水不能被回补"。但刚下的单，流水是**刚刚**写的，
+对账的 5 分钟安全窗会把它挡在外面——扫都扫不到，就谈不上"不回补"，断言是空转。
+
+本地库里有 2256 条历史流水，`scanned` 永远非零，看不出问题；CI 是全新库，最早的流水才
+5.9 分钟，`scanned=0`，这一项直接红。
+
+所以 E 段先把流水的 `create_time` 挪到 10 分钟前，再清水位重扫：
+
+```sql
+update yichen_inventory.t_inventory_log
+   set create_time = now() - interval 10 minute
+ where order_no = '<刚下的单>' and product_id = 1001 and type = 'DEDUCT';
+```
+
+**教训**：验"时间窗"相关的逻辑时，测试数据的时间戳必须显式造，不能依赖"库里本来就有老数据"。
+
+### 读 CI 失败原因的正确端点
+
+```bash
+# 列表里的 output.annotations 永远是空的
+curl -s ".../commits/<sha>/check-runs"
+
+# 真正有数据的是这个
+curl -s ".../check-runs/<check_run_id>/annotations"
+```
+
+步骤日志（`actions/jobs/<job_id>/logs`、artifact zip）都要仓库 admin，公开仓库也一样拿不到。
+所以脚本里每一处失败都必须 `print("::error::...")`，否则 CI 红了等于没说话。
