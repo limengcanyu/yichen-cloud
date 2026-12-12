@@ -10,6 +10,7 @@ import static org.mockito.Mockito.when;
 import com.yichen.api.dto.PaymentCreateRequest;
 import com.yichen.api.dto.PaymentCreateResponse;
 import com.yichen.common.mq.publisher.DomainEventPublisher;
+import com.yichen.payment.channel.ChannelQueryGateway;
 import com.yichen.payment.entity.PaymentEntity;
 import java.math.BigDecimal;
 import org.junit.jupiter.api.Test;
@@ -21,7 +22,9 @@ import org.springframework.dao.DuplicateKeyException;
 class PaymentServiceTest {
 
     private final PaymentPersistService persistService = mock(PaymentPersistService.class);
-    private final PaymentService paymentService = new PaymentService(persistService, mock(DomainEventPublisher.class));
+    private final ChannelQueryGateway channelQueryGateway = mock(ChannelQueryGateway.class);
+    private final PaymentService paymentService =
+            new PaymentService(persistService, mock(DomainEventPublisher.class), channelQueryGateway);
 
     @Test
     void should_return_existing_payment_after_conflict() {

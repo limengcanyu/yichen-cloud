@@ -14,6 +14,7 @@ import com.yichen.common.core.context.UserContext;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.common.mq.publisher.DomainEventPublisher;
+import com.yichen.payment.channel.ChannelQueryGateway;
 import com.yichen.payment.entity.PaymentEntity;
 import java.math.BigDecimal;
 import java.util.List;
@@ -28,8 +29,10 @@ import org.springframework.test.util.ReflectionTestUtils;
 class MockPayToggleTest {
 
     private final PaymentPersistService persistService = mock(PaymentPersistService.class);
+    private final ChannelQueryGateway channelQueryGateway = mock(ChannelQueryGateway.class);
     private final DomainEventPublisher eventPublisher = mock(DomainEventPublisher.class);
-    private final PaymentService paymentService = new PaymentService(persistService, eventPublisher);
+    private final PaymentService paymentService =
+            new PaymentService(persistService, eventPublisher, channelQueryGateway);
 
     @BeforeEach
     void setUp() {

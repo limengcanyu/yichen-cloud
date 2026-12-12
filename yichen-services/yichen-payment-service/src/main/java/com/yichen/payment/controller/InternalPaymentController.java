@@ -1,5 +1,6 @@
 package com.yichen.payment.controller;
 
+import com.yichen.api.dto.PaymentCloseResult;
 import com.yichen.api.dto.PaymentCreateRequest;
 import com.yichen.api.dto.PaymentCreateResponse;
 import com.yichen.api.dto.PaymentInfoDTO;
@@ -34,5 +35,11 @@ public class InternalPaymentController {
     @GetMapping("/by-order/{orderNo}")
     public Result<PaymentInfoDTO> getByOrderNo(@PathVariable("orderNo") String orderNo) {
         return Result.ok(paymentService.getInfoByOrderNo(orderNo));
+    }
+
+    /** 供订单服务超时关单：先问渠道，确认没收到钱才把支付单关死 */
+    @PostMapping("/by-order/{orderNo}/close")
+    public Result<PaymentCloseResult> closeByOrderNo(@PathVariable("orderNo") String orderNo) {
+        return Result.ok(paymentService.closeForOrder(orderNo));
     }
 }

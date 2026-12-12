@@ -1,5 +1,6 @@
 package com.yichen.payment.service;
 
+import com.yichen.api.dto.PaymentCloseResult;
 import com.yichen.api.dto.PaymentCreateRequest;
 import com.yichen.api.dto.PaymentCreateResponse;
 import com.yichen.api.dto.PaymentInfoDTO;
@@ -11,12 +12,15 @@ import com.yichen.common.mq.event.EventEnvelope;
 import com.yichen.common.mq.event.KafkaTopics;
 import com.yichen.common.mq.publisher.DomainEventPublisher;
 import com.yichen.payment.callback.PaymentCallbackAck;
+import com.yichen.payment.channel.ChannelQueryGateway;
+import com.yichen.payment.channel.ChannelTradeResult;
 import com.yichen.payment.dto.PaymentResponse;
 import com.yichen.payment.entity.PaymentEntity;
 import jakarta.annotation.PostConstruct;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.locks.LockSupport;
 import org.slf4j.Logger;
@@ -38,12 +42,17 @@ public class PaymentService {
     private static final Logger log = LoggerFactory.getLogger(PaymentService.class);
     private static final String STATUS_WAIT_PAY = "WAIT_PAY";
     private static final String STATUS_PAID = "PAID";
+    private static final String STATUS_CLOSED = "CLOSED";
     private static final String CHANNEL_MANUAL = "MOCK_MANUAL";
+    /** 关单时查渠道发现已收款，用这个渠道名落库，和回调补付区分开 */
+    private static final String CHANNEL_QUERY = "MOCK_QUERY";
+
     private static final int CREATE_MAX_ATTEMPTS = 3;
     private static final long CREATE_RETRY_PAUSE_MS = 50L;
 
     private final PaymentPersistService persistService;
     private final DomainEventPublisher eventPublisher;
+    private final ChannelQueryGateway channelQueryGateway;
 
     /**
      * 模拟支付开关。默认开启是为了本地一键跑通，生产必须置 false：
@@ -52,9 +61,13 @@ public class PaymentService {
     @Value("${yichen.payment.mock-pay-enabled:true}")
     private boolean mockPayEnabled = true;
 
-    public PaymentService(PaymentPersistService persistService, DomainEventPublisher eventPublisher) {
+    public PaymentService(
+            PaymentPersistService persistService,
+            DomainEventPublisher eventPublisher,
+            ChannelQueryGateway channelQueryGateway) {
         this.persistService = persistService;
         this.eventPublisher = eventPublisher;
+        this.channelQueryGateway = channelQueryGateway;
     }
 
     /**
@@ -179,6 +192,62 @@ public class PaymentService {
                 payment.getPayTime() == null
                         ? null
                         : payment.getPayTime().atZone(ZoneId.systemDefault()).toInstant());
+    }
+
+    /**
+     * 关单前关闭支付单：一次调用同时回答"能不能关"和"把支付单关掉"。
+     *
+     * <p>顺序是<b>先问渠道、后改库</b>。只查库不行：库里 WAIT_PAY 不代表渠道没收到钱，
+     * 回调可能正在路上。渠道说收了钱就补成 PAID 返回给调用方，让它改去补付；
+     * 渠道说没收到，才把支付单条件更新成 CLOSED——此后任何回调打进来都会被
+     * {@link #applyChannelPaid} 判成状态非法，不会出现"订单关了、支付单还开着"。
+     *
+     * <p>渠道查询本身失败（网络、对方 5xx）时抛 {@code SERVICE_UNAVAILABLE}：
+     * 关单任务会跳过这一单等下一轮。宁可晚关，也不能在状态不明时关掉一笔可能已付款的单。
+     *
+     * <p>幂等：已 PAID / 已 CLOSED 直接返回当前状态，重复调用不会改变任何东西。
+     */
+    public PaymentCloseResult closeForOrder(String orderNo) {
+        PaymentEntity payment = persistService.findByOrderNo(orderNo);
+        if (payment == null) {
+            return null;
+        }
+        if (!STATUS_WAIT_PAY.equals(payment.getStatus())) {
+            return toCloseResult(payment, false);
+        }
+        Optional<ChannelTradeResult> trade = queryChannel(payment.getPaymentNo());
+        if (trade.isPresent() && trade.get().paid()) {
+            // 钱已经到渠道了：不关单，走补付。金额不符时 applyChannelPaid 会抛，交给关单任务跳过
+            applyChannelPaid(
+                    CHANNEL_QUERY,
+                    payment.getPaymentNo(),
+                    trade.get().tradeNo(),
+                    trade.get().amount());
+            log.warn("关单前查渠道发现已收款，改为补付 orderNo={} paymentNo={}", orderNo, payment.getPaymentNo());
+            return toCloseResult(persistService.requireByPaymentNo(payment.getPaymentNo()), false);
+        }
+        boolean closed = persistService.markClosedIfWaiting(payment.getPaymentNo());
+        if (closed) {
+            log.info("超时关单前关闭支付单 paymentNo={} orderNo={}", payment.getPaymentNo(), orderNo);
+            return new PaymentCloseResult(
+                    payment.getPaymentNo(), payment.getOrderNo(), payment.getAmount(), STATUS_CLOSED, true);
+        }
+        // 0 行说明状态被并发改掉了：回查真实状态，绝不假设
+        return toCloseResult(persistService.requireByPaymentNo(payment.getPaymentNo()), false);
+    }
+
+    private Optional<ChannelTradeResult> queryChannel(String paymentNo) {
+        try {
+            return channelQueryGateway.queryPaid(paymentNo);
+        } catch (RuntimeException ex) {
+            log.error("关单前查渠道失败 paymentNo={}", paymentNo, ex);
+            throw new BizException(ErrorCode.SERVICE_UNAVAILABLE, "渠道查单失败，无法确认支付状态");
+        }
+    }
+
+    private PaymentCloseResult toCloseResult(PaymentEntity payment, boolean closed) {
+        return new PaymentCloseResult(
+                payment.getPaymentNo(), payment.getOrderNo(), payment.getAmount(), payment.getStatus(), closed);
     }
 
     /**

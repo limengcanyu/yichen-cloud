@@ -20,6 +20,7 @@ public class PaymentPersistService {
 
     private static final String STATUS_WAIT_PAY = "WAIT_PAY";
     private static final String STATUS_PAID = "PAID";
+    private static final String STATUS_CLOSED = "CLOSED";
 
     private final PaymentMapper paymentMapper;
 
@@ -58,6 +59,24 @@ public class PaymentPersistService {
                         .set(PaymentEntity::getPayTime, payTime)
                         .set(PaymentEntity::getChannel, channel)
                         .set(PaymentEntity::getChannelTradeNo, channelTradeNo));
+        return rows > 0;
+    }
+
+    /**
+     * 关单前把支付单关死：只有 WAIT_PAY 能推进到 CLOSED。
+     *
+     * <p>和 {@link #markPaidIfWaiting} 用同一套条件更新：谁先到谁赢。回调先到 → 这里是 0 行，
+     * 调用方回查状态看到 PAID 就不关单；这里先到 → 回调打进来会被
+     * {@code PaymentService#applyChannelPaid} 判成状态非法，钱只能走退款。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean markClosedIfWaiting(String paymentNo) {
+        int rows = paymentMapper.update(
+                null,
+                new LambdaUpdateWrapper<PaymentEntity>()
+                        .eq(PaymentEntity::getPaymentNo, paymentNo)
+                        .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
+                        .set(PaymentEntity::getStatus, STATUS_CLOSED));
         return rows > 0;
     }
 

@@ -1,5 +1,6 @@
 package com.yichen.api.client;
 
+import com.yichen.api.dto.PaymentCloseResult;
 import com.yichen.api.dto.PaymentCreateRequest;
 import com.yichen.api.dto.PaymentCreateResponse;
 import com.yichen.api.dto.PaymentInfoDTO;
@@ -37,6 +38,16 @@ public class PaymentClientFallbackFactory implements FallbackFactory<PaymentClie
                 }
                 // 对账是后台任务，查不到就当"这轮跳过"，不要因为下游抖动把对账线程打崩
                 log.warn("对账查询支付单失败 orderNo={}", orderNo, cause);
+                return Result.ok(null);
+            }
+
+            @Override
+            public Result<PaymentCloseResult> closeByOrderNo(String orderNo) {
+                if (bizException != null) {
+                    throw bizException;
+                }
+                // 关单是后台任务：关不掉这一轮就先不关，宁可晚关也不能把已付款的单关掉
+                log.warn("关闭支付单失败，本轮跳过该订单 orderNo={}", orderNo, cause);
                 return Result.ok(null);
             }
         };
