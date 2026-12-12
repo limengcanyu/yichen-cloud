@@ -2141,3 +2141,70 @@ C 项：等了 8.1 秒
 
 D 的容错是有边界的：500 说明服务端还在用坏连接抛别的异常，可以等；200 说明幂等
 真没守住，必须红。这条边界不能放宽，否则"降级"能验成"业务照跑"。
+
+## 退款重试不饿死（scripts/verify-refund-retry-fairness.py，7 项）
+
+### 问题形态
+
+```sql
+where status in ('REQUIRED','REFUNDING') and attempts < 3
+order by id asc limit 50
+```
+
+id 是雪花号，永不变。队头那 50 笔一旦长期失败，每轮都会被重新选中，后面的单
+一次也轮不到。这类 bug 不会报错、不会告警，只会表现为"有些退款单放了几天没动静"。
+
+### 对照数据必须反向排
+
+要验证"排序键换了"，构造的数据必须让两种排序选出**不同的行**：
+
+| 单号 | id | update_time |
+| --- | --- | --- |
+| `RF-FAIR-ORD-00` | 最小 | 141 分钟前（较新） |
+| `RF-FAIR-ORD-59` | 最大 | 200 分钟前（最老） |
+
+- 旧逻辑 `order by id asc` → 取 `ORD-00 ~ ORD-49`
+- 新逻辑 `order by update_time asc` → 取 `ORD-10 ~ ORD-59`
+
+如果 id 和 update_time 同向排，两种逻辑选出的 50 笔完全一样，脚本必然假绿。
+第一版就是这么写的，跑出来 C/D 红，改了两行数据排列才真正有区分度。
+
+### 7 项断言
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| A | 重试接口就绪 | scanned=0 |
+| B | 60 笔可选单入库 | REFUNDING=60 |
+| C | 一轮取最老的 50 笔 | scanned=50，恰好 ORD-10~59 |
+| D | 最新的 10 笔原封不动 | 仍是 ORD-00~09 |
+| E | min-gap 拦住刚更新的单 | scanned=0 |
+| F | update_time 挪旧后立刻处理 | scanned=3 done=3 |
+| G | 清理干净 | 0 条残留 |
+
+E 项在跑之前要先把上一段剩下的 10 笔删掉，否则 scanned 会是 10（那一轮把老单做完了），
+断言 `scanned == 0` 就不成立——这是脚本自身的数据隔离，不是被测代码的问题。
+
+### 负向验证
+
+把 `orderByAsc(updateTime)` 换回 `orderByAsc(id)`，重建 payment：
+
+**C/D 红**，5/7。C 的失败信息："scanned=50 已退款 50 笔，其中 ORD-00/01/02…
+（期望恰好是 ORD-10~59）"——一眼能看出是按 id 而不是按时间。
+
+### 手动触发接口
+
+`POST /internal/refunds/retry/run`（`X-Internal-Key`），返回
+`{"scanned":50,"done":50,"skipped":0}`。定时任务和它共用 `RefundRetryRunner.runOnce()`。
+
+注意这个接口要**直连 payment 服务（8205）**，走网关 8088 会被 JWT 过滤器挡成 401——
+`/internal/**` 在网关后面还要过人脸那层，验证脚本没必要牵进去。
+
+### 单测（5 个，`RefundRetryRunnerTest`）
+
+- `skipsWhenNothingPending`：空列表不调渠道。
+- `retriesEveryPendingRefund`：3 笔全做，`Summary(3,3,0)`。
+- `continuesBatchWhenOneRefundFails`：单笔抛异常不中断，`done=1`。
+- `passesMinGapToQuery`：`min-gap` 一路传到查询——传错了排序再对也会反复重试同一批。
+- `stopsWhenBudgetAlreadyExhausted`：预算为负时一笔都不打渠道，`skipped=3`。
+
+排序本身不在单测里断（那是 SQL 行为），交给上面这个实跑脚本。payment 74 → 76。

@@ -3,6 +3,69 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-12（第五十五轮）：退款重试里，最老的单永远轮不到
+
+上一轮末尾记了一笔"`findRetryable` 还是 `orderByAsc(id) + limit 50`"，这轮补上。
+
+### 为什么 id 当排序键是错的
+
+```sql
+where status in ('REQUIRED','REFUNDING') and attempts < 3
+order by id asc limit 50
+```
+
+id 是雪花号，**永不变**。所以只要队头那批单长期失败（渠道持续拒绝，或者每轮预算
+只够做前几笔），它们每一轮都会被重新选出来，后面的单一次都轮不到。
+这和第五十轮的支付查单、第四十九轮的库存对账是同一个病，只是换了个表。
+
+### 修法：换个会变的排序键
+
+`update_time` 每次状态变化都会刷新（表上是 `ON UPDATE CURRENT_TIMESTAMP`，
+连"抢执行租约"都会刷新），所以一张单失败一次就自动排到队尾——天然轮转：
+
+```sql
+order by update_time asc, id asc limit 50
+```
+
+再配 `min-gap-seconds`（默认 30）：刚动过的单先跳过，避免同一笔在相邻两轮里被反复选中、
+等于没轮到别人。id 只作同秒兜底，保证顺序稳定。
+
+顺带把重试逻辑从 `RefundRetryJob` 抽到 `RefundRetryRunner`：定时任务带
+`@ConditionalOnProperty`，关掉之后运维还想手工跑一轮，两处各写一份逻辑早晚跑偏。
+现在 job 只剩 `@Scheduled`，手工触发走同一个 runner。
+
+新接口 `POST /internal/refunds/retry/run` 返回 `{scanned, done, skipped}`——
+排障时"再跑一次看看"终于能做，验证脚本也有了确定的触发点（否则只能干等 60 秒）。
+
+### 实跑 7/7
+
+造 60 笔可选单，**故意让 id 与 update_time 反着排**：i=0 的 id 最小但只是 141 分钟前，
+i=59 的 id 最大却最老（200 分钟前）。两种排序会选出完全不同的 50 笔，脚本才分得清。
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| A | 重试接口就绪 | scanned=0 |
+| B | 造 60 笔可选单 | REFUNDING=60 |
+| C | 一轮取 update_time 最老的 50 笔 | scanned=50，恰好 ORD-10~59 |
+| D | update_time 最新的 10 笔原封不动 | 仍是 ORD-00~09 |
+| E | 刚更新过的单被 min-gap 拦住 | scanned=0 |
+| F | update_time 挪旧后立刻被处理 | scanned=3 done=3 |
+| G | 测试数据已清理 | 无残留 |
+
+负向（把 `orderByAsc(updateTime)` 换回 `orderByAsc(id)`）：**C/D 红**，5/7。
+失败信息直接指出问题——"已退款 50 笔，其中 ORD-00~01…（期望恰好是 ORD-10~59）"，
+即按 id 序号先做完了最新那批，最老的 50 笔留在队尾。
+
+### 第一次跑就红了一次，是脚本自己错
+
+第一版我把 id 和 update_time 排成同向（i 越大越新），结果新旧两种排序选出同一批，
+C/D 看着"红"其实是期望写错了。改成反向排列后才真正区分开——这也说明
+**对照数据的排列方式本身就是测试的一部分**，排错了等于没测。
+
+回归：`verify-refund.py` 6 组、`verify-refund-timeout.py` 10/10、
+`verify-payment-feign-timeout.py` 8/8、`smoke.py` 26/26。单测 payment 74 → 76
+（新增 `RefundRetryRunnerTest` 5 个，删掉旧的 `RefundRetryJobTest` 3 个），总 202 → 204。
+
 ## 2026-12-12（第五十四轮）：退款超时之后，我们不知道钱退没退
 
 上一轮把 payment 调下游的超时补齐了。这轮轮到退款本身——`RefundService.execute` 里

@@ -81,6 +81,7 @@ yichen-cloud
 │   ├── verify-zombie-cleanup.py   # 存量僵尸单清理：逐条问订单、留流水、能收敛
 │   ├── verify-payment-feign-timeout.py # 调下游的纪律：超时 / 预算 / 熔断 / 调度线程分开
 │   ├── verify-refund-timeout.py   # 退款渠道超时：判成结果未知、退出重试、人工收尾
+│   ├── verify-refund-retry-fairness.py # 退款重试不饿死：选单按 update_time 轮转
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -96,7 +97,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 202 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 204 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -304,6 +305,7 @@ python3 scripts/verify-close-sync.py                         # 关单与支付�
 python3 scripts/verify-zombie-cleanup.py                     # 存量僵尸单清理：时间窗 / 不误伤 / 收敛 / 留痕（约 90 秒）
 python3 scripts/verify-payment-feign-timeout.py              # payment 调 order：超时 / 预算 / 熔断 / 调度线程（约 120 秒）
 python3 scripts/verify-refund-timeout.py                     # 退款渠道超时：结果未知 / 退出重试 / 人工收尾（约 60 秒）
+python3 scripts/verify-refund-retry-fairness.py              # 退款重试不饿死：老单优先、刚失败的排后面（约 20 秒）
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见
