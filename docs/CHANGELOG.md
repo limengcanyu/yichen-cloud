@@ -3,6 +3,61 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-12（第四十九轮）：对账任务做出来，才发现它清不掉自己该清的东西
+
+第四十八轮收尾时库里躺着 7 条孤儿流水（有 DEDUCT、没订单），说好这轮做对账任务清掉。
+
+设计不算复杂：order 加 `GET /internal/orders/{orderNo}/exists`，inventory 每 10 分钟扫一遍
+DEDUCT 流水，订单确实不存在就回补并把 RECONCILE 流水记上。三条安全线——只碰 5 分钟前的
+流水、查询失败返回 null 必须跳过、回补靠唯一索引幂等。
+
+代码写完，编译通过，重建镜像，手动打接口。返回 `scanned=500, reconciled=5`。
+
+**5 条。库里是 7 条。**
+
+剩下两条是 11 号和 12 号的真实订单号，`t_order` 里确实没有。查了一下它们在流水中的位置：
+
+```
+DEDUCT 总条数          2256
+OD20261211180702210001 的排名    1255
+OD20261212091526910661 的排名    2251
+```
+
+一轮 `MAX_BATCHES_PER_RUN=10` × `BATCH_SIZE=50` = 500 条，按 id 升序从最小的开始扫。
+流水表只增不减，所以每一轮扫到的都是**同一批最早的 500 条正常流水**，排在 1255 和 2251
+位的孤儿永远轮不到。任务跑一年也清不掉——不光清不掉，还每轮白打 500 次 Feign。
+
+**修法**：把扫描水位持久化到 Redis（`yichen:inventory:reconcile:cursor`，7 天 TTL），
+下一轮从上轮结束处继续。三条细则：
+
+- 水位只推进到**连续成功前缀**的最后一个 id。中间一旦出现"订单服务查不到"，后面的流水
+  即便处理成功也不能越过去，否则那条失败的下轮再也没有机会。
+- 超过 6 小时还查不到的流水允许放弃并推进（订单服务长期不可用），避免水位被一条坏数据
+  永久卡死。
+- `MAX_BATCHES_PER_RUN` 从 10 提到 400，首次全量扫描一轮就能把历史 2256 条走完。
+
+改完重跑：第一轮 `scanned=2251, reconciled=2`（正好那两条），第二轮 `scanned=0`。
+库存 60 → 67，RECONCILE 流水 7 条，真实孤儿 0。
+
+**新增脚本** `scripts/verify-reconcile.py`（11 项）：造一条孤儿流水 → 对账清掉 → 库存和
+流水双向对齐 → 重复触发不加钱 → 拿一笔真订单验证它的流水不被回补。
+
+**负向验证**：把"查询失败"分支改成也推进水位（`handled = false` → `handled = true`），
+`InventoryReconcileJobTest` 立刻红 2 个——`should_skip_and_hold_cursor_when_order_service_unknown`
+和 `should_advance_cursor_only_to_last_continuous_success`。
+
+动到的文件：
+`yichen-api/.../client/OrderInternalClient.java`、
+`.../client/OrderInternalClientFallbackFactory.java`（降级返回 `Result.ok(null)` 不是 false）、
+`yichen-order-service/.../controller/InternalOrderController.java`、
+`.../service/OrderService.java`、`.../service/OrderPersistService.java`、
+`yichen-inventory-service/.../service/InventoryService.java`（`reconcileOrphan` +
+`findOrphanDeductCandidates`）、`.../job/InventoryReconcileJob.java`、
+`.../dto/ReconcileResult.java`、`.../controller/InternalInventoryController.java`、
+`.../pom.xml`、`InventoryServiceApplication.java`、
+`.../test/.../job/InventoryReconcileJobTest.java`（9 个）、
+`scripts/verify-reconcile.py`、`.github/workflows/build.yml`。
+
 ## 2026-12-12（第四十八轮）：超时不等于失败——库里已经躺着 7 条孤儿流水
 
 order 的 Feign 配了 `read-timeout: 5000`，看着挺规范。这轮想验的是：**下游真的卡住时，

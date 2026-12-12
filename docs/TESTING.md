@@ -1582,3 +1582,81 @@ Feign read-timeout 5s  <  inventory innodb_lock_wait_timeout 50s  ✘ 会产出�
 ```
 
 以后加新的跨服务调用，都要检查这两层的超时是不是这个方向。
+
+## 库存对账：孤儿流水的清理与误伤边界
+
+第四十八轮验证了"下游卡住会留下孤儿流水"，第四十九轮做兜底任务把孤儿清掉。
+难点不在回补，在**怎么确认它真的是孤儿**。
+
+### 手跑
+
+```bash
+python3 scripts/verify-reconcile.py
+```
+
+脚本自己造孤儿（直接往 `t_inventory_log` 写一条 `type='DEDUCT'`、`create_time` 十分钟前、
+订单号不存在的记录），然后打 `POST /internal/inventory/reconcile`。11 项断言：
+
+| 段 | 验证什么 |
+| --- | --- |
+| A | inventory 健康检查 + 记基线（库存、RECONCILE 条数、真实孤儿数） |
+| B | 孤儿流水确实落库，`real_orphan` 加一 |
+| C | 对账后孤儿清零、库存 +1、RECONCILE 流水 +1 |
+| D | 再触发一次：库存和流水都不动，`scanned=0`（水位生效） |
+| E | 下一笔真订单，清水位重扫：它的 DEDUCT 流水被扫到但**不回补** |
+| F | 取消订单、删掉造的数据、清水位 |
+
+### 为什么必须持久化扫描水位
+
+第一版按 id 升序、每轮固定扫 10 批 × 50 条。实跑撞上的事实：
+
+```
+DEDUCT 总条数                        2256
+孤儿 OD20261211180702210001 排名      1255
+孤儿 OD20261212091526910661 排名      2251
+```
+
+一轮只扫 500 条，而流水表只增不减，**每轮扫到的永远是同一批最早的 500 条正常流水**。
+孤儿在 1255 和 2251 位，永远轮不到。任务跑一年也清不掉，还每轮白打 500 次 Feign。
+
+所以水位存在 Redis，key `yichen:inventory:reconcile:cursor`。排查时可以直接看：
+
+```bash
+docker compose -f deploy/docker-compose.yml exec -T redis redis-cli get yichen:inventory:reconcile:cursor
+```
+
+想让它从头扫一遍就 `del` 这个 key。
+
+### 水位只能推进到"连续成功"的位置
+
+如果一条流水查订单时返回 null（order 服务不可用），水位必须停在它前面。否则这条流水被
+永久跳过，库存永久少这么多。
+
+但也不能无限停——订单服务长期挂掉时水位会卡死。所以超过 6 小时仍查不到的流水记 WARN、
+放弃、推进。
+
+负向验证：把 `skipped++` 后面那行 `handled = false` 改成 `handled = true`，单测立刻红两个
+（`should_skip_and_hold_cursor_when_order_service_unknown`、
+`should_advance_cursor_only_to_last_continuous_success`），并带 `::error::` 落在 CI 日志里。
+
+### 回补为什么不会加两次
+
+`t_inventory_log` 上有 `uk_order_product_type (order_no, product_id, type)`。
+RECONCILE 流水的插入靠这个唯一索引兜底，重复跑只会拿到"已存在"，`reconcileOrphan` 返回
+false，计数器不加。脚本 D 段就是在验这个。
+
+### 查库时的正确写法
+
+判断"还有多少真孤儿"必须排除已经回补过的：
+
+```sql
+select count(*) from yichen_inventory.t_inventory_log l
+  left join yichen_order.t_order o on l.order_no = o.order_no
+ where l.type = 'DEDUCT' and o.id is null
+   and not exists (select 1 from yichen_inventory.t_inventory_log r
+                    where r.order_no = l.order_no
+                      and r.product_id = l.product_id
+                      and r.type = 'RECONCILE');
+```
+
+只写 `l.type='DEDUCT' and o.id is null` 会把回补过的也算进去，数字永远是 7。

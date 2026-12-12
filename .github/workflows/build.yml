@@ -183,6 +183,9 @@ jobs:
 
       # 关单原来每轮只处理 50 单，积压 200 单要 4 轮 4 分钟才清完。
       # 这里造 120 单，断言一轮内关完——单批实现在 100 秒窗口里只能关 100 个。
+      - name: 库存对账（孤儿流水清理 + 不误伤真实订单）
+        run: python3 scripts/verify-reconcile.py
+
       - name: 超时关单吞吐（120 单积压必须一轮清完，不能每轮只关 50 个）
         run: BACKLOG=120 python3 scripts/verify-close-throughput.py
 
