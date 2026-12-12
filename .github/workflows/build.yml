@@ -225,6 +225,12 @@ jobs:
       - name: 退款重试不饿死（选单按 update_time 轮转）
         run: python3 scripts/verify-refund-retry-fairness.py
 
+      # 退 60 秒一次的重试 SQL 只有 idx_status 时，十几万行上要 filesort 一遍。
+      # 这一步造 10 万行，断言执行计划走 idx_update_time 且没有 filesort，
+      # 并用 IGNORE INDEX 自校准耗时倍数（不写死毫秒，CI 机器快慢不一）。
+      - name: 查询计划体检（退款重试走索引、无 filesort）
+        run: python3 scripts/verify-query-plan.py
+
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
         run: python3 scripts/verify-dlt.py
 
