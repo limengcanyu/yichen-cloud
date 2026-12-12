@@ -198,6 +198,14 @@ def main():
         # 这笔订单的 DEDUCT 流水会被对账扫到，此时订单确实存在，必须原样放过。
         # 唯一索引 uk_order_product_type 保证同订单同商品同类型只有一条流水，
         # 所以这里不需要再插重复记录，直接把水位清零重扫一遍就是最真实的场景。
+        # 这单的 DEDUCT 流水是刚刚写的，落在 5 分钟安全窗外，对账本来就不该扫它。
+        # 把 create_time 往前挪到 10 分钟前，才能真的验"订单存在 → 不回补"这条线。
+        # （CI 是全新库，没有历史流水，不挪的话 scanned 会是 0，断言永远过不了。）
+        sql(
+            "update yichen_inventory.t_inventory_log "
+            f"set create_time = now() - interval 10 minute "
+            f"where order_no='{order_no}' and product_id={PRODUCT_ID} and type='DEDUCT'"
+        )
         stock_b = stock()
         redis("del", "yichen:inventory:reconcile:cursor")
         result = trigger()
