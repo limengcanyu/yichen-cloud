@@ -196,6 +196,31 @@ CREATE TABLE IF NOT EXISTS t_payment
     -- 同一订单最多一个待支付单：并发建单由它兜底，抢输的线程回查复用
     UNIQUE KEY uk_order_status (order_no, status),
     -- 同一渠道流水号只允许落一次，挡住渠道侧的重复通知
-    UNIQUE KEY uk_channel_trade_no (channel, channel_trade_no)
+    UNIQUE KEY uk_channel_trade_no (channel, channel_trade_no),
+    -- 主动查单按 (status, create_time) 扫窗口，存量清理也走这条索引
+    KEY idx_status_create (status, create_time)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='支付单表';
+
+-- 支付单状态流水。主动查单、关单同步、存量清理都会改状态，
+-- 出问题时"这条单为什么变成 CLOSED"必须能从表里查出来，而不是靠翻容器日志。
+CREATE TABLE IF NOT EXISTS t_payment_status_log
+(
+    id          BIGINT      NOT NULL COMMENT '主键',
+    payment_no  VARCHAR(40) NOT NULL COMMENT '支付单号',
+    order_no    VARCHAR(32) NOT NULL COMMENT '订单号',
+    from_status VARCHAR(20) NOT NULL COMMENT '变更前状态',
+    to_status   VARCHAR(20) NOT NULL COMMENT '变更后状态',
+    reason      VARCHAR(40) NOT NULL COMMENT '原因：ORDER_CANCELLED / ORDER_MISSING / CALLBACK / QUERY / CLOSE',
+    create_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by   BIGINT               DEFAULT NULL,
+    update_by   BIGINT               DEFAULT NULL,
+    deleted     TINYINT     NOT NULL DEFAULT 0,
+    version     INT         NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    -- 同一支付单同一个原因只记一次：重跑清理任务不会刷出重复流水
+    UNIQUE KEY uk_payment_reason (payment_no, reason),
+    KEY idx_order_no (order_no)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='支付单状态流水';
