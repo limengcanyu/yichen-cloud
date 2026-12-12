@@ -9,6 +9,21 @@ spring:
       - optional:nacos:yichen-common.yaml?group=YICHEN&refreshEnabled=true
       - optional:nacos:${spring.application.name}.yaml?group=YICHEN&refreshEnabled=true
   cloud:
+    # payment 直到第五十二轮才第一次成为 Feign 调用方（清理僵尸单要问订单服务），
+    # 之前一个调用别人的地方都没有，所以这里一直没有 feign 配置。
+    # 不配的默认值是 connect 10s / read 60s：一次订单状态查询最坏等 60 秒，
+    # 而清理任务一批 100 条——一条卡住就把整轮按在天花板上。
+    openfeign:
+      client:
+        config:
+          default:
+            # 同机容器间 RTT 是微秒级，500ms 建连已经非常宽松
+            connect-timeout: 500
+            # 订单状态是单表主键查询，2 秒已经是"这服务不对劲"的信号
+            read-timeout: 2000
+      # 订单服务挂掉时不要再白打每一条：熔断后直接走 fallback 拿 null，清理任务跳过
+      circuitbreaker:
+        enabled: true
     nacos:
       server-addr: ${NACOS_SERVER_ADDR:127.0.0.1:8848}
       discovery:
@@ -32,6 +47,13 @@ spring:
       port: ${REDIS_PORT:6379}
       database: 0
       timeout: 3s
+  task:
+    scheduling:
+      pool:
+        # Spring Boot 默认只有 1 个线程，三个 @Scheduled（主动查单 / 退款重试 / 僵尸清理）
+        # 抢同一个线程。清理任务一旦卡在下游超时上，退款重试就跟着停——用户退不到钱。
+        # 3 个任务各占一条，谁也不等谁。
+        size: 3
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:29092}
     producer:
@@ -47,6 +69,28 @@ spring:
         max.block.ms: 500
         request.timeout.ms: 3000
         delivery.timeout.ms: 5000
+
+# 熔断参数按 default 配就够：payment 只调 order 一个服务
+resilience4j:
+  # 这个才是真正的"卡多久就放弃"：Spring Cloud CircuitBreaker 会给每次 Feign 调用套一个
+  # TimeLimiter，默认 1 秒。实跑时先撞到的就是它——比 feign 的 read-timeout 更早，
+  # 所以两个值必须对齐，否则 read-timeout 写了也轮不到，排查时容易找错地方。
+  timelimiter:
+    configs:
+      default:
+        timeout-duration: 2s
+        cancel-running-future: true
+  circuitbreaker:
+    configs:
+      default:
+        # 20 次调用里失败过半就开闸。清理任务一批就是 100 次，很快能凑够样本
+        sliding-window-size: 20
+        minimum-number-of-calls: 10
+        failure-rate-threshold: 50
+        # 默认 60 秒太长：订单服务重启后，payment 要空等一分钟才恢复问询
+        wait-duration-in-open-state: 10s
+        automatic-transition-from-open-to-half-open-enabled: true
+        permitted-number-of-calls-in-half-open-state: 5
 
 mybatis-plus:
   configuration:
@@ -117,7 +161,8 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,prometheus,metrics
+        # threaddump 是为了能看到定时任务的线程：调度池是不是真的分开了，只有看线程才说得清
+        include: health,info,prometheus,metrics,threaddump
   endpoint:
     health:
       show-details: always

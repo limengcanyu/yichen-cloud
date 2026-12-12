@@ -104,8 +104,14 @@ public class PaymentZombieCleanupJob {
             if (candidates.isEmpty()) {
                 break;
             }
-            scanned += candidates.size();
             for (PaymentEntity payment : candidates) {
+                // 预算必须在每一条之前检查，不能只在一批之后：一批 100 条，每条按读超时
+                // 2 秒算就是 200 秒，等批末再检查等于没有预算
+                if (System.currentTimeMillis() >= budgetEnd) {
+                    log.warn("僵尸支付单清理超出时间预算 已扫描={} 已关闭={}", scanned, closed);
+                    return new ZombieCleanupResult(scanned, closed, skipped, failed);
+                }
+                scanned++;
                 try {
                     OrderStatusDTO status = queryOrderStatus(payment.getOrderNo());
                     if (status == null) {
@@ -145,10 +151,6 @@ public class PaymentZombieCleanupJob {
                 break;
             }
             afterId = lastId;
-            if (System.currentTimeMillis() >= budgetEnd) {
-                log.warn("僵尸支付单清理超出时间预算 已扫描={} 已关闭={}", scanned, closed);
-                break;
-            }
         }
         return new ZombieCleanupResult(scanned, closed, skipped, failed);
     }

@@ -22,6 +22,7 @@ import java.math.BigDecimal;
 import java.util.List;
 import java.util.stream.LongStream;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
 /**
  * 僵尸单清理：订单真关了才清，订单还在等付款的一个字都不能动，"查不到"必须当成"不能清"。
@@ -40,6 +41,12 @@ class PaymentZombieCleanupJobTest {
         payment.setAmount(new BigDecimal("399.00"));
         payment.setStatus("WAIT_PAY");
         return payment;
+    }
+
+    private List<PaymentEntity> manyPayments(int count) {
+        return LongStream.rangeClosed(1, count)
+                .mapToObj(id -> payment(id, "OD" + id))
+                .toList();
     }
 
     private Result<OrderStatusDTO> status(String orderNo, String value) {
@@ -155,5 +162,41 @@ class PaymentZombieCleanupJobTest {
         return LongStream.range(fromId, fromId + count)
                 .mapToObj(id -> payment(id, "OD" + id))
                 .toList();
+    }
+
+    @Test
+    void stopsAtTimeBudgetEvenInsideOneBatch() {
+        // 一批 100 条，每条问一次订单要 15ms：预算 60ms 只够问三四条。
+        // 预算只在批末检查的话，这一批会跑完 100 条（1.5 秒），等于没有预算。
+        ReflectionTestUtils.setField(job, "batchSize", 100);
+        ReflectionTestUtils.setField(job, "maxDurationMillis", 60L);
+        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(manyPayments(100));
+        when(orderClient.statusOf(anyString())).thenAnswer(invocation -> {
+            Thread.sleep(15);
+            String orderNo = invocation.getArgument(0);
+            return status(orderNo, "MISSING");
+        });
+        when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
+
+        ZombieCleanupResult result = job.cleanup(0, 5);
+
+        assertThat(result.scanned()).isLessThan(100).isPositive();
+        verify(persistService, times(result.scanned())).closeAsZombie(any(), eq("ORDER_MISSING"));
+    }
+
+    @Test
+    void keepsGoingAfterOneCallTimesOut() {
+        // 读超时抛出来的是 RuntimeException：这一条算跳过，不能把整轮带崩
+        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt()))
+                .thenReturn(List.of(payment(1, "OD-SLOW"), payment(2, "OD-OK")));
+        when(orderClient.statusOf("OD-SLOW")).thenThrow(new IllegalStateException("Read timed out"));
+        when(orderClient.statusOf("OD-OK")).thenReturn(status("OD-OK", "CANCELLED"));
+        when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
+
+        ZombieCleanupResult result = job.cleanup(0, 5);
+
+        assertThat(result.closed()).isEqualTo(1);
+        assertThat(result.skipped()).isEqualTo(1);
+        verify(persistService).closeAsZombie(any(), eq("ORDER_CANCELLED"));
     }
 }

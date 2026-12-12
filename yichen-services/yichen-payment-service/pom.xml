@@ -57,6 +57,14 @@
             <groupId>com.alibaba.cloud</groupId>
             <artifactId>spring-cloud-starter-alibaba-nacos-discovery</artifactId>
         </dependency>
+
+        <!-- 第五十三轮：payment 开始调 order（清理僵尸单），需要熔断配置真正生效。
+             spring.cloud.openfeign.circuitbreaker.enabled 只是个开关，没有这个 starter
+             它会静默失效：配置写了、看着像开了，实际还是每次硬等超时 -->
+        <dependency>
+            <groupId>org.springframework.cloud</groupId>
+            <artifactId>spring-cloud-starter-circuitbreaker-resilience4j</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.alibaba.cloud</groupId>
             <artifactId>spring-cloud-starter-alibaba-nacos-config</artifactId>
