@@ -13,14 +13,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.yichen.api.client.PaymentClient;
-import com.yichen.api.dto.PaymentInfoDTO;
+import com.yichen.api.dto.PaymentCloseResult;
 import com.yichen.common.core.api.Result;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.service.OrderPersistService;
 import com.yichen.order.service.OrderStockReleaseService;
 import java.math.BigDecimal;
 import java.time.Duration;
-import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -43,8 +42,8 @@ class OrderTimeoutCloseJobTest {
     @Test
     void should_mark_paid_instead_of_closing_when_already_paid() {
         when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD1", "PAY1")));
-        when(paymentClient.getByOrderNo("OD1"))
-                .thenReturn(Result.ok(new PaymentInfoDTO("PAY1", "OD1", BigDecimal.TEN, "PAID", Instant.now())));
+        when(paymentClient.closeByOrderNo("OD1"))
+                .thenReturn(Result.ok(new PaymentCloseResult("PAY1", "OD1", BigDecimal.TEN, "PAID", false)));
         when(persistService.markPaid("OD1", "PAY1")).thenReturn(true);
 
         job.closeTimeoutOrders();
@@ -57,8 +56,8 @@ class OrderTimeoutCloseJobTest {
     @Test
     void should_close_and_release_stock_when_still_waiting_payment() {
         when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD2", "PAY2")));
-        when(paymentClient.getByOrderNo("OD2"))
-                .thenReturn(Result.ok(new PaymentInfoDTO("PAY2", "OD2", BigDecimal.TEN, "WAIT_PAY", null)));
+        when(paymentClient.closeByOrderNo("OD2"))
+                .thenReturn(Result.ok(new PaymentCloseResult("PAY2", "OD2", BigDecimal.TEN, "CLOSED", true)));
         when(persistService.markCancelled("OD2")).thenReturn(true);
 
         job.closeTimeoutOrders();
@@ -70,7 +69,32 @@ class OrderTimeoutCloseJobTest {
     @Test
     void should_skip_when_payment_status_unknown_for_order_with_payment_no() {
         when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD3", "PAY3")));
-        when(paymentClient.getByOrderNo("OD3")).thenReturn(Result.ok(null));
+        when(paymentClient.closeByOrderNo("OD3")).thenReturn(Result.ok(null));
+
+        job.closeTimeoutOrders();
+
+        verify(persistService, never()).markCancelled(anyString());
+        verify(stockReleaseService, never()).release(anyString());
+    }
+
+    /** 支付单没关掉（并发改动、状态还是 WAIT_PAY）：订单不能关，否则又造出一条僵尸支付单 */
+    @Test
+    void should_skip_when_payment_close_did_not_take_effect() {
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD7", "PAY7")));
+        when(paymentClient.closeByOrderNo("OD7"))
+                .thenReturn(Result.ok(new PaymentCloseResult("PAY7", "OD7", BigDecimal.TEN, "WAIT_PAY", false)));
+
+        job.closeTimeoutOrders();
+
+        verify(persistService, never()).markCancelled(anyString());
+        verify(stockReleaseService, never()).release(anyString());
+    }
+
+    /** 关闭调用本身炸了（下游 503）：跳过这一单，下一轮再来，不能凭"查不到"就关单 */
+    @Test
+    void should_skip_when_payment_close_call_fails() {
+        when(persistService.findTimeoutUnpaid(any(), anyLong(), anyInt())).thenReturn(List.of(order("OD8", "PAY8")));
+        when(paymentClient.closeByOrderNo("OD8")).thenThrow(new IllegalStateException("payment 503"));
 
         job.closeTimeoutOrders();
 

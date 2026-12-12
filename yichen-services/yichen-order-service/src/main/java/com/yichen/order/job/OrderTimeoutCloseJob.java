@@ -1,7 +1,7 @@
 package com.yichen.order.job;
 
 import com.yichen.api.client.PaymentClient;
-import com.yichen.api.dto.PaymentInfoDTO;
+import com.yichen.api.dto.PaymentCloseResult;
 import com.yichen.common.core.api.Result;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.service.OrderPersistService;
@@ -41,7 +41,7 @@ public class OrderTimeoutCloseJob {
     private static final long MAX_DURATION_MILLIS = 20_000L;
 
     private static final int MAX_RELEASE_ATTEMPTS = 5;
-    private static final String STATUS_PAID = "PAID";
+    private static final String STATUS_WAIT_PAY = "WAIT_PAY";
     private static final String TIMEOUT_MINUTES_KEY = "yichen.order.timeout-minutes";
     private static final long DEFAULT_TIMEOUT_MINUTES = 15;
 
@@ -82,17 +82,22 @@ public class OrderTimeoutCloseJob {
             scanned += candidates.size();
             for (OrderEntity order : candidates) {
                 try {
-                    PaymentInfoDTO payment = queryPayment(order.getOrderNo());
-                    if (payment != null && STATUS_PAID.equals(payment.status())) {
-                        // 付了钱只是事件没送到：推进成 PAID，不关单
-                        if (persistService.markPaid(order.getOrderNo(), payment.paymentNo())) {
+                    PaymentCloseResult close = closePayment(order.getOrderNo());
+                    if (close == null && hasPaymentNo(order)) {
+                        log.warn("无法确认支付状态，本轮跳过该订单 orderNo={}", order.getOrderNo());
+                        continue;
+                    }
+                    if (close != null && close.paid()) {
+                        // 付了钱只是事件没送到（或查渠道查到已收款）：推进成 PAID，不关单
+                        if (persistService.markPaid(order.getOrderNo(), close.paymentNo())) {
                             paidLate++;
                             log.warn("关单前发现已支付，订单已补齐为 PAID orderNo={}", order.getOrderNo());
                         }
                         continue;
                     }
-                    if (payment == null && hasPaymentNo(order)) {
-                        log.warn("无法确认支付状态，本轮跳过该订单 orderNo={}", order.getOrderNo());
+                    if (close != null && !close.closed() && STATUS_WAIT_PAY.equals(close.status())) {
+                        // 关闭没成功（并发改动）：支付单还开着就不能关订单，下一轮重来
+                        log.warn("支付单未关闭成功，本轮跳过该订单 orderNo={}", order.getOrderNo());
                         continue;
                     }
                     if (persistService.markCancelled(order.getOrderNo())) {
@@ -171,12 +176,20 @@ public class OrderTimeoutCloseJob {
         return order.getPaymentNo() != null && !order.getPaymentNo().isBlank();
     }
 
-    private PaymentInfoDTO queryPayment(String orderNo) {
+    /**
+     * 关单前关闭支付单。返回 {@code null} 表示问不到（下游不可用或压根没有支付单），
+     * 需要调用方结合订单上有没有支付单号来决定跳过还是继续。
+     *
+     * <p>为什么不先查状态再关：两次调用之间有一段空窗，用户正好在那一刻付款，回调进来时
+     * 订单已经被关掉，只能退款。现在一次调用内部先问渠道再改库，空窗被压在服务端一个方法里，
+     * 而且渠道说已收款就直接改补付，根本不会走到关单。
+     */
+    private PaymentCloseResult closePayment(String orderNo) {
         try {
-            Result<PaymentInfoDTO> result = paymentClient.getByOrderNo(orderNo);
+            Result<PaymentCloseResult> result = paymentClient.closeByOrderNo(orderNo);
             return result == null ? null : result.data();
         } catch (RuntimeException ex) {
-            log.warn("查询支付状态失败 orderNo={}", orderNo, ex);
+            log.warn("关闭支付单失败 orderNo={}", orderNo, ex);
             return null;
         }
     }

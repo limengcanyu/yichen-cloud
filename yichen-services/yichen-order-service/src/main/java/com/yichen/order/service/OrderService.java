@@ -187,9 +187,26 @@ public class OrderService {
         if (STATUS_PAID.equals(order.getStatus()) || !persistService.markCancelled(orderNo)) {
             throw new BizException(ErrorCode.ORDER_STATUS_INVALID, "订单已支付，不能取消");
         }
+        closePaymentQuietly(orderNo);
         stockReleaseService.release(orderNo);
         log.info("用户取消订单 orderNo={} userId={}", orderNo, userId);
         return toResponse(persistService.requireByOrderNo(orderNo), persistService.itemsOf(orderNo));
+    }
+
+    /**
+     * 取消订单后顺手把支付单关掉，别留下"订单已取消、支付单还 WAIT_PAY"的僵尸单
+     * （库里曾积压 1779 条，把主动查单的队列头部占死）。
+     *
+     * <p>这里和超时关单任务顺序相反：那边是<b>先关支付单、再关订单</b>，因为批量任务可以重试；
+     * 这边是用户点取消，不能因为支付服务抖一下就取消不了，所以取消了再 best-effort 关单。
+     * 万一没关掉，支付单还落在主动查单的 30 分钟窗口里，用户真付了钱会被退款兜底。
+     */
+    private void closePaymentQuietly(String orderNo) {
+        try {
+            paymentClient.closeByOrderNo(orderNo);
+        } catch (RuntimeException ex) {
+            log.error("取消订单后关闭支付单失败 orderNo={}", orderNo, ex);
+        }
     }
 
     /** 内部对账用：只关心订单在不在，不加权限判断（调用方是服务，不是用户） */
