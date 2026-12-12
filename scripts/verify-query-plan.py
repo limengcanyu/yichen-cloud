@@ -30,12 +30,16 @@ CI 机器快慢差很多，绝对阈值要么假红要么形同虚设。
     L 僵尸清理按 id 正序扫，没有 filesort
     M 清理
 
+造数清理放在 finally 里：脚本一次要往库里塞 30 万行，中断（EXPLAIN 报错、Ctrl-C、
+CI 超时）之后必须自己收走，否则后面的验证脚本会被这批数据干扰。
+
 用法:
     python3 scripts/verify-query-plan.py
 """
 
 import json
 import os
+import signal
 import subprocess
 import sys
 
@@ -135,8 +139,17 @@ def seed():
 
 
 def cleanup():
+    """清掉造数，返回这次清掉了多少行。
+
+    返回值不是给断言用的：它是"上一轮没清干净"的证据。手工造的 20 万行支付单曾经
+    留了一整天才被发现（把 verify-pay-query.py 的真实测试单挤到了 500 笔之后），
+    所以开跑先把残留报出来，而不是默默再清一次。
+    """
+    left_refund = int(sql("SELECT COUNT(*) FROM t_refund WHERE refund_no LIKE 'RF-QP-%';"))
+    left_pay = int(sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QP-%';"))
     sql("DELETE FROM t_refund WHERE refund_no LIKE 'RF-QP-%';")
     sql("DELETE FROM t_payment WHERE payment_no LIKE 'PAY-QP-%';")
+    return left_refund + left_pay
 
 
 PAY_ROWS = 200_000
@@ -173,8 +186,22 @@ def seed_payments():
 
 
 def main():
-    cleanup()
+    stale = cleanup()
+    if stale:
+        print("  注意：清掉了上次留下的 {} 行造数（上一次没跑完？）".format(stale))
+    # 造数清理放 finally：脚本可能因为 EXPLAIN 失败、Ctrl-C、CI 超时在任何一处中断，
+    # 而它一次要往库里塞 30 万行。没有 finally 的话，中断点之后的所有验证都会被这批
+    # 数据干扰——上一轮就因此假红过一次。
+    try:
+        return run_checks()
+    except KeyboardInterrupt:
+        print("\n中断，正在清理造数…")
+        return 130
+    finally:
+        cleanup()
 
+
+def run_checks():
     # A 索引存在
     key = sql(
         "SELECT DISTINCT INDEX_NAME FROM information_schema.STATISTICS"
@@ -324,5 +351,15 @@ def finish():
     return 1 if failed else 0
 
 
+def _terminate(signum, frame):
+    """CI 超时杀进程、timeout 命令、kill 默认发的都是 SIGTERM。
+
+    不转成 KeyboardInterrupt 的话 finally 不会执行，30 万行造数就留在库里了——
+    而这个脚本恰恰是在 CI 上最容易超时的那类（造 30 万行 + 两次 EXPLAIN）。
+    """
+    raise KeyboardInterrupt
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _terminate)
     sys.exit(main())
