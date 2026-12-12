@@ -213,6 +213,12 @@ jobs:
       - name: 支付服务调下游的纪律（超时 / 预算 / 熔断 / 调度线程）
         run: python3 scripts/verify-payment-feign-timeout.py
 
+      # 退款最怕的不是失败，是"不知道成没成"：渠道卡住时如果没有超时，执行租约 60 秒
+      # 先过期，另一个线程能抢到同一张单再打一次款。这一步验超时生效、超时判成 UNKNOWN
+      # 而不是 FAILED（FAILED 会被自动重试）、以及人工收尾接口。
+      - name: 退款渠道超时（结果未知不重试 / 人工收尾）
+        run: python3 scripts/verify-refund-timeout.py
+
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
         run: python3 scripts/verify-dlt.py
 
