@@ -3,6 +3,83 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-12（第五十四轮）：退款超时之后，我们不知道钱退没退
+
+上一轮把 payment 调下游的超时补齐了。这轮轮到退款本身——`RefundService.execute` 里
+`refundGateway.refund(...)` 是一句裸调用，没有任何时间约束。
+
+### 一个 60 秒的缝
+
+`RefundPersistService.tryAcquireExecution` 给的执行租约是 60 秒：抢到租约才能调渠道，
+租约到期别的线程就能再抢。渠道卡 61 秒会怎样？
+
+1. 线程 A 调渠道，卡住；
+2. 60 秒后租约过期；
+3. 线程 B（定时重试或用户重试）抢到租约，**再调一次渠道**。
+
+这不是重试，是重复退款。真金白银。
+
+### 修法：超时 + "结果未知"是一个独立状态
+
+1. `callChannel` 用虚拟线程跑渠道调用，`future.get(channelTimeoutMillis)` 给硬上限
+   （`yichen.refund.channel-timeout-millis`，默认 5 秒），超时 `cancel(true)`；
+2. 构造器里校验 **超时必须严格小于租约**，配错直接启动失败：
+
+```java
+if (channelTimeoutMillis >= RefundPersistService.EXECUTION_LEASE_SECONDS * 1000) {
+    throw new IllegalStateException("... 否则超时前租约已过期，会产生重复退款");
+}
+```
+
+3. 最关键的一点：**超时不能当失败处理**。原逻辑失败要 `recordFailure`
+   累加 attempts，到上限转 FAILED——但"超时"意味着我们不知道钱退没退，
+   下次自动重试可能就是第二次退款。
+
+   所以新增状态 `UNKNOWN`：
+   - `markUnknown` 置状态、退出自动重试队列（`findRetryable` 只捞 REQUIRED / REFUNDING）；
+   - `execute` 遇到 UNKNOWN 直接拒绝，不再打渠道；
+   - 只能人工去渠道后台确认，再调 `POST /internal/refunds/{refundNo}/resolve?status=REFUNDED|FAILED`
+     落定；`GET /internal/refunds/unknown/count` 看还有几笔悬着。
+
+4. 顺带给 `RefundRetryJob` 加时间预算（`max-duration-millis: 20000`，每条之前检查）。
+   单笔最坏 5 秒，一批 50 笔就是 250 秒，不设预算这条调度线程会被按死。
+
+### 为了能验证，给模拟渠道加了延迟开关
+
+`yichen.refund.mock-delay-millis`，每请求现读 `Environment`（和上一轮 order 那个延迟开关
+同一套路），Nacos 改完立刻生效，默认 0。顺带把 `mock-fail-times` 也改成现读——
+它原来是 `@Value` 注入，改配置必须重启。
+
+### 实跑 10/10
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| A | 支付链路就绪 | 通过 |
+| B | 渠道正常能退成 | REFUNDED，0.1 秒 |
+| C | 超时接口明确回"结果未知" | HTTP 502，5.0 秒 |
+| D | 状态落在 UNKNOWN | attempts=1 |
+| E | 渠道超时真的生效 | 5.0 秒返回（渠道要 8 秒） |
+| F | 已退出自动重试队列 | findRetryable 条件查不到 |
+| G | 再执行被拒 | HTTP 409，仍是 UNKNOWN |
+| H | 人工落成 REFUNDED | 状态与退款时间都写上 |
+| I | 已收尾的单不能再改 | HTTP 409 |
+| J | 能查到还有几笔悬着 | unknown/count 可用 |
+
+负向：把 `callChannel(refund)` 换回裸调用 → **C/D/E/G/H 五项红**，5/10。
+最刺眼的是 E：`8.1 秒 —— 跟着渠道等完了，超时没生效`，正是这个修复要挡的状态。
+
+### 一个踩到的坑：Nacos 删配置不会回滚客户端
+
+脚本第一版在"原来没有这个 dataId"时走 `delete_nacos`。跑完 `verify-refund.py`
+突然 7 项红——`执行退款成功` 收到 `502 退款渠道超时，结果未知`。
+
+原因：删 dataId 只是服务端没了，客户端**不会收到推送**，Environment 一直留着上次的
+8000。之后所有退款都被判超时。修法是收尾必须显式发布一份 `delay: 0`，让客户端收到推送。
+这条对运维同样成立：改过 Nacos 再删掉，不等于回到代码里的默认值。
+
+回归：`verify-refund.py` 6 组全过、`smoke.py` 26/26、`verify-refund-timeout.py` 10/10、
+`verify-payment-feign-timeout.py` 8/8。单测 payment 70 → 74（新增 4 个），总 198 → 202。
+
 ## 2026-12-12（第五十三轮）：payment 第一次调别人，一条 fsync 都没配
 
 上一轮 payment 开始调 order（清理僵尸单要问订单状态），加了 `@EnableFeignClients`

@@ -2044,3 +2044,77 @@ D 和 F 一起红是对的：超时被放宽后，慢调用会"成功"，既不�
 - `keepsGoingAfterOneCallTimesOut`：一条抛异常算跳过，后面那条照样处理完。
 
 payment 68 → 70，总 196 → 198。
+
+## 退款渠道超时（scripts/verify-refund-timeout.py，10 项）
+
+退款最怕的不是失败，是**不知道成没成**。
+
+### 为什么要单独一个状态
+
+原逻辑把渠道异常都当失败：`recordFailure` 累加 attempts，未到上限下一轮自动重试。
+这条规则对"渠道明确拒绝"是对的，对"超时"是灾难——超时可能意味着钱已经退出去了，
+自动重试就是第二次退款。
+
+所以 `UNKNOWN` 不是 `FAILED` 的变体，语义完全不同：
+
+| 状态 | 含义 | 会不会自动重试 |
+| --- | --- | --- |
+| `REFUNDING` | 明确失败，还没到上限 | 会 |
+| `FAILED` | 失败次数到上限 | 不会，转人工 |
+| `UNKNOWN` | 渠道超时，结果未知 | **不会**，必须人工对账 |
+
+`findRetryable` 只捞 `REQUIRED` / `REFUNDING`，所以 UNKNOWN 天然出队。
+
+### 时间边界的两个数
+
+| 配置 | 默认 | 为什么是这个值 |
+| --- | --- | --- |
+| `yichen.refund.channel-timeout-millis` | 5000 | 渠道调用的硬上限 |
+| `EXECUTION_LEASE_SECONDS` | 60 | 执行租约 |
+
+两者必须满足 **超时 < 租约**，构造器里强校验，配错启动失败。理由：租约到期别的线程
+就能抢同一张单，如果超时比租约长，等于"第一个线程还在等渠道，第二个线程已经又打了一次"。
+
+### 10 项断言
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| A | 支付链路就绪 | 通过 |
+| B | 渠道正常能退成 | REFUNDED，0.1 秒 |
+| C | 超时接口回"结果未知" | HTTP 502，5.0 秒 |
+| D | 状态落在 UNKNOWN | attempts=1 |
+| E | 超时真的生效 | 5.0 秒返回（渠道要 8 秒） |
+| F | 退出自动重试队列 | 与 `findRetryable` 同条件查询为 0 行 |
+| G | 再执行被拒 | HTTP 409 |
+| H | 人工落成 REFUNDED | refund_time 已写 |
+| I | 已收尾的不能再改 | HTTP 409 |
+| J | 能查到悬着的笔数 | `unknown/count` |
+
+### 负向验证
+
+把 `callChannel(refund)` 换回 `refundGateway.refund(...)` 裸调用：
+
+**C / D / E / G / H 五项红**，5/10。E 项的失败信息最直接：
+`8.1 秒 —— 跟着渠道等完了，超时没生效`。
+
+F 项在负向下仍然绿，因为单被标成 REFUNDED 了，本来也不在重试队列——
+这说明 F 单独看不够强，D 才是主断言。
+
+### 坑：Nacos 删配置不会回滚客户端
+
+脚本第一版收尾走 `DELETE /nacos/v1/cs/configs`。删完之后客户端 Environment 里
+还是 8000，`verify-refund.py` 立刻 7 项红（所有退款都被判超时）。
+
+Nacos 的删除只是服务端没数据了，不产生"变更推送"。收尾必须发布一份显式的
+`delay: 0`。这也意味着：线上把某个配置从 Nacos 删掉，服务不会回到代码里的默认值，
+而是保持最后一次读到的值——排查配置问题时容易看错。
+
+### 单测（4 个）
+
+- `executeMarksUnknownWhenChannelTimesOut`：渠道 sleep 2 秒、超时 200ms →
+  `markUnknown` 被调用，`recordFailure` 与 `markRefunded` 都没被调用。
+- `executeRefusesUnknownRefund`：UNKNOWN 状态直接拒绝，渠道零调用。
+- `resolveUnknownOnlyAcceptsFinalStatus`：只认 REFUNDED/FAILED，且只能从 UNKNOWN 改。
+- `rejectsChannelTimeoutNotShorterThanLease`：超时 ≥ 租约时构造直接抛异常。
+
+payment 70 → 74。
