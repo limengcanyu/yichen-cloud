@@ -153,7 +153,7 @@ CREATE TABLE IF NOT EXISTS t_refund
     order_no    VARCHAR(32)    NOT NULL COMMENT '订单号',
     payment_no  VARCHAR(40)    NOT NULL COMMENT '原支付单号',
     amount      DECIMAL(12, 2) NOT NULL COMMENT '退款金额',
-    status      VARCHAR(20)    NOT NULL COMMENT 'REQUIRED 待退款 / REFUNDING 退款中 / REFUNDED 已退款 / FAILED 转人工',
+    status      VARCHAR(20)    NOT NULL COMMENT 'REQUIRED 待退款 / REFUNDING 退款中 / REFUNDED 已退款 / FAILED 转人工 / UNKNOWN 渠道超时结果未知（不自动重试，等人工对账）',
     reason      VARCHAR(200)            DEFAULT NULL COMMENT '退款原因',
     attempts    INT            NOT NULL DEFAULT 0 COMMENT '已尝试次数',
     fail_reason VARCHAR(200)            DEFAULT NULL COMMENT '最后一次失败原因',
