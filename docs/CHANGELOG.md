@@ -80,6 +80,25 @@ if (channelTimeoutMillis >= RefundPersistService.EXECUTION_LEASE_SECONDS * 1000)
 回归：`verify-refund.py` 6 组全过、`smoke.py` 26/26、`verify-refund-timeout.py` 10/10、
 `verify-payment-feign-timeout.py` 8/8。单测 payment 70 → 74（新增 4 个），总 198 → 202。
 
+### 补：CI 红在一个跟本轮无关的脚本上
+
+推上去 CI 红在第 34 步「Redis 挂掉降级」，本地跑同一个脚本 6/6 全过。
+
+原因是脚本里写死 `time.sleep(3)` 等"连接池把坏连接暴露出来"。实测这个窗口不是 3 秒：
+
+```
+[PASS] B Redis 停：库存查询降级查库 — status=200 available=58（数据库 58），等了 8.0 秒
+[PASS] C Redis 停：商品详情降级查库 — status=200，等了 8.1 秒
+```
+
+Redis 停掉后要 8 秒左右，查询才从"抛异常/500"转成"降级查库 200"。3 秒是撞运气，
+本地这次刚好在窗口内切完了，CI 机器慢一点就越线。这类假红最耗人——查半天代码，
+问题在一个 sleep。
+
+改成轮询：B/C/E/F 都探到成立为止（各 20~25 秒上限），D 只容忍一种瞬态——
+500 可以重试，200 立刻判死（那是真的没守住幂等），503 是唯一正确答案。
+每项把等待耗时打出来，下次一眼能看出是"慢"还是"坏"。
+
 ## 2026-12-12（第五十三轮）：payment 第一次调别人，一条 fsync 都没配
 
 上一轮 payment 开始调 order（清理僵尸单要问订单状态），加了 `@EnableFeignClients`
