@@ -1529,3 +1529,56 @@ F 步恢复后下的那一单会 `POST /cancel` 取消掉，库存还回去。�
 `t_inventory.available` 没有 unsigned、没有 CHECK 约束。也就是说**数据库层不兜底**，
 完全依赖那条 `where` 条件。这不是缺陷（条件更新是标准做法），但意味着这条 SQL
 一旦被改坏，脏数据会直接落库、没有任何拦截——所以这个脚本必须常驻 CI。
+
+## 下游卡住时会怎样（verify-feign-timeout.py，5 项，约 50 秒）
+
+不用 tc/netem，用 MySQL 行锁造"下游卡住"：
+
+```sql
+start transaction;
+select id from t_inventory where product_id = 1001 for update;
+select sleep(15);
+rollback;
+```
+
+这条在后台跑，然后正常下单——inventory 的条件更新会卡在这把锁上。
+
+### 要看的是两个数，不是"通不通过"
+
+| | 期望 | 说明 |
+|---|---|---|
+| 下单耗时 | 3~9 秒 | 超时生效，没有耗到 50 秒的 innodb 锁等待 |
+| 库存/流水变化 | **0** | 调用方都放弃了，被调用方不该偷偷做完 |
+
+第二个数才是重点。第一次跑的时候：
+
+```
+下单 5.0 秒返回 503    ← order 侧完全正确
+库存 60→59，流水+1     ← inventory 侧把扣减做完了
+```
+
+**超时不等于失败**。对端断开只是它不等了，请求本身还在另一个线程里跑。
+这次修复是把 inventory 的 `innodb_lock_wait_timeout` 压到 3 秒（小于 Feign 的 5 秒），
+让被调用方先放弃。
+
+### 顺带查出来的历史数据
+
+脚本 D 项之后会顺带查一次孤儿流水条数：
+
+```sql
+select count(*) from yichen_inventory.t_inventory_log l
+left join t_order o on l.order_no = o.order_no
+where l.product_id = 1001 and l.type = 'DEDUCT' and o.id is null;
+```
+
+第一次跑就查出 **7 条**——说明这个漏洞之前已经被踩过很多次，只是没人对账。
+这些数据还没清，等对账任务做出来一起处理。
+
+### 两个时间预算必须倒挂
+
+```
+Feign read-timeout 5s  >  inventory innodb_lock_wait_timeout 3s   ✔
+Feign read-timeout 5s  <  inventory innodb_lock_wait_timeout 50s  ✘ 会产出孤儿流水
+```
+
+以后加新的跨服务调用，都要检查这两层的超时是不是这个方向。
