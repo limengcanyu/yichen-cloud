@@ -199,15 +199,6 @@ public class PaymentPersistService {
         return paymentMapper.selectList(wrapper);
     }
 
-    /** 窗口内待支付单总数，用于判断是否已经扫完一圈 */
-    public long countStaleWaiting(long staleMinutes, long maxAgeMinutes) {
-        LocalDateTime now = LocalDateTime.now();
-        return paymentMapper.selectCount(new LambdaQueryWrapper<PaymentEntity>()
-                .in(PaymentEntity::getStatus, STATUS_WAIT_PAY, STATUS_CLOSED)
-                .lt(PaymentEntity::getCreateTime, now.minusMinutes(staleMinutes))
-                .ge(PaymentEntity::getCreateTime, now.minusMinutes(maxAgeMinutes)));
-    }
-
     public PaymentEntity requireByPaymentNo(String paymentNo) {
         PaymentEntity payment = paymentMapper.selectOne(
                 new LambdaQueryWrapper<PaymentEntity>().eq(PaymentEntity::getPaymentNo, paymentNo));
