@@ -3,6 +3,98 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-12（第五十三轮）：payment 第一次调别人，一条 fsync 都没配
+
+上一轮 payment 开始调 order（清理僵尸单要问订单状态），加了 `@EnableFeignClients`
+和 `yichen-common-openfeign` 就完事了。这轮顺着问了一句：**它调用别人的时候，
+卡住了会怎样？**
+
+答案：什么都没配。`spring.cloud.openfeign` 一段都没有。
+
+### 三处默认值，一处比一处要命
+
+| 没配的东西 | 默认值 | 后果 |
+| --- | --- | --- |
+| `read-timeout` | 60 秒 | 一次订单状态查询最坏等一分钟 |
+| 时间预算 | 只在**批末**检查 | 一批 100 条，一条卡住，20 秒预算形同虚设 |
+| `task.scheduling.pool.size` | **1** | 三个 `@Scheduled` 抢一个线程 |
+
+第三条最要命。payment 有三个定时任务：主动查单（60 秒）、退款重试、僵尸清理。
+一个线程意味着清理卡在下游超时上时，**退款重试停摆——用户退不到钱**。
+
+### 修法
+
+1. `application.yml` 加 `spring.cloud.openfeign`：connect 500 / read 2000；
+2. `resilience4j.timelimiter.timeout-duration: 2s`（这个后面单独说）；
+3. `spring.task.scheduling.pool.size: 3`；
+4. `spring.cloud.openfeign.circuitbreaker.enabled: true` + `resilience4j.circuitbreaker`
+   （20 次窗口、50% 失败率、开闸 10 秒、自动半开）；
+5. `PaymentZombieCleanupJob` 的预算检查从批末挪到**每一条之前**。
+
+### 撞出来的第一个坑：开了熔断，服务直接起不来
+
+加上 `circuitbreaker.enabled: true` 后 payment 启动失败：
+
+```
+No fallbackFactory instance of type OrderInternalClientFallbackFactory
+found for feign client orderInternalClient
+```
+
+`OrderInternalClientFallbackFactory` 是 `@Component`，但它住在 `com.yichen.api.client`，
+而 payment 的组件扫描根是 `com.yichen.payment`——扫不到。
+
+为什么 order 没这个问题：order 的启动类写了
+`@SpringBootApplication(scanBasePackages = {"com.yichen.order", "com.yichen.api"})`。
+为什么 inventory 没这个问题：**inventory 没开 circuitbreaker**。legacy 模式下
+`FeignClientFactoryBean` 直接在内部 new 一个工厂；一旦开熔断，
+`FeignCircuitBreakerTargeter` 改成按类型去容器里找 bean，找不到就启动失败。
+
+修法：payment 启动类也加上 `com.yichen.api`。
+
+### 撞出来的第二个坑：read-timeout 写了也轮不到
+
+配完 2 秒读超时，负向验证（把超时删掉）居然**还是通过**。翻日志才发现：
+
+```
+java.util.concurrent.TimeoutException: TimeLimiter 'OrderInternalClientstatusOfString'
+recorded a timeout exception.
+```
+
+Spring Cloud CircuitBreaker 会给每次 Feign 调用套一个 **TimeLimiter，默认 1 秒**。
+1 秒比 2 秒早到，所以 read-timeout 根本没机会触发——我以为在验读超时，
+实际验的是 TimeLimiter。
+
+不是 bug，但很危险：两个阈值打架，排查时一定找错地方。修法是把
+`resilience4j.timelimiter.timeout-duration` 显式写成 2s，和 read-timeout 对齐。
+
+### 实跑：8 项通过，负向 2 项红
+
+怎么稳定制造"下游慢"：给 order 的内部状态接口加了个
+`yichen.order.internal.status-delay-millis` 开关，**每请求现读 Environment**
+（Nacos 改完立即生效，默认 0）。脚本通过 Nacos 把它设成 5000——比 2 秒超时大。
+
+| 项 | 断言 | 结果 |
+| --- | --- | --- |
+| A | 下单链路就绪 | 通过 |
+| B | 造 20 条僵尸单 | 20 条 WAIT_PAY |
+| C | 慢下游下触发清理 | HTTP 200，没崩 |
+| D | 读超时生效 | closed=0，扫描=10 跳过=10 |
+| E | 整轮被预算兜住 | 20.2 秒（每条 2 秒，预算 20 秒） |
+| F | 熔断开闸后立即放弃 | 第二轮 0.2 秒 / 第三轮 0.2 秒 |
+| G | 调度线程分开 | scheduling-1 / 2 / 3 |
+| H | 延迟撤掉后能恢复 | 20 条全 CLOSED，0.8 秒 |
+
+负向 1：把 `read-timeout` 和 `timelimiter` 都放宽到 60 秒 → **D 红**（closed=4，
+每条 5 秒"成功"返回）、**F 红**（每轮 20.2 秒，调用没失败熔断不开闸），6/8。
+
+负向 2：删掉 `spring.task.scheduling.pool.size` → **G 红**（只剩 scheduling-1），7/8。
+
+单测加 2 个：`stopsAtTimeBudgetEvenInsideOneBatch`（一批 100 条、每条 15ms、
+预算 60ms → 只问三四条）、`keepsGoingAfterOneCallTimesOut`（一条超时算跳过，
+不能把整轮带崩）。payment 68 → 70，总 196 → 198。
+
+回归：`smoke.py` 26/26、`verify-zombie-cleanup.py` 10/10，`mvn verify` 全绿。
+
 ## 2026-12-12（第五十二轮）：把存量僵尸单清掉——但不是用一条 UPDATE
 
 上一轮关单终于会关支付单了，僵尸单不再新生。可库里那 1786 条老记录一条没少：

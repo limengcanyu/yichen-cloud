@@ -1951,3 +1951,96 @@ return REASON_ORDER_CANCELLED;
 就会自己跑。本机实跑时它先于脚本清掉了 598 条老单（`min-age=60` 挡不住历史数据）。
 CI 里集成 job 跑约 930 秒，这个任务会执行多轮；其他脚本造的都是分钟级新单，被
 `min-age` 挡住，所以不受影响——但如果哪天发现有脚本的计数断言开始波动，先看这里。
+
+## 支付服务调下游的纪律（scripts/verify-payment-feign-timeout.py，8 项）
+
+payment 到第五十二轮才第一次成为 Feign 调用方（清理僵尸单要问订单状态）。之前的
+`application.yml` 里一段 `spring.cloud.openfeign` 都没有——不是"配得少"，是**完全没配**。
+
+### 默认值的三个坑
+
+| 没配的 | 默认 | 后果 |
+| --- | --- | --- |
+| `read-timeout` | 60 秒 | 一次状态查询最坏等一分钟 |
+| 时间预算的检查位置 | 批末 | 一批 100 条，一条卡住，20 秒预算失效 |
+| `task.scheduling.pool.size` | 1 | 三个 `@Scheduled` 共用一个线程 |
+
+第三条最要命：主动查单、退款重试、僵尸清理抢同一个线程。清理卡在下游超时上时，
+**退款重试跟着停摆**。这一点用 `/actuator/threaddump` 看线程名，是最直接的证据：
+只看到 `scheduling-1` 就是池大小 1，看到 `scheduling-1/2/3` 才是真的分开了。
+
+### 怎么稳定复现"下游慢"
+
+真出问题时才验证超时，等于赌运气。所以给 order 的内部状态接口加了一个开关：
+
+```yaml
+yichen.order.internal.status-delay-millis: 0   # 默认 0，不生效
+```
+
+实现上**每个请求现读 `Environment`**，不从构造器注入——Nacos 改完立刻生效，
+不用重启 order。脚本把它设成 5000，大于 payment 的 2 秒超时：
+
+- 超时生效 → 每次调用失败，`closed=0`
+- 超时没生效 → 每次 5 秒后"成功"，20 条全被清掉
+
+两种结果不会混淆。
+
+### 脚本验的 8 件事
+
+| 项 | 做什么 | 断言 | 实测 |
+| --- | --- | --- | --- |
+| A | 探针单 | 下单链路就绪 | 通过 |
+| B | 造 20 条僵尸单 | 20 条 WAIT_PAY | 通过 |
+| C | 延迟 5 秒后触发清理 | HTTP 200，不崩 | 通过 |
+| D | — | `closed=0`（慢下游一条都关不掉） | 扫描=10 跳过=10 |
+| E | — | 整轮 < 35 秒 | 20.2 秒 |
+| F | 再跑两轮 | 熔断开闸，第 3 轮 < 8 秒 | 0.2 / 0.2 秒 |
+| G | 读 threaddump | 三个 `scheduling-*` 线程 | 1 / 2 / 3 |
+| H | 延迟撤掉 | 20 条全 CLOSED | 0.8 秒 |
+
+### 两个真缺陷
+
+**一、开了熔断，服务起不来。**
+
+```
+No fallbackFactory instance of type OrderInternalClientFallbackFactory
+found for feign client orderInternalClient
+```
+
+`OrderInternalClientFallbackFactory` 标了 `@Component`，但它在 `com.yichen.api.client`，
+payment 的组件扫描根是 `com.yichen.payment`。inventory 用同一个 client 却没事，
+因为**inventory 没开 circuitbreaker**：legacy 模式下工厂是内部 new 的；一旦开熔断，
+`FeignCircuitBreakerTargeter` 改成按类型去容器找 bean。修法是启动类加
+`scanBasePackages = {"com.yichen.payment", "com.yichen.api"}`。
+
+**二、read-timeout 写了也轮不到。**
+
+负向验证（删掉 `read-timeout`）时脚本**还是绿的**。查日志：
+
+```
+java.util.concurrent.TimeoutException: TimeLimiter 'OrderInternalClientstatusOfString'
+recorded a timeout exception.
+```
+
+Spring Cloud CircuitBreaker 每次 Feign 调用都会套一个 TimeLimiter，**默认 1 秒**。
+1 秒比 2 秒早到，所以我以为在验读超时，实际验的是 TimeLimiter。修法是显式配
+`resilience4j.timelimiter.timeout-duration: 2s`，两个值对齐——不是为了改行为，
+是为了排查时能一眼对上。
+
+### 负向验证
+
+| 注入的缺陷 | 变红的项 | 得分 |
+| --- | --- | --- |
+| `read-timeout` 和 `timelimiter` 都放宽到 60 秒 | D（closed=4）、F（每轮 20.2 秒） | 6/8 |
+| 删掉 `spring.task.scheduling.pool.size` | G（只剩 scheduling-1） | 7/8 |
+
+D 和 F 一起红是对的：超时被放宽后，慢调用会"成功"，既不触发熔断也不会被放弃——
+这正是没配超时时的真实状态。
+
+### 单测
+
+- `stopsAtTimeBudgetEvenInsideOneBatch`：一批 100 条、每条 15ms、预算 60ms，
+  断言只问了几条。预算如果只在批末检查，会跑满 1.5 秒。
+- `keepsGoingAfterOneCallTimesOut`：一条抛异常算跳过，后面那条照样处理完。
+
+payment 68 → 70，总 196 → 198。
