@@ -150,6 +150,28 @@ public class PaymentService {
             log.info("支付单已支付，回调幂等返回 paymentNo={} channel={}", paymentNo, channel);
             return ack(payment, true);
         }
+        if (STATUS_CLOSED.equals(payment.getStatus())) {
+            // 关单时问过渠道、当时确实没收到钱，之后用户又付了（收银台没关、回调迟到）。
+            // 不能一拒了之：钱在渠道，账上"已关闭"就再没人会去退它。
+            // 拉回 PAID 并发事件，订单侧发现订单已取消会自动建退款单。
+            LocalDateTime closedPayTime = LocalDateTime.now();
+            boolean revived = persistService.markPaidFromClosed(paymentNo, closedPayTime, channel, channelTradeNo);
+            if (!revived) {
+                log.info("已关闭支付单状态被并发改动 paymentNo={}", paymentNo);
+                return ack(persistService.requireByPaymentNo(paymentNo), true);
+            }
+            payment.setStatus(STATUS_PAID);
+            payment.setPayTime(closedPayTime);
+            payment.setChannel(channel);
+            payment.setChannelTradeNo(channelTradeNo);
+            publishSucceeded(payment);
+            log.warn(
+                    "已关闭的支付单收到款项，改判为已支付并发事件（订单侧会退款） paymentNo={} orderNo={} channel={}",
+                    paymentNo,
+                    payment.getOrderNo(),
+                    channel);
+            return ack(payment, false);
+        }
         if (!STATUS_WAIT_PAY.equals(payment.getStatus())) {
             throw new BizException(ErrorCode.PAYMENT_STATUS_INVALID);
         }

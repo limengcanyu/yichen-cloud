@@ -73,6 +73,37 @@ E 那一行是这轮最值得看的一行：**钱收了、单关了、退款单 
 `order/job/OrderTimeoutCloseJob.java`（close 替代 query）、`order/service/OrderService.java`（取消后 best-effort close）、
 `PaymentCloseTest`（新，8 个）、`OrderTimeoutCloseJobTest`（+2）、`scripts/verify-close-sync.py`。
 
+**CI 立刻红在"支付与关单竞态"上——而这正是这轮最容易漏的地方。**
+
+第一个提交跑 CI，`verify-pay-close-race.py` 的 A 段挂了：订单已经超时关闭、用户随后在渠道
+付了款，回调打进来拿到 **409「支付单状态不允许该操作」**。
+
+原来的设计里，`applyChannelPaid` 遇到 CLOSED 一律拒绝。以前 CLOSED 是稀缺状态（只有历史数据），
+拒了没事；这轮把关单和支付单接上以后，每一单超时关闭都会把支付单变成 CLOSED，
+于是每一个"迟到的支付"都会被拒——**钱在渠道、账上写着"已关闭"，没有退款单，也没有人对账**。
+比僵尸单严重得多：僵尸单只是扫不到，这个是真丢钱。
+
+修法是把 CLOSED 当"当时确实没收到钱"，不是"以后也不许收钱"：
+
+- `markPaidFromClosed`：CLOSED → PAID 的条件更新（和 `markPaidIfWaiting` 同一套写法）；
+- `applyChannelPaid` 遇到 CLOSED 先核对金额，再拉回 PAID 并发 `PaymentSucceeded`；
+- 订单侧 `PaymentSucceededListener` 发现订单已 CANCELLED，自动建退款单。
+
+也就是说：**关单时问渠道说没收到 → 关掉；之后真收到钱 → 认账并退款**。两条路都不吞钱。
+
+复跑：
+
+```
+场景 A：订单已超时关闭，随后收到支付成功
+  关单后支付回调: 200
+  12 秒后：订单 CANCELLED，库存 50
+  已自动建退款单
+```
+
+单测里 `rejectsClosedPayment` 换成了 `revivesClosedPaymentWhenMoneyArrivesLate` 和
+`returnsDuplicatedWhenClosedPaymentWasAlreadyRevived`——旧用例把错误行为固化成了断言，
+这也是它没能提前发现问题的原因。
+
 **没做的**：库里那 1786 条历史僵尸还在，它们的时间戳早已超出查询窗口，不会再被扫，但也
 一条没清。清它们要么写一次性 SQL（`update t_payment set status='CLOSED' where ...`），
 要么加个跨服务的清理任务——前者快但没留流水，后者规范但要再引一个 Feign 调用，

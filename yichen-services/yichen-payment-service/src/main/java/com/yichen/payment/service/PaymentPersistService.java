@@ -63,6 +63,27 @@ public class PaymentPersistService {
     }
 
     /**
+     * 已关闭的支付单又收到了钱：CLOSED → PAID。
+     *
+     * <p>这不是"状态倒退"，是事实追认：关单那一刻渠道确实没收到钱，之后用户又付了
+     * （收银台没关、渠道延迟、回调迟到）。如果不认，钱在渠道、账上却是"已关闭"，
+     * 谁也退不了它。推进到 PAID 并发出事件，订单侧发现订单已取消就会自动建退款单。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean markPaidFromClosed(String paymentNo, LocalDateTime payTime, String channel, String channelTradeNo) {
+        int rows = paymentMapper.update(
+                null,
+                new LambdaUpdateWrapper<PaymentEntity>()
+                        .eq(PaymentEntity::getPaymentNo, paymentNo)
+                        .eq(PaymentEntity::getStatus, STATUS_CLOSED)
+                        .set(PaymentEntity::getStatus, STATUS_PAID)
+                        .set(PaymentEntity::getPayTime, payTime)
+                        .set(PaymentEntity::getChannel, channel)
+                        .set(PaymentEntity::getChannelTradeNo, channelTradeNo));
+        return rows > 0;
+    }
+
+    /**
      * 关单前把支付单关死：只有 WAIT_PAY 能推进到 CLOSED。
      *
      * <p>和 {@link #markPaidIfWaiting} 用同一套条件更新：谁先到谁赢。回调先到 → 这里是 0 行，

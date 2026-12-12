@@ -103,13 +103,36 @@ class PaymentChannelPaidTest {
         verify(eventPublisher, never()).publish(anyString(), any());
     }
 
+    /**
+     * 关单时问过渠道、确实没收到钱，之后用户又付了（收银台没关、回调迟到）。
+     * 一拒了之等于把钱留在渠道：账上是"已关闭"，没人会去退它。必须拉回 PAID 并发事件，
+     * 订单侧发现订单已取消就会自动建退款单。
+     */
     @Test
-    void rejectsClosedPayment() {
+    void revivesClosedPaymentWhenMoneyArrivesLate() {
         when(persistService.requireByPaymentNo("PAY-1")).thenReturn(payment("CLOSED"));
+        when(persistService.markPaidFromClosed(anyString(), any(), anyString(), anyString()))
+                .thenReturn(true);
 
-        assertThatThrownBy(() -> paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("399")))
-                .isInstanceOf(BizException.class)
-                .extracting(ex -> ((BizException) ex).getCode())
-                .isEqualTo(ErrorCode.PAYMENT_STATUS_INVALID.getCode());
+        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("399"));
+
+        assertThat(ack.status()).isEqualTo("PAID");
+        assertThat(ack.duplicated()).isFalse();
+        verify(eventPublisher).publish(anyString(), any());
+    }
+
+    /** 并发下已经被别人拉回来了：幂等返回，不重复发事件 */
+    @Test
+    void returnsDuplicatedWhenClosedPaymentWasAlreadyRevived() {
+        when(persistService.requireByPaymentNo("PAY-1"))
+                .thenReturn(payment("CLOSED"))
+                .thenReturn(payment("PAID"));
+        when(persistService.markPaidFromClosed(anyString(), any(), anyString(), anyString()))
+                .thenReturn(false);
+
+        PaymentCallbackAck ack = paymentService.applyChannelPaid("mock", "PAY-1", "TRADE-1", new BigDecimal("399"));
+
+        assertThat(ack.duplicated()).isTrue();
+        verify(eventPublisher, never()).publish(anyString(), any());
     }
 }

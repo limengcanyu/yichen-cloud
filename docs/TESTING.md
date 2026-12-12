@@ -1833,3 +1833,24 @@ select o.status, count(*)
 
 `CANCELLED` 那一行就是僵尸数量。它们是存量的历史数据（本轮只保证不再新增），
 清理需要单独处理。
+
+### 关单之后用户又付了钱
+
+支付单被置 CLOSED 之后仍可能收到钱：收银台没关、渠道延迟、回调迟到。这时候**不能拒**——
+拒绝了，钱在渠道、账上"已关闭"，没有任何人会去退它。
+
+`applyChannelPaid` 对 CLOSED 的处理是"改判"而不是"拒绝"：
+
+| 支付单状态 | 收到已收款回调 | 结果 |
+| --- | --- | --- |
+| WAIT_PAY | 金额一致 | → PAID，发事件 |
+| PAID | 任意 | 幂等返回，不发事件 |
+| CLOSED | 金额一致 | **→ PAID，发事件**，订单侧对已取消订单建退款单 |
+| CLOSED | 金额不一致 | 抛 `PAYMENT_AMOUNT_MISMATCH`，留给人工 |
+
+验这条的是 `scripts/verify-pay-close-race.py` 的 A 段（订单已关单 → 回调 → 自动退款）。
+它第一次在 CI 上就是红的：那版代码对 CLOSED 直接 409，脚本拿到的正是
+`{"code": 5002, "message": "支付单状态不允许该操作"}`。
+
+单测对应 `PaymentChannelPaidTest#revivesClosedPaymentWhenMoneyArrivesLate`；
+旧用例 `rejectsClosedPayment` 已删除——它把错误行为当成了正确断言。
