@@ -40,10 +40,10 @@ STOCK = int(os.environ.get("STOCK", "20"))
 ROUND1 = int(os.environ.get("ROUND1", "120"))
 ROUND2 = int(os.environ.get("ROUND2", "40"))
 # 网关对 order 路由限流 50 QPS。如果一次把请求全打出去，一半会拿到 429，
-# 库存扣减根本没被触发，脚本会"通过"但什么都没验到。所以分批发，每批 40 个、
-# 批间隔 1.3 秒，把速率压在限流线以下——这样失败的请求才是真的被库存拒绝。
-BATCH = int(os.environ.get("BATCH", "40"))
-BATCH_GAP = float(os.environ.get("BATCH_GAP", "1.3"))
+# 库存扣减根本没被触发，脚本会"通过"但什么都没验到。所以分批发，每批 25 个、
+# 批间隔 1.4 秒——留一半余量，CI 机器再慢也不会溢出成 429。
+BATCH = int(os.environ.get("BATCH", "25"))
+BATCH_GAP = float(os.environ.get("BATCH_GAP", "1.4"))
 
 results = []
 run_tag = str(int(time.time()))
@@ -57,6 +57,8 @@ def ok(name, detail=""):
 def bad(name, detail=""):
     results.append((False, name, detail))
     print("[FAIL] {} — {}".format(name, detail))
+    # 第四十七轮漏了这行：步骤红了但 annotations 是空的，只能靠猜
+    print("::error::{} {}".format(name, detail))
 
 
 def sql(schema, statement):
@@ -168,6 +170,12 @@ def main():
         sys.exit(1)
     reset_stock(STOCK + 200)  # 先清场：把之前用例留下的订单取消掉不现实，直接给足库存再重置
     reset_stock(STOCK)
+    # 把基线打出来：如果这里不是 STOCK，后面的 C/G 断言根本没意义，
+    # 先分清是"重置没生效"还是"抢购真的超卖"
+    base_stock = available()
+    print("基线库存：{}（期望 {}）".format(base_stock, STOCK))
+    if base_stock != STOCK:
+        bad("A 重置库存", "available={} 期望={}，库存没重置成功".format(base_stock, STOCK))
     base_deduct = int(sql("yichen_inventory", "select count(*) from t_inventory_log where product_id = {} and type = 'DEDUCT';".format(PRODUCT_ID)))
 
     # B 第一轮：100 并发 × 1 件
