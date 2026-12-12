@@ -233,4 +233,16 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # CI 里步骤日志要 admin 才能下载（403），annotations 只收 ::error::。
+    # 所以任何未捕获异常都必须自己转成 ::error::，否则红了等于没说话。
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        import traceback
+
+        tb = traceback.format_exc()
+        print(tb)
+        print("::error::对账脚本异常 " + " | ".join(tb.strip().splitlines()[-6:])[:900])
+        sys.exit(1)
