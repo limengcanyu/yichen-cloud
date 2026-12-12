@@ -188,10 +188,13 @@ def main():
     shift_payment_time(stale_pay, 40)  # 超过 max-age-minutes=30
     print(f"  超窗口：order={stale_order} payment={stale_pay}")
 
-    check("三个场景都已落到 WAIT_PAY",
-          payment_status(lost_pay) == "WAIT_PAY" and payment_status(closed_pay) == "WAIT_PAY"
-          and payment_status(stale_pay) == "WAIT_PAY",
-          f"{payment_status(lost_pay)}/{payment_status(closed_pay)}/{payment_status(stale_pay)}")
+    # 中间那个现在是 CLOSED：取消订单时已经把关单和支付单同步关掉了（第五十一轮）。
+    # 钱随后才到渠道，所以它落在"订单已取消 + 支付单已关闭"——正是主动查单也要扫 CLOSED 的原因。
+    lost_state, closed_state, stale_state = (
+        payment_status(lost_pay), payment_status(closed_pay), payment_status(stale_pay))
+    check("三个场景都已就位",
+          lost_state == "WAIT_PAY" and closed_state in ("WAIT_PAY", "CLOSED") and stale_state == "WAIT_PAY",
+          f"{lost_state}/{closed_state}/{stale_state}")
 
     print(f"\n[C] 等 {WAIT_SECONDS} 秒（主动查单 60 秒一轮）")
     time.sleep(WAIT_SECONDS)

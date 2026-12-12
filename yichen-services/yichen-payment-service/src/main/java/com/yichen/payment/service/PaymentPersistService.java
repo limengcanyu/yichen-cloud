@@ -106,7 +106,12 @@ public class PaymentPersistService {
      * 只查"冷却过"的，避免用户正在收银台输入时被反复查单。
      */
     /**
-     * 捞出"该去渠道问一下"的支付单。
+     * 捞出"该去渠道问一下"的支付单：待支付的，以及<b>已关闭的</b>。
+     *
+     * <p>为什么连 CLOSED 也要问：关单那一刻问过渠道说没收到钱，但用户之后又付了
+     * （收银台没关、渠道延迟）。只扫 WAIT_PAY 的话，这些钱彻底没人管——账上写着"已关闭"，
+     * 渠道里躺着一笔款。扫到了会走 {@code applyChannelPaid} 的 CLOSED 分支改判为 PAID，
+     * 订单侧自动退款。多打几次渠道接口，换的是不漏钱。
      *
      * <p>两个边界都必须有：
      *
@@ -126,7 +131,7 @@ public class PaymentPersistService {
     public List<PaymentEntity> findStaleWaiting(long staleMinutes, long maxAgeMinutes, long beforeId, int limit) {
         LocalDateTime now = LocalDateTime.now();
         return paymentMapper.selectList(new LambdaQueryWrapper<PaymentEntity>()
-                .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
+                .in(PaymentEntity::getStatus, STATUS_WAIT_PAY, STATUS_CLOSED)
                 .lt(PaymentEntity::getCreateTime, now.minusMinutes(staleMinutes))
                 .ge(PaymentEntity::getCreateTime, now.minusMinutes(maxAgeMinutes))
                 .lt(PaymentEntity::getId, beforeId <= 0 ? Long.MAX_VALUE : beforeId)
@@ -138,7 +143,7 @@ public class PaymentPersistService {
     public long countStaleWaiting(long staleMinutes, long maxAgeMinutes) {
         LocalDateTime now = LocalDateTime.now();
         return paymentMapper.selectCount(new LambdaQueryWrapper<PaymentEntity>()
-                .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
+                .in(PaymentEntity::getStatus, STATUS_WAIT_PAY, STATUS_CLOSED)
                 .lt(PaymentEntity::getCreateTime, now.minusMinutes(staleMinutes))
                 .ge(PaymentEntity::getCreateTime, now.minusMinutes(maxAgeMinutes)));
     }

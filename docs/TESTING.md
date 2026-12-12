@@ -1854,3 +1854,21 @@ select o.status, count(*)
 
 单测对应 `PaymentChannelPaidTest#revivesClosedPaymentWhenMoneyArrivesLate`；
 旧用例 `rejectsClosedPayment` 已删除——它把错误行为当成了正确断言。
+
+### 主动查单必须同时扫 WAIT_PAY 和 CLOSED
+
+关单把支付单置成 CLOSED 之后，用户仍可能在渠道付款。如果查单的 SQL 只写
+`status = 'WAIT_PAY'`，这批单就彻底没人问了——`verify-pay-query.py` 的场景二
+（先取消、后收款）第一次就是这么红的。
+
+```sql
+select * from yichen_payment.t_payment
+ where status in ('WAIT_PAY', 'CLOSED')      -- 两种都要问：钱可能在任何一种状态下到达
+   and create_time < now() - interval 2 minute
+   and create_time > now() - interval 30 minute
+ order by id desc limit 50;
+```
+
+扫到 CLOSED 且渠道已收款 → `applyChannelPaid` 改判 PAID → 订单侧对已取消订单退款。
+
+判断标准不是"这个状态还开着吗"，而是"这笔钱还有可能到吗"。

@@ -104,6 +104,38 @@ E 那一行是这轮最值得看的一行：**钱收了、单关了、退款单 
 `returnsDuplicatedWhenClosedPaymentWasAlreadyRevived`——旧用例把错误行为固化成了断言，
 这也是它没能提前发现问题的原因。
 
+**CI 第二次红：主动查单只扫 WAIT_PAY，支付单一关就成死角。**
+
+修完迟到支付，`verify-pay-query.py` 挂了三个断言：
+
+```
+✗ 三个场景都已落到 WAIT_PAY     WAIT_PAY/CLOSED/WAIT_PAY
+✗ 支付单被补成 PAID（钱确实收了） CLOSED
+✗ 自动建了退款单                 退款单 0 条，钱收了却没退
+```
+
+场景是"先取消订单、渠道后收款"。取消订单现在会把支付单同步关成 CLOSED，
+而主动查单的 SQL 写的是 `status = 'WAIT_PAY'`——**这批单再也不会被问到**。
+钱在渠道、账上 CLOSED，依旧是一条死路。
+
+修法：把 `findStaleWaiting` / `countStaleWaiting` 的状态条件改成
+`status in ('WAIT_PAY', 'CLOSED')`。扫到 CLOSED 的单、渠道说已收款，
+就走上一步刚写的 CLOSED → PAID 改判，事件打过去、订单侧退款。
+
+代价是每轮多打几次渠道接口（窗口内所有已关闭的单），换的是不漏钱。
+
+修完 `verify-pay-query.py` 12/12、`verify-close-sync.py` 7/7、
+`verify-pay-close-race.py` 通过、冒烟 26/26、库存对账 11/11。
+
+这两次红连起来看，其实是同一件事的两面：
+
+| 支付单状态 | 钱可能在渠道 | 谁来兜底 |
+| --- | --- | --- |
+| WAIT_PAY | 是 | 主动查单（回调丢失） |
+| CLOSED | 是（关单后仍然付了） | 主动查单（本轮补上）+ 回调改判 |
+
+只要"钱可能在渠道"，就必须有人定期去问；状态标签只决定问完之后怎么处理。
+
 **没做的**：库里那 1786 条历史僵尸还在，它们的时间戳早已超出查询窗口，不会再被扫，但也
 一条没清。清它们要么写一次性 SQL（`update t_payment set status='CLOSED' where ...`），
 要么加个跨服务的清理任务——前者快但没留流水，后者规范但要再引一个 Feign 调用，
