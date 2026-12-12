@@ -5,6 +5,7 @@ import com.yichen.payment.channel.ChannelTradeResult;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.service.PaymentPersistService;
 import com.yichen.payment.service.PaymentService;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 import org.slf4j.Logger;
@@ -76,12 +77,14 @@ public class PaymentQueryJob {
             fixedDelayString = "${yichen.payment.query.interval:60s}")
     public void queryWaitingPayments() {
         long budgetEnd = System.currentTimeMillis() + maxDurationMillis;
+        // 游标和排序键同构：排序是 (create_time desc, id desc)，翻页就必须带上 create_time
+        LocalDateTime beforeCreateTime = null;
         long beforeId = 0L;
         int scanned = 0;
         int paid = 0;
         for (int batch = 0; batch < maxBatches; batch++) {
             List<PaymentEntity> waiting =
-                    persistService.findStaleWaiting(staleMinutes, maxAgeMinutes, beforeId, batchSize);
+                    persistService.findStaleWaiting(staleMinutes, maxAgeMinutes, beforeCreateTime, beforeId, batchSize);
             if (waiting.isEmpty()) {
                 break;
             }
@@ -96,11 +99,12 @@ public class PaymentQueryJob {
                     log.warn("主动查单处理失败 paymentNo={}", payment.getPaymentNo(), ex);
                 }
             }
-            Long lastId = waiting.get(waiting.size() - 1).getId();
-            if (waiting.size() < batchSize || lastId == null) {
+            PaymentEntity last = waiting.get(waiting.size() - 1);
+            if (waiting.size() < batchSize || last.getCreateTime() == null || last.getId() == null) {
                 break;
             }
-            beforeId = lastId;
+            beforeCreateTime = last.getCreateTime();
+            beforeId = last.getId();
             if (System.currentTimeMillis() >= budgetEnd) {
                 log.warn("主动查单超出单次时间预算，剩余留给下一轮 已扫描={} 已补单={}", scanned, paid);
                 break;

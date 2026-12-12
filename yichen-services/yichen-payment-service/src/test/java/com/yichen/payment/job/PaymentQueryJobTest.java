@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -28,6 +29,8 @@ import org.springframework.test.util.ReflectionTestUtils;
  * 主动查单：渠道没付就什么都不做；金额不一致宁可不动；单笔异常不影响整批。
  */
 class PaymentQueryJobTest {
+
+    private static final java.time.LocalDateTime LAST_CREATE_TIME = java.time.LocalDateTime.of(2026, 12, 12, 10, 0, 0);
 
     private final PaymentPersistService persistService = mock(PaymentPersistService.class);
     private final PaymentService paymentService = mock(PaymentService.class);
@@ -59,7 +62,7 @@ class PaymentQueryJobTest {
 
     @Test
     void skipsWhenNoStalePayment() {
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of());
 
         job.queryWaitingPayments();
@@ -69,7 +72,7 @@ class PaymentQueryJobTest {
 
     @Test
     void skipsWhenChannelSaysUnpaid() {
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid("PAY-1")).thenReturn(Optional.empty());
 
@@ -80,7 +83,7 @@ class PaymentQueryJobTest {
 
     @Test
     void appliesWhenChannelPaidAndAmountMatches() {
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid("PAY-1")).thenReturn(Optional.of(trade("399.00")));
         when(paymentService.applyChannelPaid(eq("mock"), eq("PAY-1"), eq("TRADE-399.00"), any()))
@@ -93,7 +96,7 @@ class PaymentQueryJobTest {
 
     @Test
     void refusesWhenAmountDiffers() {
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid("PAY-1")).thenReturn(Optional.of(trade("0.01")));
 
@@ -104,7 +107,7 @@ class PaymentQueryJobTest {
 
     @Test
     void continuesBatchWhenOnePaymentFails() {
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(payment("PAY-1"), payment("PAY-2")));
         when(queryGateway.queryPaid("PAY-1")).thenThrow(new IllegalStateException("渠道超时"));
         when(queryGateway.queryPaid("PAY-2")).thenReturn(Optional.of(trade("399.00")));
@@ -118,7 +121,7 @@ class PaymentQueryJobTest {
 
     @Test
     void doesNotCountDuplicatedAsFix() {
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid("PAY-1")).thenReturn(Optional.of(trade("399.00")));
         when(paymentService.applyChannelPaid(anyString(), anyString(), anyString(), any()))
@@ -132,7 +135,7 @@ class PaymentQueryJobTest {
 
     @Test
     void swallowsSingleFailureWithoutBreakingBatch() {
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid("PAY-1")).thenReturn(Optional.of(trade("399.00")));
         doThrow(new IllegalStateException("状态已变"))
@@ -151,30 +154,51 @@ class PaymentQueryJobTest {
         for (int i = 0; i < 50; i++) {
             PaymentEntity p = payment("PAY-" + i);
             p.setId((long) (1000 - i));
+            // 游标要和排序键同构：排序是 (create_time desc, id desc)，createTime 为空就不该翻页
+            p.setCreateTime(LAST_CREATE_TIME);
             full.add(p);
         }
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), eq(0L), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), isNull(), eq(0L), anyInt()))
                 .thenReturn(full);
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), eq(951L), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), eq(LAST_CREATE_TIME), eq(951L), anyInt()))
                 .thenReturn(List.of());
         when(queryGateway.queryPaid(anyString())).thenReturn(Optional.empty());
 
         job.queryWaitingPayments();
 
         // 第二批必须从第一批最后一条的 id 继续（951 = 1000 - 49）
-        verify(persistService).findStaleWaiting(anyLong(), anyLong(), eq(951L), anyInt());
+        verify(persistService).findStaleWaiting(anyLong(), anyLong(), eq(LAST_CREATE_TIME), eq(951L), anyInt());
+    }
+
+    /** 满批但末行没有 create_time：不能翻页，否则游标永远是同一个位置，死循环 */
+    @Test
+    void should_not_page_when_last_row_lacks_create_time() {
+        List<PaymentEntity> full = new java.util.ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            PaymentEntity p = payment("PAY-" + i);
+            p.setId((long) (1000 - i));
+            full.add(p); // 故意不设 createTime
+        }
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
+                .thenReturn(full);
+        when(queryGateway.queryPaid(anyString())).thenReturn(Optional.empty());
+
+        job.queryWaitingPayments();
+
+        verify(persistService, org.mockito.Mockito.times(1))
+                .findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt());
     }
 
     /** 不满一批说明扫到底了，不该再发一次空查询 */
     @Test
     void should_stop_when_batch_not_full() {
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt()))
                 .thenReturn(List.of(payment("PAY-1")));
         when(queryGateway.queryPaid(anyString())).thenReturn(Optional.empty());
 
         job.queryWaitingPayments();
 
         verify(persistService, org.mockito.Mockito.times(1))
-                .findStaleWaiting(anyLong(), anyLong(), anyLong(), anyInt());
+                .findStaleWaiting(anyLong(), anyLong(), any(), anyLong(), anyInt());
     }
 }

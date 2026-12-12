@@ -179,15 +179,24 @@ public class PaymentPersistService {
      *
      * <p>{@code beforeId} 是翻页游标（不含），传 0 表示从最新开始。
      */
-    public List<PaymentEntity> findStaleWaiting(long staleMinutes, long maxAgeMinutes, long beforeId, int limit) {
+    public List<PaymentEntity> findStaleWaiting(
+            long staleMinutes, long maxAgeMinutes, LocalDateTime beforeCreateTime, long beforeId, int limit) {
         LocalDateTime now = LocalDateTime.now();
-        return paymentMapper.selectList(new LambdaQueryWrapper<PaymentEntity>()
+        LambdaQueryWrapper<PaymentEntity> wrapper = new LambdaQueryWrapper<PaymentEntity>()
                 .in(PaymentEntity::getStatus, STATUS_WAIT_PAY, STATUS_CLOSED)
                 .lt(PaymentEntity::getCreateTime, now.minusMinutes(staleMinutes))
-                .ge(PaymentEntity::getCreateTime, now.minusMinutes(maxAgeMinutes))
-                .lt(PaymentEntity::getId, beforeId <= 0 ? Long.MAX_VALUE : beforeId)
+                .ge(PaymentEntity::getCreateTime, now.minusMinutes(maxAgeMinutes));
+        if (beforeCreateTime != null) {
+            // 翻页游标必须和排序键一致：排序按 (create_time, id)，游标还只看 id 的话，
+            // 跨秒边界的单会被跳过或重复
+            wrapper.and(w -> w.lt(PaymentEntity::getCreateTime, beforeCreateTime)
+                    .or(x ->
+                            x.eq(PaymentEntity::getCreateTime, beforeCreateTime).lt(PaymentEntity::getId, beforeId)));
+        }
+        wrapper.orderByDesc(PaymentEntity::getCreateTime)
                 .orderByDesc(PaymentEntity::getId)
-                .last("limit " + limit));
+                .last("limit " + limit);
+        return paymentMapper.selectList(wrapper);
     }
 
     /** 窗口内待支付单总数，用于判断是否已经扫完一圈 */
