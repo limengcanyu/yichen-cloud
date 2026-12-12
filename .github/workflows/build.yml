@@ -219,6 +219,12 @@ jobs:
       - name: 退款渠道超时（结果未知不重试 / 人工收尾）
         run: python3 scripts/verify-refund-timeout.py
 
+      # 选单用 id 升序时，队头那批单一长期失败就永远占着 limit 的位置，后面的单饿死。
+      # 这一步造 60 笔 id 与 update_time 反着排的单，验证一轮取的是"最老"的 50 笔，
+      # 而不是 id 最小的 50 笔。
+      - name: 退款重试不饿死（选单按 update_time 轮转）
+        run: python3 scripts/verify-refund-retry-fairness.py
+
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
         run: python3 scripts/verify-dlt.py
 
