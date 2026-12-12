@@ -65,13 +65,42 @@ public class PaymentPersistService {
      * 建单超过 N 分钟仍待支付的单子，给主动查单用。
      * 只查"冷却过"的，避免用户正在收银台输入时被反复查单。
      */
-    public List<PaymentEntity> findStaleWaiting(long staleMinutes, int limit) {
-        LocalDateTime threshold = LocalDateTime.now().minusMinutes(staleMinutes);
+    /**
+     * 捞出"该去渠道问一下"的支付单。
+     *
+     * <p>两个边界都必须有：
+     *
+     * <ul>
+     *   <li>{@code staleMinutes} 下限：刚建的单用户可能正在付，问了也是白问。
+     *   <li>{@code maxAgeMinutes} 上限：订单 15 分钟就超时关单了，比这老得多的单早就没意义。
+     *       更要紧的是它挡住了历史僵尸——库里曾积压 1779 条"订单已取消、支付单还 WAIT_PAY"的记录，
+     *       不设上限的话它们永远占着队伍头部。
+     * </ul>
+     *
+     * <p><b>为什么是倒序</b>：曾经用 {@code orderByAsc(id) + limit 50}，积压 1784 条时新单排在
+     * 第 1784 位，每轮捞到的都是同一批老单，回调真丢了也永远补不上——而这条丢的就是用户的钱。
+     * 改倒序后从最新的单开始问，前几批就能覆盖到真正需要注意的那批。
+     *
+     * <p>{@code beforeId} 是翻页游标（不含），传 0 表示从最新开始。
+     */
+    public List<PaymentEntity> findStaleWaiting(long staleMinutes, long maxAgeMinutes, long beforeId, int limit) {
+        LocalDateTime now = LocalDateTime.now();
         return paymentMapper.selectList(new LambdaQueryWrapper<PaymentEntity>()
                 .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
-                .lt(PaymentEntity::getCreateTime, threshold)
-                .orderByAsc(PaymentEntity::getId)
+                .lt(PaymentEntity::getCreateTime, now.minusMinutes(staleMinutes))
+                .ge(PaymentEntity::getCreateTime, now.minusMinutes(maxAgeMinutes))
+                .lt(PaymentEntity::getId, beforeId <= 0 ? Long.MAX_VALUE : beforeId)
+                .orderByDesc(PaymentEntity::getId)
                 .last("limit " + limit));
+    }
+
+    /** 窗口内待支付单总数，用于判断是否已经扫完一圈 */
+    public long countStaleWaiting(long staleMinutes, long maxAgeMinutes) {
+        LocalDateTime now = LocalDateTime.now();
+        return paymentMapper.selectCount(new LambdaQueryWrapper<PaymentEntity>()
+                .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
+                .lt(PaymentEntity::getCreateTime, now.minusMinutes(staleMinutes))
+                .ge(PaymentEntity::getCreateTime, now.minusMinutes(maxAgeMinutes)));
     }
 
     public PaymentEntity requireByPaymentNo(String paymentNo) {

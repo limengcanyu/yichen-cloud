@@ -17,11 +17,18 @@ import org.springframework.stereotype.Component;
 /**
  * 主动查单：回调是"对方来告诉你"，会丢；查单是"我去问对方"，不会丢。
  *
- * <p>只捞"建单已经超过 stale-minutes 仍待支付"的支付单——刚建的没必要查，
- * 用户可能正在收银台输密码。查到渠道已收款且金额一致，就复用回调那条路径推进支付单
- * （{@code applyChannelPaid} 里的条件更新保证和真回调撞车时只会有一次生效、只发一次事件）。
+ * <p>只捞"建单已经超过 stale-minutes 仍待支付"的支付单——刚建的没必要查，用户可能正在收银台
+ * 输密码；同时只捞 max-age-minutes 以内的——订单 15 分钟就超时关单了，更老的问了也没意义。
+ *
+ * <p>查到渠道已收款且金额一致，就复用回调那条路径推进支付单（{@code applyChannelPaid} 里的
+ * 条件更新保证和真回调撞车时只会有一次生效、只发一次事件）。
  *
  * <p>这一步同样能救"订单已被超时关单、钱却收了"：订单侧消费事件时发现已 CANCELLED，会自动建退款单。
+ *
+ * <p><b>为什么从最新的单开始查，还要在一轮里翻页</b>：原来是 {@code orderByAsc(id) + limit 50}。
+ * 库里积压 1784 条待支付单时（其中 1779 条是"订单早取消、支付单没关"的僵尸），新单排在第
+ * 1784 位，每轮捞到的都是同一批最老的单，回调真丢了也永远补不上——这一条丢的就是用户的钱。
+ * 改成倒序 + 单轮翻页：最新单立刻进第一批，窗口内的单在一轮里全部走一遍。
  */
 @Component
 @ConditionalOnProperty(prefix = "yichen.payment.query", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -36,8 +43,19 @@ public class PaymentQueryJob {
     @Value("${yichen.payment.query.stale-minutes:2}")
     private long staleMinutes = 2L;
 
+    /** 超过这个年龄的待支付单不再问——订单早就超时关单了，问了也是白打渠道接口 */
+    @Value("${yichen.payment.query.max-age-minutes:30}")
+    private long maxAgeMinutes = 30L;
+
     @Value("${yichen.payment.query.batch-size:50}")
     private int batchSize = 50;
+
+    /** 一轮最多翻几页。窗口内的单正常远小于这个数，超了说明单量异常，留给下一轮 */
+    @Value("${yichen.payment.query.max-batches:10}")
+    private int maxBatches = 10;
+
+    @Value("${yichen.payment.query.max-duration-millis:20000}")
+    private long maxDurationMillis = 20_000L;
 
     /** 支付单上没记渠道时（本地建单不带渠道）用哪个渠道去查 */
     @Value("${yichen.payment.query.default-channel:mock}")
@@ -54,22 +72,40 @@ public class PaymentQueryJob {
             initialDelayString = "${yichen.payment.query.initial-delay:45s}",
             fixedDelayString = "${yichen.payment.query.interval:60s}")
     public void queryWaitingPayments() {
-        List<PaymentEntity> waiting = persistService.findStaleWaiting(staleMinutes, batchSize);
-        if (waiting.isEmpty()) {
-            return;
-        }
+        long budgetEnd = System.currentTimeMillis() + maxDurationMillis;
+        long beforeId = 0L;
+        int scanned = 0;
         int paid = 0;
-        for (PaymentEntity payment : waiting) {
-            try {
-                if (queryAndApply(payment)) {
-                    paid++;
+        for (int batch = 0; batch < maxBatches; batch++) {
+            List<PaymentEntity> waiting =
+                    persistService.findStaleWaiting(staleMinutes, maxAgeMinutes, beforeId, batchSize);
+            if (waiting.isEmpty()) {
+                break;
+            }
+            scanned += waiting.size();
+            for (PaymentEntity payment : waiting) {
+                try {
+                    if (queryAndApply(payment)) {
+                        paid++;
+                    }
+                } catch (RuntimeException ex) {
+                    // 单笔异常不影响整批，下一轮还会捞到
+                    log.warn("主动查单处理失败 paymentNo={}", payment.getPaymentNo(), ex);
                 }
-            } catch (RuntimeException ex) {
-                // 单笔异常不影响整批，下一轮还会捞到
-                log.warn("主动查单处理失败 paymentNo={}", payment.getPaymentNo(), ex);
+            }
+            Long lastId = waiting.get(waiting.size() - 1).getId();
+            if (waiting.size() < batchSize || lastId == null) {
+                break;
+            }
+            beforeId = lastId;
+            if (System.currentTimeMillis() >= budgetEnd) {
+                log.warn("主动查单超出单次时间预算，剩余留给下一轮 已扫描={} 已补单={}", scanned, paid);
+                break;
             }
         }
-        log.info("主动查单完成 扫描={} 补单={}", waiting.size(), paid);
+        if (scanned > 0) {
+            log.info("主动查单完成 扫描={} 补单={}", scanned, paid);
+        }
     }
 
     private boolean queryAndApply(PaymentEntity payment) {

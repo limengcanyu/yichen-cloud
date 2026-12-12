@@ -75,10 +75,17 @@ yichen:
     # 主动查单：回调丢失时反查渠道，把"付了钱但订单还是待支付"捞回来
     query:
       enabled: true
+      # 低于这个年龄的待支付单不查：用户可能正在收银台输密码
       stale-minutes: 2
+      # 高于这个年龄的不再查：订单 15 分钟就超时关单了，更老的问了也是白打渠道接口。
+      # 顺带挡住历史僵尸单（订单已取消、支付单还 WAIT_PAY），否则它们永远占着队伍头部
+      max-age-minutes: 30
       interval: 60s
       initial-delay: 45s
       batch-size: 50
+      # 一轮最多翻 10 页（500 条）。窗口内的单正常远小于这个数
+      max-batches: 10
+      max-duration-millis: 20000
       default-channel: mock
     callback:
       # 时间戳允许偏差，超出即视为重放
