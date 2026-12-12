@@ -47,6 +47,22 @@ def bad(name, detail=""):
     print("[FAIL] {} — {}".format(name, detail))
 
 
+def wait_until(probe, timeout, interval=1.0):
+    """反复探到成立为止，返回 (是否成立, 最后一次的描述, 耗时秒)。
+
+    Redis 停/起之后，连接池暴露坏连接、重建连接都要时间，本地 3 秒够、CI 上不一定。
+    原来写死 time.sleep(3)，慢机器上就会出现"本地绿、CI 红"的假红——被验证的语义
+    （降级查库 / fail-closed / 缓存回写）没变，只是恢复窗口要留够。
+    """
+    start = time.time()
+    detail = ""
+    while True:
+        good, detail = probe()
+        if good or time.time() - start >= timeout:
+            return good, detail, time.time() - start
+        time.sleep(interval)
+
+
 def sql(schema, statement):
     r = subprocess.run(
         [*COMPOSE, "exec", "-T", "mysql", "mysql", "-uroot", "-pyichen123456", "-N", "-B", schema, "-e", statement],
@@ -141,26 +157,36 @@ def main():
     db_value = int(sql("yichen_inventory", "select available from t_inventory where product_id = {};".format(PRODUCT_ID)))
     print("停掉 redis…")
     set_redis("stop")
-    time.sleep(3)  # 让连接池把坏连接暴露出来
 
-    st, body = http("GET", GATEWAY + "/api/inventory/{}".format(PRODUCT_ID), token=token)
-    got = (body.get("data") or {}).get("available")
-    if st == 200 and got == db_value:
-        ok("B Redis 停：库存查询降级查库", "status=200 available={}（DB 一致）".format(got))
-    else:
-        bad("B Redis 停：库存查询降级查库", "status={} 返回={} 数据库={}".format(st, got, db_value))
+    def inventory_probe():
+        st, body = http("GET", GATEWAY + "/api/inventory/{}".format(PRODUCT_ID), token=token)
+        got = (body.get("data") or {}).get("available")
+        return (st == 200 and got == db_value), "status={} available={}（数据库 {}）".format(st, got, db_value)
 
-    st, body = http("GET", GATEWAY + "/api/products/{}".format(PRODUCT_ID), token=token)
-    if st == 200:
-        ok("C Redis 停：商品详情降级查库", "status=200")
-    else:
-        bad("C Redis 停：商品详情降级查库", "status={}".format(st))
+    def product_probe():
+        st, _ = http("GET", GATEWAY + "/api/products/{}".format(PRODUCT_ID), token=token)
+        return st == 200, "status={}".format(st)
 
-    st, body = place_order(token, "down")
-    if st == 503:
-        ok("D Redis 停：下单 fail-closed", "status=503 {}".format(body.get("message", "")))
+    good, detail, cost = wait_until(inventory_probe, 20)
+    (ok if good else bad)("B Redis 停：库存查询降级查库", "{}，等了 {:.1f} 秒".format(detail, cost))
+
+    good, detail, cost = wait_until(product_probe, 20)
+    (ok if good else bad)("C Redis 停：商品详情降级查库", "{}，等了 {:.1f} 秒".format(detail, cost))
+
+    # D 只容忍一种瞬态：500（服务端还没把坏连接暴露出来就抛了别的异常）。200 立刻判死——
+    # 那是真的没守住。503 是唯一正确答案。
+    order_status = 0
+    order_detail = ""
+    for _ in range(6):
+        order_status, body = place_order(token, "down")
+        order_detail = "status={} {}".format(order_status, body.get("message", ""))
+        if order_status != 500:
+            break
+        time.sleep(2)
+    if order_status == 503:
+        ok("D Redis 停：下单 fail-closed", order_detail)
     else:
-        bad("D Redis 停：下单 fail-closed", "status={}（期望 503，拿到别的说明幂等没守住或直接 500）".format(st))
+        bad("D Redis 停：下单 fail-closed", "{}（期望 503）".format(order_detail))
 
     # E/F Redis 起
     print("恢复 redis…")
@@ -168,25 +194,33 @@ def main():
     if not wait_redis_ready():
         bad("E Redis 恢复", "30 秒内 PING 不通")
         return finish()
-    time.sleep(5)  # 给连接池重建一点时间
+    time.sleep(3)  # 给连接池重建一点时间（这一步之后仍会轮询，不靠它保证）
 
     redis("DEL", INVENTORY_KEY)
-    st, _ = http("GET", GATEWAY + "/api/inventory/{}".format(PRODUCT_ID), token=token)
-    ttl = redis("TTL", INVENTORY_KEY)
-    if st == 200 and ttl.isdigit() and int(ttl) > 0:
-        ok("E Redis 恢复：缓存重新写入", "TTL={}".format(ttl))
-    else:
-        bad("E Redis 恢复：缓存重新写入", "status={} TTL={}".format(st, ttl))
 
-    st, body = place_order(token, "up")
-    order_no = (body.get("data") or {}).get("orderNo")
-    if st == 200:
-        ok("F Redis 恢复：下单正常", "orderNo={}".format(order_no))
-        # 取消掉，把库存还回去——这个脚本跑多轮不该让 1001 越来越少
-        if order_no:
-            http("POST", GATEWAY + "/api/orders/{}/cancel".format(order_no), token=token, body={})
-    else:
-        bad("F Redis 恢复：下单正常", "status={}".format(st))
+    def cache_back():
+        st, _ = http("GET", GATEWAY + "/api/inventory/{}".format(PRODUCT_ID), token=token)
+        ttl = redis("TTL", INVENTORY_KEY)
+        good = st == 200 and ttl.isdigit() and int(ttl) > 0
+        return good, "status={} TTL={}".format(st, ttl or "无")
+
+    good, detail, cost = wait_until(cache_back, 25)
+    (ok if good else bad)("E Redis 恢复：缓存重新写入", "{}，等了 {:.1f} 秒".format(detail, cost))
+
+    placed = []
+
+    def order_back():
+        st, body = place_order(token, "up")
+        order_no = (body.get("data") or {}).get("orderNo")
+        if st == 200 and order_no:
+            placed.append(order_no)
+        return st == 200, "status={} orderNo={}".format(st, order_no or "无")
+
+    good, detail, cost = wait_until(order_back, 20, interval=2)
+    (ok if good else bad)("F Redis 恢复：下单正常", "{}，等了 {:.1f} 秒".format(detail, cost))
+    # 取消掉，把库存还回去——这个脚本跑多轮不该让 1001 越来越少
+    for order_no in placed:
+        http("POST", GATEWAY + "/api/orders/{}/cancel".format(order_no), token=token, body={})
     return finish()
 
 
