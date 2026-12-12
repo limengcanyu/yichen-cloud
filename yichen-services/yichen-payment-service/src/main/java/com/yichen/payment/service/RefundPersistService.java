@@ -151,10 +151,24 @@ public class RefundPersistService {
     }
 
     /** 待处理的退款单（含上次失败的），失败次数未达上限才会被捞出来 */
-    public List<RefundEntity> findRetryable(int maxAttempts, int limit) {
+    /**
+     * 捞一批可以重试的退款单。
+     *
+     * <p>排序键是 {@code update_time} 而不是 {@code id}。id 永不变，队头那批单一旦长期失败
+     * （渠道持续拒绝、或每轮预算只够做前几笔），它们会永远占住 limit 的位置，后面的单饿死。
+     * {@code update_time} 每次状态变化都会刷新（表上是 ON UPDATE CURRENT_TIMESTAMP，
+     * 抢执行租约也刷新），所以失败一次就自动排到队尾——天然轮转。
+     *
+     * <p>{@code minGapSeconds} 再排除"刚动过"的单：否则一张单失败后下一轮立刻又被选中，
+     * 等于没轮到别人。
+     */
+    public List<RefundEntity> findRetryable(int maxAttempts, int limit, int minGapSeconds) {
+        LocalDateTime before = LocalDateTime.now().minusSeconds(Math.max(minGapSeconds, 0));
         return refundMapper.selectList(new LambdaQueryWrapper<RefundEntity>()
                 .in(RefundEntity::getStatus, STATUS_REQUIRED, STATUS_REFUNDING)
                 .lt(RefundEntity::getAttempts, maxAttempts)
+                .lt(RefundEntity::getUpdateTime, before)
+                .orderByAsc(RefundEntity::getUpdateTime)
                 .orderByAsc(RefundEntity::getId)
                 .last("limit " + limit));
     }

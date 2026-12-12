@@ -3,6 +3,7 @@ package com.yichen.payment.controller;
 import com.yichen.api.dto.RefundCreateRequest;
 import com.yichen.api.dto.RefundInfoDTO;
 import com.yichen.common.core.api.Result;
+import com.yichen.payment.service.RefundRetryRunner;
 import com.yichen.payment.service.RefundService;
 import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.validation.Valid;
@@ -20,9 +21,11 @@ import org.springframework.web.bind.annotation.RestController;
 public class InternalRefundController {
 
     private final RefundService refundService;
+    private final RefundRetryRunner retryRunner;
 
-    public InternalRefundController(RefundService refundService) {
+    public InternalRefundController(RefundService refundService, RefundRetryRunner retryRunner) {
         this.refundService = refundService;
+        this.retryRunner = retryRunner;
     }
 
     /** 建退款单（按订单号幂等），订单服务在"关单后收到支付成功"时调用 */
@@ -53,6 +56,17 @@ public class InternalRefundController {
     @GetMapping("/unknown/count")
     public Result<Long> unknownCount() {
         return Result.ok(refundService.countUnknown());
+    }
+
+    /**
+     * 手工跑一轮退款重试，和定时任务走同一条路径。
+     *
+     * <p>存在的理由：定时任务是 60 秒一轮且不能手工触发，排障时"再跑一次看看"没法做；
+     * 验证脚本也需要一个确定的触发点，否则只能干等。返回本轮扫到几笔、成功几笔、留到下一轮几笔。
+     */
+    @PostMapping("/retry/run")
+    public Result<RefundRetryRunner.Summary> retryNow() {
+        return Result.ok(retryRunner.runOnce());
     }
 
     @GetMapping("/by-order/{orderNo}")
