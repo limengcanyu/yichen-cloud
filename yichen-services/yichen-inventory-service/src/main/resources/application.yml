@@ -26,6 +26,10 @@ spring:
       maximum-pool-size: 30
       minimum-idle: 5
       connection-timeout: 3000
+      # 行锁等待 3 秒就放弃。默认是 50 秒，比 order 那边的 Feign read-timeout(5s) 长得多：
+      # order 5 秒后已经断开并回滚，inventory 还在等锁，等到了照样把扣减提交——
+      # 结果就是"有 DEDUCT 流水、没有订单"的孤儿数据。压到 5 秒以内，让本事务先失败。
+      connection-init-sql: SET SESSION innodb_lock_wait_timeout = 3
   data:
     redis:
       host: ${REDIS_HOST:127.0.0.1}
