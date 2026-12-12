@@ -1691,3 +1691,79 @@ curl -s ".../check-runs/<check_run_id>/annotations"
 
 步骤日志（`actions/jobs/<job_id>/logs`、artifact zip）都要仓库 admin，公开仓库也一样拿不到。
 所以脚本里每一处失败都必须 `print("::error::...")`，否则 CI 红了等于没说话。
+
+## 主动查单：回调丢失的兜底
+
+回调是"对方来告诉你"，会丢；查单是"我去问对方"，不会丢。这一节验的是兜底那条路。
+
+### 手跑
+
+```bash
+python3 scripts/verify-pay-query.py
+```
+
+三个场景**一起造、只等一轮**（各等 75 秒就是 225 秒，CI 扛不住）：
+
+| 场景 | 造法 | 期望 |
+| --- | --- | --- |
+| 回调丢失 | 下单 → `confirmPaid` → 支付单时间前移 5 分钟 | 订单 PAID、支付单 PAID、`DEDUCT=1 ROLLBACK=0` |
+| 订单已取消后收款 | 下单 → 取消 → `confirmPaid` → 时间前移 | 支付单 PAID、**自动建退款单** |
+| 超出时间窗 | 下单 → `confirmPaid` → 时间前移 40 分钟 | 订单仍 PENDING_PAYMENT（不查） |
+
+`confirmPaid` 是 `POST /internal/mock-channel/trades/{paymentNo}?amount=X`，直连 8205 带
+`X-Internal-Key`。它只把"渠道侧状态"标记为已收款，**不推送回调**——这就是回调丢失。
+
+### 为什么必须倒序 + 时间窗
+
+曾经是 `orderByAsc(id) + limit 50`。实跑数据：
+
+```
+WAIT_PAY 支付单总数       1784
+新单的排名                1784
+其中订单已 CANCELLED      1779   ← 关单时没同步关支付单留下的僵尸
+```
+
+每轮扫最老的 50 条，全是僵尸，新单永远在队尾。日志清一色 `扫描=50 补单=0`。
+
+修完 `扫描=2 补单=1`。查 SQL 要带上两个边界：
+
+```sql
+select * from yichen_payment.t_payment
+ where status = 'WAIT_PAY'
+   and create_time < now() - interval 2 minute     -- 下限：用户可能正在付
+   and create_time > now() - interval 30 minute    -- 上限：订单早就超时关单了
+ order by id desc limit 50;                        -- 倒序：最新的先问
+```
+
+### 和库存对账是同一个 bug 模式
+
+第五十轮（主动查单）和第四十九轮（库存对账）撞的是同一件事：**分页从头扫 + 表只增不减**。
+两处的修法不一样，因为语义不同：
+
+| | 库存对账 | 主动查单 |
+| --- | --- | --- |
+| 一条记录要扫几次 | 一次（回补后就该消失） | 每轮都扫（用户可能刚付） |
+| 游标 | 跨轮持久化到 Redis | 只在单轮内翻页，轮间重置 |
+| 排序 | 正序（历史孤儿也要清） | 倒序（新单优先） |
+
+判断标准是：**这条记录处理完之后还会不会再需要处理**。不会再需要 → 持久化游标；还会 → 时间窗 + 倒序。
+
+### 负向验证
+
+把 `yichen.payment.query.max-age-minutes` 改成 120，E 段两项立刻红：
+
+```
+✗ 超出时间窗的单不被查  订单状态 PAID，说明 max-age-minutes 没生效
+✗ 超窗口的支付单保持 WAIT_PAY  PAID
+```
+
+### 脚本就绪探测不能只看 /actuator/health
+
+payment 刚重建时网关健康，但 order 侧 Feign 熔断还没恢复，第一单直接 503，脚本在造场景
+阶段就崩。现在用一个探针单把 order→payment 整条链路走通再开始（最多等 90 秒，失败会打
+`::error::`）。
+
+### 1779 条僵尸支付单从哪来
+
+订单超时关单时只改订单状态，没有同步关支付单。这些记录不影响正确性（时间窗外，不再被查），
+但会污染统计口径。彻底的修法是关单时跨服务调 payment 的关闭接口——留给下一轮。
