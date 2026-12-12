@@ -8,6 +8,7 @@ import com.yichen.api.client.ProductClient;
 import com.yichen.api.client.RefundClient;
 import com.yichen.api.dto.InventoryDeductRequest;
 import com.yichen.api.dto.InventoryItemRequest;
+import com.yichen.api.dto.OrderStatusDTO;
 import com.yichen.api.dto.PaymentCreateRequest;
 import com.yichen.api.dto.PaymentCreateResponse;
 import com.yichen.api.dto.ProductDTO;
@@ -212,6 +213,20 @@ public class OrderService {
     /** 内部对账用：只关心订单在不在，不加权限判断（调用方是服务，不是用户） */
     public boolean exists(String orderNo) {
         return persistService.existsByOrderNo(orderNo);
+    }
+
+    /**
+     * 内部用：订单当前状态，给支付服务清理僵尸单。
+     *
+     * <p>订单不存在时返回 {@code status=MISSING} 而不是 null——null 留给了"查询失败"，
+     * 让调用方能分清"这单真的没了"（可以清理）和"我现在不知道"（必须跳过）。
+     */
+    public OrderStatusDTO statusOf(String orderNo) {
+        OrderEntity order = persistService.findByOrderNo(orderNo);
+        if (order == null) {
+            return new OrderStatusDTO(orderNo, OrderStatusDTO.STATUS_MISSING);
+        }
+        return new OrderStatusDTO(orderNo, order.getStatus());
     }
 
     public OrderResponse detail(String orderNo) {

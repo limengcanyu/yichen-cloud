@@ -1,5 +1,6 @@
 package com.yichen.api.client;
 
+import com.yichen.api.dto.OrderStatusDTO;
 import com.yichen.common.core.api.Result;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.common.core.exception.BizExceptions;
@@ -23,12 +24,24 @@ public class OrderInternalClientFallbackFactory implements FallbackFactory<Order
     @Override
     public OrderInternalClient create(Throwable cause) {
         BizException bizException = BizExceptions.isBusiness(cause) ? BizExceptions.find(cause) : null;
-        return orderNo -> {
-            if (bizException != null) {
-                throw bizException;
+        return new OrderInternalClient() {
+            @Override
+            public Result<Boolean> exists(String orderNo) {
+                if (bizException != null) {
+                    throw bizException;
+                }
+                log.warn("对账查询订单是否存在失败，本轮跳过 orderNo={}", orderNo, cause);
+                return Result.ok(null);
             }
-            log.warn("对账查询订单是否存在失败，本轮跳过 orderNo={}", orderNo, cause);
-            return Result.ok(null);
+
+            @Override
+            public Result<OrderStatusDTO> statusOf(String orderNo) {
+                if (bizException != null) {
+                    throw bizException;
+                }
+                log.warn("查询订单状态失败，本轮跳过 orderNo={}", orderNo, cause);
+                return Result.ok(null);
+            }
         };
     }
 }

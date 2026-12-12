@@ -1,5 +1,6 @@
 package com.yichen.order.controller;
 
+import com.yichen.api.dto.OrderStatusDTO;
 import com.yichen.common.core.api.Result;
 import com.yichen.order.service.OrderService;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -25,5 +26,11 @@ public class InternalOrderController {
     @GetMapping("/{orderNo}/exists")
     public Result<Boolean> exists(@PathVariable("orderNo") String orderNo) {
         return Result.ok(orderService.exists(orderNo));
+    }
+
+    /** 支付服务清理僵尸单用：订单还在等付款、还是已经关了 */
+    @GetMapping("/{orderNo}/status")
+    public Result<OrderStatusDTO> status(@PathVariable("orderNo") String orderNo) {
+        return Result.ok(orderService.statusOf(orderNo));
     }
 }
