@@ -87,6 +87,17 @@ yichen:
       max-batches: 10
       max-duration-millis: 20000
       default-channel: mock
+    # 存量僵尸单清理：订单已取消、支付单还 WAIT_PAY 的历史数据。
+    # 关单同步上线后不再新增，这个任务只负责把存量收干净（清完就一直是 0）
+    zombie-cleanup:
+      enabled: true
+      interval: 300s
+      initial-delay: 90s
+      # 只动这个年龄之外的单：正在付款的不碰。生产可以按存量多少临时调小
+      min-age-minutes: 60
+      batch-size: 100
+      max-batches: 5
+      max-duration-millis: 20000
     callback:
       # 时间戳允许偏差，超出即视为重放
       max-skew: 5m

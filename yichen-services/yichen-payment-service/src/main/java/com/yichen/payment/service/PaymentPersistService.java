@@ -5,7 +5,9 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.payment.entity.PaymentEntity;
+import com.yichen.payment.entity.PaymentStatusLogEntity;
 import com.yichen.payment.mapper.PaymentMapper;
+import com.yichen.payment.mapper.PaymentStatusLogMapper;
 import java.time.LocalDateTime;
 import java.util.List;
 import org.springframework.stereotype.Service;
@@ -23,9 +25,11 @@ public class PaymentPersistService {
     private static final String STATUS_CLOSED = "CLOSED";
 
     private final PaymentMapper paymentMapper;
+    private final PaymentStatusLogMapper statusLogMapper;
 
-    public PaymentPersistService(PaymentMapper paymentMapper) {
+    public PaymentPersistService(PaymentMapper paymentMapper, PaymentStatusLogMapper statusLogMapper) {
         this.paymentMapper = paymentMapper;
+        this.statusLogMapper = statusLogMapper;
     }
 
     /**
@@ -60,6 +64,53 @@ public class PaymentPersistService {
                         .set(PaymentEntity::getChannel, channel)
                         .set(PaymentEntity::getChannelTradeNo, channelTradeNo));
         return rows > 0;
+    }
+
+    /**
+     * 捞出"订单已经没了、支付单还挂着 WAIT_PAY"的候选单，给存量清理用。
+     *
+     * <p>只查足够老的（{@code minAgeMinutes} 之外）：刚建的单正在被用户付款，
+     * 这时候去问订单状态、去关支付单，纯属添乱。正序从最老的开始——存量的都在头上，
+     * 清完一批少一批。
+     *
+     * <p>这里**不判断**订单状态。订单在不在、是什么状态，只有订单服务知道，
+     * 必须一条一条去问，不能靠本地字段猜。
+     */
+    public List<PaymentEntity> findZombieCandidates(long minAgeMinutes, long afterId, int limit) {
+        LocalDateTime deadline = LocalDateTime.now().minusMinutes(minAgeMinutes);
+        return paymentMapper.selectList(new LambdaQueryWrapper<PaymentEntity>()
+                .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
+                .lt(PaymentEntity::getCreateTime, deadline)
+                .gt(PaymentEntity::getId, afterId)
+                .orderByAsc(PaymentEntity::getId)
+                .last("limit " + limit));
+    }
+
+    /**
+     * 把僵尸支付单关掉，并留一条流水：改状态和记流水在同一个事务里。
+     *
+     * <p>条件更新只对 WAIT_PAY 生效：清理任务跑得慢，期间用户真付了钱，这里会返回 0 行，
+     * 回调那条路已经把它推进成 PAID，不能覆盖。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean closeAsZombie(PaymentEntity payment, String reason) {
+        int rows = paymentMapper.update(
+                null,
+                new LambdaUpdateWrapper<PaymentEntity>()
+                        .eq(PaymentEntity::getPaymentNo, payment.getPaymentNo())
+                        .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
+                        .set(PaymentEntity::getStatus, STATUS_CLOSED));
+        if (rows == 0) {
+            return false;
+        }
+        PaymentStatusLogEntity log = new PaymentStatusLogEntity();
+        log.setPaymentNo(payment.getPaymentNo());
+        log.setOrderNo(payment.getOrderNo());
+        log.setFromStatus(STATUS_WAIT_PAY);
+        log.setToStatus(STATUS_CLOSED);
+        log.setReason(reason);
+        statusLogMapper.insert(log);
+        return true;
     }
 
     /**

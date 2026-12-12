@@ -5,6 +5,8 @@ import com.yichen.api.dto.PaymentCreateRequest;
 import com.yichen.api.dto.PaymentCreateResponse;
 import com.yichen.api.dto.PaymentInfoDTO;
 import com.yichen.common.core.api.Result;
+import com.yichen.payment.dto.ZombieCleanupResult;
+import com.yichen.payment.job.PaymentZombieCleanupJob;
 import com.yichen.payment.service.PaymentService;
 import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.validation.Valid;
@@ -13,6 +15,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @Hidden
@@ -20,10 +23,17 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/internal/payments")
 public class InternalPaymentController {
 
-    private final PaymentService paymentService;
+    /** 和 application.yml 里的默认值保持一致，避免两处口径不一 */
+    private static final long DEFAULT_CLEANUP_MIN_AGE_MINUTES = 60L;
 
-    public InternalPaymentController(PaymentService paymentService) {
+    private static final int DEFAULT_CLEANUP_MAX_BATCHES = 5;
+
+    private final PaymentService paymentService;
+    private final PaymentZombieCleanupJob zombieCleanupJob;
+
+    public InternalPaymentController(PaymentService paymentService, PaymentZombieCleanupJob zombieCleanupJob) {
         this.paymentService = paymentService;
+        this.zombieCleanupJob = zombieCleanupJob;
     }
 
     @PostMapping
@@ -35,6 +45,20 @@ public class InternalPaymentController {
     @GetMapping("/by-order/{orderNo}")
     public Result<PaymentInfoDTO> getByOrderNo(@PathVariable("orderNo") String orderNo) {
         return Result.ok(paymentService.getInfoByOrderNo(orderNo));
+    }
+
+    /**
+     * 手动触发存量僵尸支付单清理。定时任务每 5 分钟跑一次，这个接口给验证脚本和运维用。
+     *
+     * <p>{@code minAgeMinutes} 可以传小值来验证短窗口场景；不传就用配置里的默认值。
+     */
+    @PostMapping("/zombies/cleanup")
+    public Result<ZombieCleanupResult> cleanupZombies(
+            @RequestParam(value = "minAgeMinutes", required = false) Long minAgeMinutes,
+            @RequestParam(value = "maxBatches", required = false) Integer maxBatches) {
+        return Result.ok(zombieCleanupJob.cleanup(
+                minAgeMinutes == null ? DEFAULT_CLEANUP_MIN_AGE_MINUTES : minAgeMinutes,
+                maxBatches == null ? DEFAULT_CLEANUP_MAX_BATCHES : maxBatches));
     }
 
     /** 供订单服务超时关单：先问渠道，确认没收到钱才把支付单关死 */

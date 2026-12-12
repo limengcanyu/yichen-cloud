@@ -41,6 +41,11 @@
         </dependency>
         <dependency>
             <groupId>com.yichen</groupId>
+            <artifactId>yichen-common-openfeign</artifactId>
+        </dependency>
+
+        <dependency>
+            <groupId>com.yichen</groupId>
             <artifactId>yichen-api</artifactId>
         </dependency>
 

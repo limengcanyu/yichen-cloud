@@ -10,6 +10,7 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.mapper.PaymentMapper;
+import com.yichen.payment.mapper.PaymentStatusLogMapper;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
@@ -23,7 +24,8 @@ import org.springframework.dao.DuplicateKeyException;
 class PaymentPersistServiceTest {
 
     private final PaymentMapper paymentMapper = mock(PaymentMapper.class);
-    private final PaymentPersistService persistService = new PaymentPersistService(paymentMapper);
+    private final PaymentStatusLogMapper statusLogMapper = mock(PaymentStatusLogMapper.class);
+    private final PaymentPersistService persistService = new PaymentPersistService(paymentMapper, statusLogMapper);
 
     /** LambdaUpdateWrapper 需要实体的表元信息，纯单测里手动注册一次 */
     @BeforeAll
