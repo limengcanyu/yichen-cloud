@@ -1872,3 +1872,82 @@ select * from yichen_payment.t_payment
 扫到 CLOSED 且渠道已收款 → `applyChannelPaid` 改判 PAID → 订单侧对已取消订单退款。
 
 判断标准不是"这个状态还开着吗"，而是"这笔钱还有可能到吗"。
+
+## 存量僵尸支付单清理（scripts/verify-zombie-cleanup.py，10 项）
+
+第五十一轮把关单和支付单接上了，不再新增僵尸单；但库里那近两千条老记录还在。它们不影响
+正确性（时间窗早过，主动查单不会再问），却让所有"待支付单数量"失真。清它们的难点不是
+写 UPDATE，而是**怎么证明没清错**。
+
+### 为什么不写 UPDATE
+
+跨库、跨服务判断放在一条 SQL 里，等于把"订单是不是真关了"交给一个没人复核的语句；改错
+没有回滚、没有记录，下次出问题还是靠猜。这里逐条去问订单服务，确认之后才关，每条留一行
+`t_payment_status_log`。
+
+### 三态判定：MISSING ≠ 不可用
+
+`GET /internal/orders/{orderNo}/status` 返回 `OrderStatusDTO`，有三条路径：
+
+| 情况 | 返回 | 清理任务 |
+| --- | --- | --- |
+| 订单存在 | 真实状态（CANCELLED / PENDING_PAYMENT / PAID …） | 只有 CANCELLED 才清 |
+| 订单不存在 | `status="MISSING"` | 清，记 `ORDER_MISSING` |
+| 服务不可用 | 整个对象 `null` | **跳过**，不动 |
+
+最后一行是关键：Feign 熔断返回的兜底也是 `Result.ok(null)`，所以"不知道"绝不等于"可以
+清"。连续 20 次查不到（`UNKNOWN_ABORT_THRESHOLD`）就认为订单服务挂了，本轮直接收工，
+免得一轮白打几百次、日志刷屏。
+
+### 三条安全线
+
+1. `min-age-minutes`（默认 60）只动老单——正在付款的单肯定在 60 分钟内建的；
+2. 订单查不到就跳过；
+3. `closeAsZombie` 是条件更新 `WAIT_PAY → CLOSED`，0 行说明用户刚付款，不算关闭。
+
+### 脚本验的 10 件事
+
+| 项 | 造什么 | 断言 |
+| --- | --- | --- |
+| A | 探针单 | 下单链路 order→payment 打通 |
+| B | 取消×3（含一条订单号指向不存在订单）+ 在途单 + 已付但挂着 WAIT_PAY | 5 条都是 WAIT_PAY |
+| C | 先按 `minAgeMinutes=60` 跑 | 这 5 条一条都不动（时间窗挡住新单） |
+| D | 放开 `minAgeMinutes=0`，反复触发直到 `closed=0` | 能收敛，不卡在同一批 |
+| E | — | z1/z2/z5 → CLOSED |
+| F | — | 在途单仍是 `WAIT_PAY` + 订单 `PENDING_PAYMENT` |
+| G | — | 已付单仍是 `WAIT_PAY` + 订单 `PAID`，留给人工 |
+| H | — | 流水 `ORDER_CANCELLED` / `ORDER_MISSING` 对得上 |
+| I | 再清一轮 | `t_payment_status_log` 总量 = 去重后数量（唯一键生效） |
+| J | — | 订单状态与库存都没被清理任务改动 |
+
+### 第一版脚本为什么是假红
+
+第一版断言"跑一次就清掉 z1/z2/z5"，结果 D 项只扫了 400 条就停：正序游标从 id 最小
+开始，新造的 5 条（id 最大）排在 1786 条存量之后，第一轮根本轮不到。
+
+这不是脚本写错，是真实现象——**存量清空需要多轮**。改法是把 D 项改成"反复触发直到
+`closed=0`"，顺带验了件更重要的事：每轮关闭的单会从候选里消失，游标天然向前推进，
+不会像第四十九轮的库存对账那样卡在最早那批。实跑：第 1 轮 400 条、第 2 轮 699 条，
+逐轮推进直到收敛。
+
+### 负向验证
+
+把 `resolveReason` 里的 `CANCELLED` 判断删掉，任何"订单存在"的支付单都当成可清：
+
+```java
+// 错误版本
+return REASON_ORDER_CANCELLED;
+```
+
+重建镜像后重跑，**F、G 两项变红**（`z3 payment=CLOSED order=PENDING_PAYMENT`、
+`z4 payment=CLOSED order=PAID`），8/10 通过。恢复代码后回到 10/10。
+
+这两项红得正好——它们守的是"在途单不能被清"和"已付单必须人工看"，
+是整个任务最不能错的两条。
+
+### 一个副作用要知道
+
+`PaymentZombieCleanupJob` 的 `initial-delay` 是 90 秒、`interval` 是 300 秒，服务一启动
+就会自己跑。本机实跑时它先于脚本清掉了 598 条老单（`min-age=60` 挡不住历史数据）。
+CI 里集成 job 跑约 930 秒，这个任务会执行多轮；其他脚本造的都是分钟级新单，被
+`min-age` 挡住，所以不受影响——但如果哪天发现有脚本的计数断言开始波动，先看这里。

@@ -3,6 +3,96 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-12（第五十二轮）：把存量僵尸单清掉——但不是用一条 UPDATE
+
+上一轮关单终于会关支付单了，僵尸单不再新生。可库里那 1786 条老记录一条没少：
+订单 CANCELLED、支付单 WAIT_PAY。它们不影响正确性（时间窗早过，主动查单不会再问），
+却让所有"待支付单数量"失真，每次排查都得先手工过滤掉。
+
+**先想清楚为什么不能写 UPDATE。**
+
+```sql
+-- 看着能一行解决，实际不敢跑
+update t_payment p join yichen_order.t_order o on p.order_no = o.order_no
+   set p.status = 'CLOSED' where p.status = 'WAIT_PAY' and o.status = 'CANCELLED';
+```
+
+问题不在语法，在责任：跨库 join 里判断"订单是不是真关了"，没人复核、没有回滚、
+没有记录。改错了只能靠下一次出事才发现。何况 `t_order` 里还有 2 条"订单 PAID、
+支付单 WAIT_PAY"的历史不一致记录，这种 join 会把它们一起卷进去。
+
+**改法：逐条去问订单服务，确认之后才关，每条留一行流水。**
+
+### 三态返回，把"不知道"和"不存在"分开
+
+`GET /internal/orders/{orderNo}/status` 返回 `OrderStatusDTO`：
+
+| 情况 | 返回 | 清理任务的动作 |
+| --- | --- | --- |
+| 订单存在 | 真实状态 | 只有 CANCELLED 才清 |
+| 订单不存在 | `status="MISSING"` | 清，记 `ORDER_MISSING` |
+| 服务不可用 | **整个对象 `null`** | 跳过，不动 |
+
+第三条最容易被写错：Feign 熔断的兜底如果返回一个空状态，任务就会把全库支付单当成
+"订单不存在"批量清掉。所以 `OrderInternalClientFallbackFactory` 里 `statusOf` 明确返回
+`Result.ok(null)`，任务侧 `status == null` 一律算"不知道"。连续 20 次查不到
+（`UNKNOWN_ABORT_THRESHOLD`）就认为订单服务挂了，本轮直接收工，不再白打几百次。
+
+### 三条安全线
+
+1. **时间窗**：`min-age-minutes`（默认 60）。正在付款的单一定建在 60 分钟内，不能被碰到。
+2. **查不到就跳过**：上面那条。
+3. **条件更新**：`closeAsZombie` 是 `update ... set status='CLOSED' where payment_no=? and status='WAIT_PAY'`，
+   返回 0 行说明这一瞬间用户付款了，不算关闭，也不写流水。
+
+### 留痕：`t_payment_status_log`
+
+新表 `(payment_no, order_no, from_status, to_status, reason)`，唯一键
+`uk_payment_reason (payment_no, reason)`——重跑不会刷重复记录，`reason` 只有
+`ORDER_CANCELLED` / `ORDER_MISSING` 两种。
+
+配套索引 `t_payment.idx_status_create (status, create_time)`：候选查询是
+`status='WAIT_PAY' and create_time < ? and id > ?` 正序翻页，没这个索引每次都要扫全表。
+
+### 实现要点
+
+- `PaymentZombieCleanupJob`：`batch-size 100`、`max-batches 5`、`max-duration-millis 20000`，
+  正序 `id` 游标；定时跑（`initial-delay 90s`、`interval 300s`）之外，
+  `POST /internal/payments/zombies/cleanup?minAgeMinutes=&maxBatches=` 可手动触发，
+  返回 `{scanned, closed, skipped, failed}`。
+- `PaymentPersistService.closeAsZombie`：条件更新 + 插流水在**同一个事务**里，
+  不会出现"关了但没记账"或"记了账但没关"。
+- `payment` pom 加 `yichen-common-openfeign`，启动类加
+  `@EnableFeignClients(basePackages = "com.yichen.api.client")`——之前 payment 只发事件、
+  不调别人，这是它第一次成为 Feign 调用方。
+
+### 实跑：10 项通过，负向 2 项红
+
+`scripts/verify-zombie-cleanup.py` 造 5 种数据（取消×3、在途、已付但挂 WAIT_PAY），
+完整结果见 `docs/TESTING.md`。关键几步：
+
+- 按 `minAgeMinutes=60` 跑 → 新造的 5 条一条不动；
+- 放开到 `minAgeMinutes=0` 反复触发直到 `closed=0` → 3 条僵尸全关，在途单和已付单完好；
+- 流水 reason 对得上、重复执行不重复记账、订单与库存一行未改。
+
+**第一版脚本是假红**：断言"跑一次就清掉"，实际第一轮只扫 400 条就停——正序游标从 id 最小
+开始，新造的 5 条排在 1786 条存量之后。这不是 bug 是真实现象，改成"反复触发直到收敛"
+反而顺带证明了游标会随关闭自然推进（第 1 轮 400 条、第 2 轮 699 条），不会像第四十九轮
+库存对账那样卡在最早那批。
+
+负向验证：删掉 `resolveReason` 里的 `CANCELLED` 判断，任何"订单存在"都当成可清，
+重跑 → **F、G 变红**（在途单和已付单被误清），8/10。恢复代码、`clean package`、重建镜像后回到 10/10。
+
+回归：`smoke.py` 26/26、`verify-close-sync.py` 7/7、`verify-pay-query.py` 12/12，
+`mvn verify` 196 个单测全绿。
+
+### 没做和留下的
+
+- 那 2 条"订单 PAID、支付单 WAIT_PAY"（`OD20261211154659380000`、`OD20261211154818380001`）
+  **刻意不清**：`resolveReason` 对 PAID 返回 null。这是真不一致，得人工看钱去哪了。
+- 没有一次性脚本清空全部：任务自己会跑，存量会逐轮消掉。本机服务重启后它 90 秒就
+  自动清了 598 条，说明不需要人工干预。
+
 ## 2026-12-12（第五十一轮）：关单不关支付单，等于在给主动查单倒垃圾
 
 上一轮把主动查单改成"倒序 + 30 分钟时间窗"，新单终于能排到队头了。但那只是把僵尸单挡在

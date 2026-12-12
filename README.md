@@ -78,6 +78,7 @@ yichen-cloud
 │   ├── verify-reconcile.py        # 库存对账：孤儿流水清理 + 不误伤真订单
 │   ├── verify-pay-query.py        # 主动查单：回调丢失能补回 + 关单后退款
 │   ├── verify-close-sync.py       # 关单与支付单同步：不留僵尸单
+│   ├── verify-zombie-cleanup.py   # 存量僵尸单清理：逐条问订单、留流水、能收敛
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -93,7 +94,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 188 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 196 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -298,6 +299,7 @@ python3 scripts/verify-feign-timeout.py                      # 下游卡住：�
 python3 scripts/verify-reconcile.py                          # 库存对账：孤儿清理与幂等（约 60 秒）
 python3 scripts/verify-pay-query.py                          # 主动查单：回调丢失与关单退款（约 160 秒）
 python3 scripts/verify-close-sync.py                         # 关单与支付单同步（约 130 秒）
+python3 scripts/verify-zombie-cleanup.py                     # 存量僵尸单清理：时间窗 / 不误伤 / 收敛 / 留痕（约 90 秒）
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见
