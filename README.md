@@ -82,6 +82,7 @@ yichen-cloud
 │   ├── verify-payment-feign-timeout.py # 调下游的纪律：超时 / 预算 / 熔断 / 调度线程分开
 │   ├── verify-refund-timeout.py   # 退款渠道超时：判成结果未知、退出重试、人工收尾
 │   ├── verify-refund-retry-fairness.py # 退款重试不饿死：选单按 update_time 轮转
+│   ├── verify-query-plan.py       # 查询计划体检：退款重试那条 SQL 走不走索引
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -306,6 +307,7 @@ python3 scripts/verify-zombie-cleanup.py                     # 存量僵尸单�
 python3 scripts/verify-payment-feign-timeout.py              # payment 调 order：超时 / 预算 / 熔断 / 调度线程（约 120 秒）
 python3 scripts/verify-refund-timeout.py                     # 退款渠道超时：结果未知 / 退出重试 / 人工收尾（约 60 秒）
 python3 scripts/verify-refund-retry-fairness.py              # 退款重试不饿死：老单优先、刚失败的排后面（约 20 秒）
+python3 scripts/verify-query-plan.py                         # 10 万行下验执行计划：走 idx_update_time、无 filesort（约 15 秒）
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见

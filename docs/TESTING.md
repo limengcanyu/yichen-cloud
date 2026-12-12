@@ -2208,3 +2208,62 @@ E 项在跑之前要先把上一段剩下的 10 笔删掉，否则 scanned 会�
 - `stopsWhenBudgetAlreadyExhausted`：预算为负时一笔都不打渠道，`skipped=3`。
 
 排序本身不在单测里断（那是 SQL 行为），交给上面这个实跑脚本。payment 74 → 76。
+
+## 查询计划体检（scripts/verify-query-plan.py，8 项）
+
+### 为什么需要单独一行脚本
+
+`EXPLAIN` 在几十行数据上永远"没问题"——优化器随便选一个方案都很快。所以脚本自己造
+10 万行真实分布的数据（REFUNDED 80% / FAILED 15% / REFUNDING 5% / REQUIRED 5%），
+在接近真实规模下看执行计划。
+
+### 三种索引的实测
+
+| 索引 | key | 排序 | 20 万行耗时 |
+| --- | --- | --- | --- |
+| `idx_status`（原状） | idx_status | filesort | 75 ms |
+| `(status, update_time)` | idx_status_update | filesort | 78 ms |
+| `(update_time)` | idx_update_time | 无 | 3.0 ms |
+
+复合索引那行是关键结论：`status IN (a, b)` 拆成两个区间后，合并结果不保证按第二列
+全局有序，所以第二列**不能**提供排序能力。只有等值条件（`status = a`）才行。
+
+### 8 项断言
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| A | `idx_update_time` 存在 | 单列 |
+| B | 造 10 万行 | 分布真实 |
+| C | EXPLAIN 选 `idx_update_time` | rows≈5 万 |
+| D | 没有 filesort | 排序由索引顺序提供 |
+| E | 返回 50 行且都合规 | 全是待退款、attempts<3 |
+| F | 忽略索引后慢 3 倍以上 | 3.9ms vs 109.8ms（28 倍） |
+| G | 对照组出现 filesort | rows≈1 万 |
+| H | 清理 | 0 残留 |
+
+### 自校准的耗时断言
+
+CI 机器快慢差 3 倍很常见，写死"必须 < 20ms"要么假红要么放水。脚本改成拿同一台机器
+上"同一查询 + `IGNORE INDEX`"当对照，断言倍数。这样在任何机器上都成立。
+
+实现细节：查询包进 `SET @c = (SELECT COUNT(*) FROM (...) x)`，让业务结果不回显，
+否则 `SHOW PROFILES` 的输出里会混进结果行，按"第一列是数字"解析就会把某个
+`refund_no` 当耗时（第一版就是这么崩的）。耗时取服务端 profiling，避免 mysql
+客户端启动那几十毫秒的噪音。
+
+### 负向验证
+
+把索引换成 `(status, update_time)`：
+
+**A/C/D 红**，2/5。D 的信息："排序仍在内存里做，行数一多就会拖慢"。
+
+脚本在 A 失败后不立即退出，就是为了让 C/D/F 一起给出证据；但 F 用的是
+`IGNORE INDEX (idx_update_time)`，索引不存在时这条会直接报 1176，
+所以索引缺失时跳过 F/G 而不是判红——A/C 已经说清楚问题了。
+
+### 本次结论
+
+- 排序键必须在索引首列，否则 MySQL 一定 filesort。
+- 加索引前先 `EXPLAIN`，别按直觉加复合索引。
+- 待查：`t_payment.findStaleWaiting`（`status IN (...) + create_time 范围 + order by id desc`）
+  用的 `idx_status_create` 提供不了 id 顺序，多半同样 filesort，留到下一轮。

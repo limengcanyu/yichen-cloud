@@ -3,6 +3,61 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-12（第五十六轮）：那条每 60 秒跑一次的 SQL，其实在扫全表
+
+上一轮把退款重试改成按 `update_time` 捞单，这轮问一句：它走索引吗？
+
+### 先造数据，不然什么都看不出来
+
+`t_refund` 只有 97 行，`EXPLAIN` 看不出问题（`rows=2`，随便怎么选都很快）。
+按真实分布造 20 万行——REFUNDED 80%、FAILED 15%、REFUNDING/REQUIRED 各 5%——
+才暴露出真相：
+
+| 索引 | 用到的 key | 排序 | 耗时 |
+| --- | --- | --- | --- |
+| 只有 `idx_status` | idx_status | `Using filesort` | 75 ms |
+| `(status, update_time)` | idx_status_update | **仍然 filesort** | 78 ms |
+| `(update_time)` | idx_update_time | 无 filesort | **3.0 ms** |
+
+每 60 秒一次、扫 3.7 万行、在内存里排序——这不是"能跑"，是"数据一多就拖慢整条调度线程"。
+
+### 直觉错了：复合索引没用
+
+第一反应是加 `(status, update_time)`：过滤和排序都有了啊。实测**一点用没有**，还是 filesort。
+
+原因：`status IN ('REQUIRED','REFUNDING')` 会被拆成两个区间，每个区间内 update_time 有序，
+但两个区间合并后不保证**全局**有序，所以 MySQL 还是要把结果捞出来排序。索引的第二个列
+只有在前一列是等值条件时才提供排序能力。
+
+单列 `(update_time)` 才行：索引本身按时间有序，`limit 50` 取到就停，根本不用扫完。
+代价是 `rows_examined≈5 万`（筛选性差），但因为有序 + limit，实际只回表 50 次。
+
+### 脚本怎么验
+
+`scripts/verify-query-plan.py` 8 项。关键设计是**耗时断言自校准**：
+
+```sql
+SELECT ... LIMIT 50                                -- 走索引
+SELECT ... FROM t_refund IGNORE INDEX (idx_update_time) LIMIT 50   -- 模拟没索引
+```
+
+断言后者至少慢 3 倍。写死毫秒阈值在 CI 上要么假红要么形同虚设——机器快慢差很多。
+实测有索引 3.9ms、忽略索引 109.8ms，28 倍，怎么抖都能过。
+
+另外三项是结构性的：EXPLAIN 的 `key` 必须是 `idx_update_time`、`Extra` 不能有 filesort、
+返回的 50 行必须都是待退款且 `attempts < 3`（语义别测错）。
+
+负向：把索引换成 `(status, update_time)` → **A/C/D 红**，2/5，D 直接说
+"排序仍在内存里做，行数一多就会拖慢"。这正是"看着合理的索引"最坑的地方。
+
+### 顺带发现
+
+`t_payment` 的 `findStaleWaiting` 是 `status IN (...) + create_time 范围 + order by id desc`，
+现有 `idx_status_create (status, create_time)` 同样提供不了 id 顺序，多半也在 filesort。
+下一轮验，不在这轮一起改——一次一个。
+
+结论一句话：**加索引之前先 EXPLAIN，别按直觉加复合索引。**
+
 ## 2026-12-12（第五十五轮）：退款重试里，最老的单永远轮不到
 
 上一轮末尾记了一笔"`findRetryable` 还是 `orderByAsc(id) + limit 50`"，这轮补上。
