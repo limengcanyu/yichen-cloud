@@ -156,6 +156,21 @@ public class OrderPersistService {
                 .last("limit " + limit));
     }
 
+    /**
+     * 回补失败次数到顶的单：{@code retryStockRelease} 不再捞它们，只能人工处理。
+     *
+     * <p>走 {@code idx_release_pending (status, stock_released, id)}：两个等值条件定位，
+     * 按 id 有序取前 N 条。这条路径和"待回补"用的是同一个索引，只是 attempts 的比较方向相反。
+     */
+    public List<OrderEntity> findStockReleaseStuck(int maxAttempts, int limit) {
+        return orderMapper.selectList(new LambdaQueryWrapper<OrderEntity>()
+                .eq(OrderEntity::getStatus, STATUS_CANCELLED)
+                .eq(OrderEntity::getStockReleased, 0)
+                .ge(OrderEntity::getReleaseAttempts, maxAttempts)
+                .orderByAsc(OrderEntity::getId)
+                .last("limit " + limit));
+    }
+
     /** 查不到返回 null，供需要"判断而不是抛异常"的场景使用 */
     public OrderEntity findByOrderNo(String orderNo) {
         return orderMapper.selectOne(new LambdaQueryWrapper<OrderEntity>().eq(OrderEntity::getOrderNo, orderNo));

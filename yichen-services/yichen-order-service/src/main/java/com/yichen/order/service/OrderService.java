@@ -31,6 +31,7 @@ import com.yichen.order.dto.CreateOrderRequest;
 import com.yichen.order.dto.OrderItemRequest;
 import com.yichen.order.dto.OrderItemResponse;
 import com.yichen.order.dto.OrderResponse;
+import com.yichen.order.dto.StockReleaseStuckItem;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.entity.OrderItemEntity;
 import com.yichen.order.mapper.OrderMapper;
@@ -252,6 +253,14 @@ public class OrderService {
                 page.getRecords().stream().map(OrderEntity::getOrderNo).toList());
         return PageConverter.toPageResult(
                 page, order -> toResponse(order, itemsByOrder.getOrDefault(order.getOrderNo(), List.of()), null));
+    }
+
+    /** 库存回补重试到顶的单，给人工排查用 */
+    public List<StockReleaseStuckItem> listStockReleaseStuck(int maxAttempts, int limit) {
+        return persistService.findStockReleaseStuck(maxAttempts, limit).stream()
+                .map(order -> new StockReleaseStuckItem(
+                        order.getOrderNo(), order.getReleaseAttempts(), order.getTotalAmount(), order.getCreateTime()))
+                .toList();
     }
 
     private void publishOrderCreated(String orderNo, Long userId, BigDecimal totalAmount, List<OrderItemEntity> items) {

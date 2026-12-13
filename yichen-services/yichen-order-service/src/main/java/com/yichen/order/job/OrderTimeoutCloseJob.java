@@ -125,26 +125,53 @@ public class OrderTimeoutCloseJob {
         }
     }
 
+    /** 一轮库存回补的结果。{@code stuck} 是"重试到顶、任务不再碰"的单数，> 0 就该有人来看 */
+    public record StockReleaseRetryResult(int scanned, int released, int failed, int stuck) {}
+
     /** 已关单但库存没补上的，重试回补。单独一轮任务，避免回补失败拖慢关单 */
     @Scheduled(
             initialDelayString = "${yichen.order.timeout-close.initial-delay:45s}",
             fixedDelayString = "${yichen.order.timeout-close.interval:60s}")
     public void retryStockRelease() {
-        List<OrderEntity> pending = persistService.findStockReleasePending(MAX_RELEASE_ATTEMPTS, BATCH_SIZE);
-        if (pending.isEmpty()) {
-            return;
+        StockReleaseRetryResult result = retryStockRelease(MAX_RELEASE_ATTEMPTS, BATCH_SIZE);
+        if (result.scanned() > 0) {
+            log.info("库存回补重试完成 扫描={} 成功={} 失败={}", result.scanned(), result.released(), result.failed());
         }
+        if (result.stuck() > 0) {
+            // 原来这里什么都不说：attempts 到顶的单被静默丢下，库存永远少着，也没人知道有几单。
+            log.warn(
+                    "库存回补有 {} 单重试到顶（attempts >= {}），任务不再处理，需要人工介入；"
+                            + "清单：GET /internal/orders/stock-release/stuck?maxAttempts={}",
+                    result.stuck(),
+                    MAX_RELEASE_ATTEMPTS,
+                    MAX_RELEASE_ATTEMPTS);
+        }
+    }
+
+    /**
+     * 跑一轮回补，顺手把"重试到顶"的单数报出来。
+     *
+     * <p>抽成独立方法是为了能被内部接口手动触发（验证脚本要用小批量复现），
+     * 定时任务只是薄薄一层：调它、打日志。
+     */
+    public StockReleaseRetryResult retryStockRelease(int maxAttempts, int limit) {
+        List<OrderEntity> pending = persistService.findStockReleasePending(maxAttempts, limit);
         int released = 0;
+        int failed = 0;
         for (OrderEntity order : pending) {
             try {
                 if (stockReleaseService.release(order.getOrderNo())) {
                     released++;
+                } else {
+                    failed++;
                 }
             } catch (RuntimeException ex) {
+                failed++;
                 log.warn("库存回补重试失败 orderNo={}", order.getOrderNo(), ex);
             }
         }
-        log.info("库存回补重试完成 扫描={} 成功={}", pending.size(), released);
+        int stuck = persistService.findStockReleaseStuck(maxAttempts, limit).size();
+        return new StockReleaseRetryResult(pending.size(), released, failed, stuck);
     }
 
     /**

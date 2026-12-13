@@ -2,13 +2,18 @@ package com.yichen.order.controller;
 
 import com.yichen.api.dto.OrderStatusDTO;
 import com.yichen.common.core.api.Result;
+import com.yichen.order.dto.StockReleaseStuckItem;
+import com.yichen.order.job.OrderTimeoutCloseJob;
 import com.yichen.order.service.OrderService;
+import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.env.Environment;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -23,10 +28,13 @@ public class InternalOrderController {
 
     private final OrderService orderService;
 
+    private final OrderTimeoutCloseJob closeJob;
+
     private final Environment environment;
 
-    public InternalOrderController(OrderService orderService, Environment environment) {
+    public InternalOrderController(OrderService orderService, OrderTimeoutCloseJob closeJob, Environment environment) {
         this.orderService = orderService;
+        this.closeJob = closeJob;
         this.environment = environment;
     }
 
@@ -50,5 +58,31 @@ public class InternalOrderController {
             }
         }
         return Result.ok(orderService.statusOf(orderNo));
+    }
+
+    /**
+     * 手动跑一轮库存回补。
+     *
+     * <p>定时任务 60 秒一轮、批量 50，验证脚本要复现"重试到顶"的场景等不起；
+     * 参数化之后可以用 2~3 单、attempts=1 立刻看到效果。
+     */
+    @PostMapping("/stock-release/retry")
+    public Result<OrderTimeoutCloseJob.StockReleaseRetryResult> retryStockRelease(
+            @RequestParam(value = "maxAttempts", defaultValue = "5") int maxAttempts,
+            @RequestParam(value = "limit", defaultValue = "50") int limit) {
+        return Result.ok(closeJob.retryStockRelease(maxAttempts, limit));
+    }
+
+    /**
+     * 重试到顶、需要人工处理的单。
+     *
+     * <p>回补任务只捞 {@code release_attempts < maxAttempts} 的，到顶之后就被静默跳过了——
+     * 没有这个出口，库存差异永远没人知道。这个接口就是"留给人工"的落地形式。
+     */
+    @GetMapping("/stock-release/stuck")
+    public Result<List<StockReleaseStuckItem>> stuckStockRelease(
+            @RequestParam(value = "maxAttempts", defaultValue = "5") int maxAttempts,
+            @RequestParam(value = "limit", defaultValue = "50") int limit) {
+        return Result.ok(orderService.listStockReleaseStuck(maxAttempts, limit));
     }
 }
