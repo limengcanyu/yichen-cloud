@@ -135,6 +135,42 @@ class OrderTimeoutCloseJobTest {
         verify(stockReleaseService).release("OD6");
     }
 
+    /** 一轮回补里成功和失败要分开计数：失败了下次还要试，不能和成功混在一起 */
+    @Test
+    void should_count_released_and_failed_separately_in_retry_round() {
+        when(persistService.findStockReleasePending(5, 10))
+                .thenReturn(List.of(order("ODA", null), order("ODB", null), order("ODC", null)));
+        when(stockReleaseService.release("ODA")).thenReturn(true);
+        when(stockReleaseService.release("ODB")).thenReturn(false);
+        when(stockReleaseService.release("ODC")).thenThrow(new IllegalStateException("inventory down"));
+        when(persistService.findStockReleaseStuck(5, 10)).thenReturn(List.of(order("ODZ", null)));
+
+        var result = job.retryStockRelease(5, 10);
+
+        assertThat(result.scanned()).isEqualTo(3);
+        assertThat(result.released()).isEqualTo(1);
+        // 抛异常和"返回 false"都算失败：一个单炸了不能把整批算成成功
+        assertThat(result.failed()).isEqualTo(2);
+        assertThat(result.stuck()).isEqualTo(1);
+    }
+
+    /**
+     * 待到顶的单一单都不剩、可重试的也没有，但历史毒单还在——这种时候更要报出来。
+     * 旧实现只数"捞到几单"，毒单永远不进任何输出，库存少了没人知道。
+     */
+    @Test
+    void should_report_stuck_even_when_nothing_retryable() {
+        when(persistService.findStockReleasePending(5, 10)).thenReturn(List.of());
+        when(persistService.findStockReleaseStuck(5, 10)).thenReturn(List.of(order("ODX", null), order("ODY", null)));
+
+        var result = job.retryStockRelease(5, 10);
+
+        assertThat(result.scanned()).isZero();
+        assertThat(result.released()).isZero();
+        assertThat(result.failed()).isZero();
+        assertThat(result.stuck()).isEqualTo(2);
+    }
+
     /**
      * 积压 80 单：满批 50 单必须继续捞第二批。旧实现每轮只处理 50 单，
      * 200 单积压要 4 轮、4 分钟才清完，库存跟着延后释放。

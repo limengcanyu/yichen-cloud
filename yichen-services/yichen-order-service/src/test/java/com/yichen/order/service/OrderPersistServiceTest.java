@@ -10,6 +10,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
@@ -21,6 +22,7 @@ import java.util.List;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 
 /**
  * 支付回调落库：条件更新只对"待支付"生效，重复事件不重复推进状态。
@@ -84,6 +86,25 @@ class OrderPersistServiceTest {
         assertThat(persistService.itemsByOrderNos(List.of())).isEmpty();
         assertThat(persistService.itemsByOrderNos(null)).isEmpty();
         verify(orderItemMapper, never()).selectList(any());
+    }
+
+    /**
+     * 毒单查询必须带满三个条件：只找"已取消 + 库存没补 + 次数到顶"的。
+     * 少任何一个都会把正常待回补的单也列成"需要人工"，运维照着清单去改库就改错了。
+     */
+    @Test
+    @SuppressWarnings("unchecked")
+    void should_query_stuck_orders_with_all_three_conditions() {
+        when(orderMapper.selectList(any())).thenReturn(List.of(order("OD1", "CANCELLED")));
+
+        assertThat(persistService.findStockReleaseStuck(5, 20)).hasSize(1);
+
+        ArgumentCaptor<Wrapper<OrderEntity>> captor = ArgumentCaptor.forClass(Wrapper.class);
+        verify(orderMapper).selectList(captor.capture());
+        String sql = captor.getValue().getSqlSegment();
+        assertThat(sql).contains("status", "stock_released", "release_attempts", ">=", "limit 20");
+        // 次数条件是 >= 不是 >：第 5 次失败后就已经到顶，不该等到第 6 次才暴露
+        assertThat(sql).doesNotContain("release_attempts > ");
     }
 
     private OrderItemEntity item(String orderNo, Long productId) {
