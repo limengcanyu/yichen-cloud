@@ -2525,3 +2525,34 @@ for (int batch = 0; batch < maxBatches; batch++) {
 - **不要假设库是干净的**。`minAgeMinutes=-1` 会扫到库里所有待支付单，CI 上前面步骤留下的那些
   会把一轮容量吃光。开跑前把它们 `create_time` 挪到 2 天后（备份表），结束时还原——
   本地干净、CI 有残留，这是最容易漏掉的一类差异。
+
+## 僵尸清理候选查询的执行计划（scripts/verify-query-plan.py L / L2）
+
+僵尸清理每批要捞 100 条"超时未付款"的支付单。原 SQL 按 `id asc` 排序，索引却是
+`idx_status_create (status, create_time)`，排序键和索引顺序对不上，优化器只能二选一：
+
+- 走 PRIMARY 按 id 正序扫，边扫边过滤——实测 `rows≈101046`；
+- 走 `idx_status_create` 取全部候选再 filesort——实测 `Sort(18.5ms)`，`rows=499`。
+
+哪个被选中取决于当次的选择性估算，两个都坏。改成 `(create_time, id)` 双列游标后：
+
+```sql
+WHERE status = 'WAIT_PAY' AND create_time < NOW() - INTERVAL 60 MINUTE
+  AND (create_time > ? OR (create_time = ? AND id > ?))
+ORDER BY create_time ASC, id ASC LIMIT 100
+```
+
+执行计划是 `Covering index range scan`，无 Sort，扫到 100 条就在 limit 处停下，0.12ms。
+
+L 项断言两件事：**用了 `idx_status_create`** 且 **没有 filesort**。只判后者不够——走 PRIMARY
+正序扫同样没有 filesort，但代价是扫穿全表。L2 断言取一批的绝对耗时 < 5ms，日志里同时打旧写法
+耗时做对照（实测 1.151ms vs 17.063ms），但不拿倍数做断言：旧写法被优化器选中 PRIMARY 时
+也能提前停，倍数完全取决于优化器当次的选择，断言倍数会在 CI 上随机红。
+
+脚本里的 `ZOMBIE_QUERY` 是 `PaymentPersistService.findZombieCandidates` 的 SQL 副本，
+两者必须一起改。只改代码不改脚本，脚本就在测一个已经不存在的东西——这是这类体检脚本
+最容易失效的方式。
+
+游标格式从 `id` 变成 `createTime|id`，所以改完后 `verify-zombie-cleanup.py`（10/10）和
+`verify-zombie-fairness.py`（6/6）必须重跑，不能假设"只是改了排序键"。旧格式（纯数字）
+在 `loadCursor()` 里 `indexOf('|') <= 0` 会打 warn 返回 null，从头开始扫，不会卡死。

@@ -3,6 +3,63 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-13（第六十二轮）：僵尸清理的候选查询，优化器在两个坏方案之间摇摆
+
+上一轮让僵尸清理能往下扫了，这一轮看它每一批是怎么把候选捞出来的。SQL 原来是：
+
+```sql
+WHERE status = 'WAIT_PAY' AND create_time < NOW() - INTERVAL 60 MINUTE AND id > 0
+ORDER BY id ASC LIMIT 100
+```
+
+排序键是 `id`，但索引是 `idx_status_create (status, create_time)`。这两者对不上，优化器只有两条路：
+
+- 走 PRIMARY 按 id 正序扫，边扫边过滤 `status='WAIT_PAY'`——第 29 步一次实测就是 `rows≈101046`；
+- 走 `idx_status_create` 取出所有满足条件的候选，再 filesort 排序——同一次表上实测
+  `Limit(19ms) → Sort(18.5ms) → Filter(rows=499)`。
+
+哪个方案被选中取决于当次的选择性估算，**两个都是坏的**，而且下面那个会在候选变多时越来越慢。
+这也解释了第 29 步 L 项为什么偶尔飘。
+
+改成 `(create_time, id)` 双列游标，排序键和索引顺序对齐：
+
+```sql
+WHERE status = 'WAIT_PAY' AND create_time < NOW() - INTERVAL 60 MINUTE
+  AND (create_time > ? OR (create_time = ? AND id > ?))
+ORDER BY create_time ASC, id ASC LIMIT 100
+```
+
+同一份 20 万行、500 条候选的数据：`Limit(0.0451..0.121ms) → Filter(rows=100) → Covering index
+range scan`，**没有 Sort**，扫到 100 条就在下发 limit 处停下。改前 18.5ms，改后 0.12ms。
+
+改动：
+
+- `PaymentPersistService.findZombieCandidates` 由 3 参改 4 参，条件换成上面的双列游标，
+  排序改 `create_time asc, id asc`；javadoc 里写清为什么排序键不能用 id，带三组实测数字。
+- `PaymentZombieCleanupJob` 的游标从一个 `long` 变成 `record Cursor(LocalDateTime createTime, long id)`，
+  Redis 里的值从 `id` 改成 `createTime|id`。旧值（纯数字）解析时 `indexOf('|') <= 0`，
+  打 warn 后从头开始——升级时最多多扫一轮，不会卡死。
+- `PaymentZombieCleanupJobTest` 适配：候选 stub 补 `create_time`，游标期望值改成
+  `"1970-01-01T00:08:20|500"` 这种形式。payment 89 个单测全过。
+
+脚本同步（`verify-query-plan.py` 里的 SQL 是代码的副本，不同步等于测了个假东西）：
+
+- `ZOMBIE_QUERY` 换成新写法；保留旧的 `ZOMBIE_QUERY_ORDER_BY_ID` 只做耗时对照，不参与断言。
+- L 项从"没有 filesort"改成"走 `idx_status_create` **且** 没有 filesort"——只判 filesort 不够，
+  走 PRIMARY 正序扫同样没有 filesort，但要扫穿全表。
+- 新增 L2：僵尸清理取一批 < 5ms，日志里顺带打旧写法耗时。这里判绝对值不判倍数，
+  因为旧写法被优化器选中 PRIMARY 时也能提前停，倍数完全看优化器心情，断言倍数会在 CI 上随机红。
+- 项数 13 → 14。
+
+实跑：
+
+- `verify-query-plan.py` 14/14，L2 输出 `1.151ms（按 id 排序的旧写法 17.063ms）`。
+- `verify-zombie-cleanup.py` 10/10，`verify-zombie-fairness.py` 6/6——游标值格式变了，
+  这两个必须重跑而不是想当然，结果是公平性没被破坏。
+- 手工确认游标落库格式：造 3 条僵尸单，`maxBatches=1&batchSize=2` 跑一批后 Redis 里是
+  `2026-12-13T12:10:22|9051000000000000002`；再跑一批，扫的是第 3 条，前两条没被重复问，
+  游标继续推到 `...|2131994601098977282`。
+
 ## 2026-12-13（第六十一轮）：二十几条真僵尸排在第 500 位，永远清不到
 
 上一轮刚修完主动查单的"饿死"，转头看僵尸单清理（`PaymentZombieCleanupJob`），同一个毛病
