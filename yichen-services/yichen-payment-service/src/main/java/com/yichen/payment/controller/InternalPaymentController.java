@@ -59,10 +59,14 @@ public class InternalPaymentController {
     @PostMapping("/zombies/cleanup")
     public Result<ZombieCleanupResult> cleanupZombies(
             @RequestParam(value = "minAgeMinutes", required = false) Long minAgeMinutes,
-            @RequestParam(value = "maxBatches", required = false) Integer maxBatches) {
-        return Result.ok(zombieCleanupJob.cleanup(
-                minAgeMinutes == null ? DEFAULT_CLEANUP_MIN_AGE_MINUTES : minAgeMinutes,
-                maxBatches == null ? DEFAULT_CLEANUP_MAX_BATCHES : maxBatches));
+            @RequestParam(value = "maxBatches", required = false) Integer maxBatches,
+            @RequestParam(value = "batchSize", required = false) Integer batchSize) {
+        long minAge = minAgeMinutes == null ? DEFAULT_CLEANUP_MIN_AGE_MINUTES : minAgeMinutes;
+        int batches = maxBatches == null ? DEFAULT_CLEANUP_MAX_BATCHES : maxBatches;
+        return Result.ok(
+                batchSize == null
+                        ? zombieCleanupJob.cleanup(minAge, batches)
+                        : zombieCleanupJob.cleanup(minAge, batches, batchSize));
     }
 
     /** 供订单服务超时关单：先问渠道，确认没收到钱才把支付单关死 */

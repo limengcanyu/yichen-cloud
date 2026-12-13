@@ -2,11 +2,14 @@ package com.yichen.payment.job;
 
 import com.yichen.api.client.OrderInternalClient;
 import com.yichen.api.dto.OrderStatusDTO;
+import com.yichen.common.cache.RedisCacheHelper;
 import com.yichen.common.core.api.Result;
 import com.yichen.payment.dto.ZombieCleanupResult;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.service.PaymentPersistService;
+import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -33,6 +36,25 @@ import org.springframework.stereotype.Component;
  *   <li>订单还在等付款（PENDING_PAYMENT）或已支付（PAID）一律不动——前者是正常在途单，
  *       后者说明历史数据有问题，得人工看。
  * </ul>
+ *
+ * <p><b>为什么每轮不能从 id=0 开始</b>：一轮最多 {@code max-batches × batch-size} 条（默认 500）。
+ * 队头要是堆了 500 条"清不动"的单——订单还在等付款、或者已付却挂着 WAIT_PAY 的历史脏单——
+ * 每轮捞到的都是这同一批，排在后面的真僵尸永远轮不到。而"清不动"里最典型的那种
+ * （订单还 PENDING_PAYMENT）15 分钟后就会超时关单、变成可清理的，所以也不能干脆把他们跳过。
+ *
+ * <p>做法和主动查单（{@code PaymentQueryRunner}）一样，用 Redis 记一个游标：
+ *
+ * <ul>
+ *   <li>每批处理完推到最后一条的 id，<b>不论这批里是关掉了还是跳过了</b>——跳过是"这轮判断不动"，
+ *       不是失败，卡在它身上就是上一条说的堵塞；
+ *   <li>扫到底（不满一批）就清空游标，下一轮从头再来。清空是有必要的：那些当时还在等付款的单，
+ *       这会儿可能已经超时关单了，得回头再看一眼；
+ *   <li>Redis 读不到游标就当成 0，等于降级回"每轮从头扫"，不会更坏。
+ * </ul>
+ *
+ * <p>清空后从头重扫，已关闭的单不再满足 {@code status = WAIT_PAY}，不会重复问。真正会反复被问的
+ * 只剩"永久清不动"的（订单 PAID 的脏单）——这种每轮打完如果一条都没关，会打一条 warn，
+ * 让人知道该人工处理了。
  */
 @Component
 @ConditionalOnProperty(
@@ -54,8 +76,15 @@ public class PaymentZombieCleanupJob {
      */
     private static final int UNKNOWN_ABORT_THRESHOLD = 20;
 
+    /** 扫到哪儿了。和主动查单用同一套理由：不记下来，渠道慢/单子多时会反复扫同一批 */
+    static final String CURSOR_KEY = "yichen:payment:zombie:cursor";
+
+    /** 游标只是"上次扫到哪"，放一天足够；过期等于从头开始，不会漏单 */
+    private static final Duration CURSOR_TTL = Duration.ofDays(1);
+
     private final PaymentPersistService persistService;
     private final OrderInternalClient orderClient;
+    private final RedisCacheHelper cacheHelper;
 
     @Value("${yichen.payment.zombie-cleanup.min-age-minutes:60}")
     private long minAgeMinutes = 60L;
@@ -69,16 +98,18 @@ public class PaymentZombieCleanupJob {
     @Value("${yichen.payment.zombie-cleanup.max-duration-millis:20000}")
     private long maxDurationMillis = 20_000L;
 
-    public PaymentZombieCleanupJob(PaymentPersistService persistService, OrderInternalClient orderClient) {
+    public PaymentZombieCleanupJob(
+            PaymentPersistService persistService, OrderInternalClient orderClient, RedisCacheHelper cacheHelper) {
         this.persistService = persistService;
         this.orderClient = orderClient;
+        this.cacheHelper = cacheHelper;
     }
 
     @Scheduled(
             initialDelayString = "${yichen.payment.zombie-cleanup.initial-delay:90s}",
             fixedDelayString = "${yichen.payment.zombie-cleanup.interval:300s}")
     public void scheduledCleanup() {
-        ZombieCleanupResult result = cleanup(minAgeMinutes, maxBatches);
+        ZombieCleanupResult result = cleanup(minAgeMinutes, maxBatches, batchSize);
         if (result.closed() > 0) {
             log.info(
                     "僵尸支付单清理完成 扫描={} 关闭={} 跳过={} 失败={}",
@@ -86,13 +117,26 @@ public class PaymentZombieCleanupJob {
                     result.closed(),
                     result.skipped(),
                     result.failed());
+        } else if (result.scanned() > 0) {
+            // 扫了一批但一条都没关：队头多半是被"订单还在等付款"或在途脏单堵住了。
+            // 游标会继续往前推，但这些单每清空一圈就会再被问一次，得让人知道。
+            log.warn(
+                    "僵尸支付单清理：本轮扫描 {} 条一条都没关（跳过 {}，失败 {}），队头可能被清不动的单堵住",
+                    result.scanned(),
+                    result.skipped(),
+                    result.failed());
         }
     }
 
     /** 手动触发也走它，参数可覆盖，方便验证脚本造短窗口的场景 */
     public ZombieCleanupResult cleanup(long minAgeMinutesParam, int maxBatchesParam) {
+        return cleanup(minAgeMinutesParam, maxBatchesParam, batchSize);
+    }
+
+    /** 批量大小也可以覆盖：验证脚本要把一轮的容量压到十几条，才能用小数据复现队头堵塞 */
+    public ZombieCleanupResult cleanup(long minAgeMinutesParam, int maxBatchesParam, int batchSizeParam) {
         long budgetEnd = System.currentTimeMillis() + maxDurationMillis;
-        long afterId = 0L;
+        long afterId = loadCursor();
         int scanned = 0;
         int closed = 0;
         int skipped = 0;
@@ -100,14 +144,16 @@ public class PaymentZombieCleanupJob {
         int unknownStreak = 0;
         for (int batch = 0; batch < maxBatchesParam; batch++) {
             List<PaymentEntity> candidates =
-                    persistService.findZombieCandidates(minAgeMinutesParam, afterId, batchSize);
+                    persistService.findZombieCandidates(minAgeMinutesParam, afterId, batchSizeParam);
             if (candidates.isEmpty()) {
+                clearCursor();
                 break;
             }
             for (PaymentEntity payment : candidates) {
                 // 预算必须在每一条之前检查，不能只在一批之后：一批 100 条，每条按读超时
                 // 2 秒算就是 200 秒，等批末再检查等于没有预算
                 if (System.currentTimeMillis() >= budgetEnd) {
+                    // 游标停在上一个处理完的批次末尾：这一条还没问过，下一轮从它开始
                     log.warn("僵尸支付单清理超出时间预算 已扫描={} 已关闭={}", scanned, closed);
                     return new ZombieCleanupResult(scanned, closed, skipped, failed);
                 }
@@ -147,12 +193,44 @@ public class PaymentZombieCleanupJob {
                 }
             }
             Long lastId = candidates.get(candidates.size() - 1).getId();
-            if (candidates.size() < batchSize || lastId == null) {
+            if (lastId == null) {
+                // 理论上不该发生（主键不为空），真遇上了就别拿它当游标，否则下一轮原地踏步
+                clearCursor();
                 break;
             }
             afterId = lastId;
+            // 不论这批是关掉了还是跳过了都推进：skip 不是失败，卡在它身上就是队头堵塞
+            saveCursor(afterId);
+            if (candidates.size() < batchSizeParam) {
+                // 不满一批说明扫到底了。清空游标，下一轮从头再来——
+                // 那些当时还在等付款的单，这会儿可能已经超时关单了
+                clearCursor();
+                break;
+            }
         }
         return new ZombieCleanupResult(scanned, closed, skipped, failed);
+    }
+
+    /** null / 格式不对 / Redis 不可用，一律当成 0（从头开始），不能因为游标坏了就整个任务不跑 */
+    private long loadCursor() {
+        Optional<String> raw = cacheHelper.get(CURSOR_KEY, String.class);
+        if (raw.isEmpty()) {
+            return 0L;
+        }
+        try {
+            return Long.parseLong(raw.get().trim());
+        } catch (NumberFormatException ex) {
+            log.warn("僵尸清理游标格式不对，按 0 处理 raw={}", raw.get());
+            return 0L;
+        }
+    }
+
+    private void saveCursor(long afterId) {
+        cacheHelper.set(CURSOR_KEY, String.valueOf(afterId), CURSOR_TTL);
+    }
+
+    private void clearCursor() {
+        cacheHelper.delete(CURSOR_KEY);
     }
 
     /** 订单已取消或压根不存在才清；还在等付款、已支付的一律不动 */

@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -14,13 +15,16 @@ import static org.mockito.Mockito.when;
 
 import com.yichen.api.client.OrderInternalClient;
 import com.yichen.api.dto.OrderStatusDTO;
+import com.yichen.common.cache.RedisCacheHelper;
 import com.yichen.common.core.api.Result;
 import com.yichen.payment.dto.ZombieCleanupResult;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.service.PaymentPersistService;
 import java.math.BigDecimal;
 import java.util.List;
+import java.util.Optional;
 import java.util.stream.LongStream;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
@@ -31,7 +35,17 @@ class PaymentZombieCleanupJobTest {
 
     private final PaymentPersistService persistService = mock(PaymentPersistService.class);
     private final OrderInternalClient orderClient = mock(OrderInternalClient.class);
-    private final PaymentZombieCleanupJob job = new PaymentZombieCleanupJob(persistService, orderClient);
+    private final RedisCacheHelper cacheHelper = mock(RedisCacheHelper.class);
+    private final PaymentZombieCleanupJob job = new PaymentZombieCleanupJob(persistService, orderClient, cacheHelper);
+
+    /**
+     * 默认"没有游标"：绝大多数用例都从 id=0 开始扫。放在 {@code @BeforeEach} 而不是字段里，
+     * 是为了让用例自己设的游标桩不会被这里的默认桩覆盖（先执行 BeforeEach，再执行用例体）。
+     */
+    @BeforeEach
+    void noCursorByDefault() {
+        lenient().when(cacheHelper.get(anyString(), eq(String.class))).thenReturn(Optional.empty());
+    }
 
     private PaymentEntity payment(long id, String orderNo) {
         PaymentEntity payment = new PaymentEntity();
@@ -198,5 +212,90 @@ class PaymentZombieCleanupJobTest {
         assertThat(result.closed()).isEqualTo(1);
         assertThat(result.skipped()).isEqualTo(1);
         verify(persistService).closeAsZombie(any(), eq("ORDER_CANCELLED"));
+    }
+
+    /** 上一轮停在 id=500，这一轮必须从 500 之后接着扫，不能又从 0 开始 */
+    @Test
+    void should_resume_from_saved_cursor() {
+        when(cacheHelper.get(eq(PaymentZombieCleanupJob.CURSOR_KEY), eq(String.class)))
+                .thenReturn(Optional.of("500"));
+        when(persistService.findZombieCandidates(anyLong(), eq(500L), anyInt()))
+                .thenReturn(List.of(payment(501, "OD501")));
+        when(orderClient.statusOf("OD501")).thenReturn(status("OD501", "CANCELLED"));
+        when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
+
+        job.cleanup(0, 5);
+
+        verify(persistService).findZombieCandidates(anyLong(), eq(500L), anyInt());
+        verify(persistService, never()).findZombieCandidates(anyLong(), eq(0L), anyInt());
+    }
+
+    /**
+     * 核心用例：整批都是"清不动"的单（订单还在等付款），游标也必须往前推。
+     * 卡住不推，下一轮捞到的还是这同一批，排在后面的真僵尸永远轮不到。
+     */
+    @Test
+    void should_advance_cursor_even_when_whole_batch_is_skipped() {
+        when(cacheHelper.get(eq(PaymentZombieCleanupJob.CURSOR_KEY), eq(String.class)))
+                .thenReturn(Optional.of("0"));
+        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(manyPayments(100));
+        when(orderClient.statusOf(anyString())).thenAnswer(inv -> status(inv.getArgument(0), "PENDING_PAYMENT"));
+
+        ZombieCleanupResult result = job.cleanup(0, 1);
+
+        assertThat(result.scanned()).isEqualTo(100);
+        assertThat(result.skipped()).isEqualTo(100);
+        assertThat(result.closed()).isZero();
+        verify(cacheHelper).set(PaymentZombieCleanupJob.CURSOR_KEY, "100", java.time.Duration.ofDays(1));
+    }
+
+    /** 满批之后继续翻页，游标跟着走到最后一批的末尾 */
+    @Test
+    void should_advance_cursor_to_last_row_of_full_batch() {
+        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(orders(1, 100));
+        when(persistService.findZombieCandidates(anyLong(), eq(100L), anyInt())).thenReturn(orders(101, 100));
+        when(orderClient.statusOf(anyString())).thenAnswer(inv -> status(inv.getArgument(0), "CANCELLED"));
+        when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
+
+        job.cleanup(0, 2);
+
+        verify(cacheHelper).set(PaymentZombieCleanupJob.CURSOR_KEY, "100", java.time.Duration.ofDays(1));
+        verify(cacheHelper).set(PaymentZombieCleanupJob.CURSOR_KEY, "200", java.time.Duration.ofDays(1));
+    }
+
+    /** 不满一批说明扫到底了：清掉游标，下一轮从头再来（在途单可能已经超时关单） */
+    @Test
+    void should_clear_cursor_when_batch_not_full() {
+        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(orders(1, 30));
+        when(orderClient.statusOf(anyString())).thenAnswer(inv -> status(inv.getArgument(0), "CANCELLED"));
+        when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
+
+        job.cleanup(0, 5);
+
+        verify(cacheHelper).delete(PaymentZombieCleanupJob.CURSOR_KEY);
+    }
+
+    /** 一条候选都没有也算扫到底，同样要清游标 */
+    @Test
+    void should_clear_cursor_when_no_candidates() {
+        when(persistService.findZombieCandidates(anyLong(), anyLong(), anyInt()))
+                .thenReturn(List.of());
+
+        ZombieCleanupResult result = job.cleanup(0, 5);
+
+        assertThat(result.scanned()).isZero();
+        verify(cacheHelper).delete(PaymentZombieCleanupJob.CURSOR_KEY);
+    }
+
+    /** Redis 里存了脏值：不能因为游标解析失败就整个任务不跑，按 0 从头扫 */
+    @Test
+    void should_start_from_zero_when_cursor_is_malformed() {
+        when(cacheHelper.get(eq(PaymentZombieCleanupJob.CURSOR_KEY), eq(String.class)))
+                .thenReturn(Optional.of("not-a-number"));
+        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(List.of());
+
+        job.cleanup(0, 5);
+
+        verify(persistService).findZombieCandidates(anyLong(), eq(0L), anyInt());
     }
 }
