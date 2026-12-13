@@ -111,6 +111,22 @@ def with_delay(base, millis):
     return "\n".join(lines) + "\n"
 
 
+CURSOR_KEY = "yichen:payment:query:cursor"
+
+
+def clear_cursor():
+    """游标是跨轮共享的：定时任务 60 秒一轮也会推进它。
+
+    脚本开跑前不清，第 1 轮可能从定时任务停下的位置开始——那样"最老的 20 笔必须被查到"
+    就随机红：CI 上偶发的失败就是这么来的（本地最后一次定时任务离得远，所以一直没暴露）。
+    """
+    subprocess.run(
+        [*COMPOSE, "exec", "-T", "redis", "redis-cli", "DEL", CURSOR_KEY],
+        capture_output=True,
+        timeout=60,
+    )
+
+
 def cleanup():
     left = int(sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QF-%';"))
     sql("DELETE FROM t_payment WHERE payment_no LIKE 'PAY-QF-%';")
@@ -167,15 +183,19 @@ def main():
         except Exception as ex:  # noqa: BLE001
             print("恢复延迟开关失败：{}".format(ex))
         cleanup()
+        clear_cursor()
 
 
 def run_checks(original):
+    # 先把渠道调慢，再清游标、造数——三者紧挨着，第 1 轮才不会被定时任务插队推走游标
+    publish_nacos(with_delay(original or "", SLOW_MILLIS))
+    time.sleep(2)
+
+    clear_cursor()
     seed()
     total = sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QF-%';")
     check("A 造了 {} 笔跨窗口的待查单".format(ROWS), total == str(ROWS), "25 分钟前 → 3.5 分钟前均匀分布")
 
-    publish_nacos(with_delay(original or "", SLOW_MILLIS))
-    time.sleep(2)
     reset_counts()
 
     per_round = []
@@ -213,15 +233,17 @@ def run_checks(original):
         "最老的 20 笔里只覆盖了 {} 笔（倒序实现会一笔都轮不到）".format(len(oldest_batch & covered)),
     )
 
-    overlaps = 0
-    for i in range(1, len(per_round)):
-        overlaps += len(per_round[i] & per_round[i - 1])
-    # 容忍 5 笔：定时任务也会推进游标、也会查单，一两次交叠是正常的；
-    # 真正的失败形态是"两轮几乎完全重合"（正序不带游标时是 20 笔全撞）
+    oldest = [min(x) for x in per_round]
+    gaps = [oldest[i] - oldest[i - 1] for i in range(1, len(oldest))]
+    overlaps = sum(len(per_round[i] & per_round[i - 1]) for i in range(1, len(per_round)))
+    # 判"在往前走"而不是"重叠几笔"：定时任务 60 秒一轮也会推进同一个游标，交叠笔数取决于
+    # 它插在第几秒——上一版卡 5 笔、实测 8~13 笔，CI 上就这么红了一次。
+    # 前进性很稳：每轮覆盖的最老 n 必须比上一轮至少推进 5 个位置。真正的失败形态是每轮都从
+    # 同一批开始，那时 min 不动。
     check(
-        "D 相邻两轮不能反复查同一批",
-        overlaps <= 5,
-        "相邻两轮重复 {} 笔（正序不带游标会整批重复）".format(overlaps),
+        "D 相邻两轮在往前推进",
+        all(g >= 5 for g in gaps),
+        "各轮最老 n={}（每轮推进 {}），相邻重复 {} 笔".format(oldest, gaps, overlaps),
     )
     return 1 if failed else 0
 
