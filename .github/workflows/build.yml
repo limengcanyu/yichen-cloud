@@ -242,6 +242,8 @@ jobs:
       # 且相邻两轮不反复查同一批（游标存在 Redis 里）。
       - name: 主动查单的公平性（预算不够时最老的单也得轮到）
         run: python3 scripts/verify-query-fairness.py
+      - name: 僵尸单清理的公平性（队头清不动的单不能堵死后面的）
+        run: python3 scripts/verify-zombie-fairness.py
 
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
         run: python3 scripts/verify-dlt.py
