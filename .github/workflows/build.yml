@@ -248,6 +248,12 @@ jobs:
       - name: 悬着的退款单能列出清单（UNKNOWN + FAILED，不是只有一个数字）
         run: python3 scripts/verify-refund-unsettled.py
 
+      # FAILED 原来只能看不能救：execute 拒绝、自动重试不捞，人工确认渠道可退后只能改库。
+      # 这一步走完整闭环：造 FAILED → 确认是死单 → reopen → 再执行 → 退成功 → 从清单消失，
+      # 并验证已退款的单不许重开（重复退款风险）。
+      - name: 退款 FAILED 能被重开并走通（不是只能看不能救）
+        run: python3 scripts/verify-refund-reopen.py
+
       # 主动查单的预算原来只在"一批之后"检查：批大小 50 × 渠道读超时 2 秒 = 100 秒，
       # 而预算是 20 秒。这一步把渠道调慢到 1 秒/笔，造 100 笔待查单，
       # 断言一轮在 20 秒左右被掐断（而不是 50 秒跑完整批）。

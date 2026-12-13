@@ -234,6 +234,44 @@ class RefundServiceTest {
         verify(gateway, never()).refund(anyString(), anyString(), any());
     }
 
+    /** FAILED 是死单：重开之后回到 REQUIRED、attempts 归零，自动重试才会再捞它 */
+    @Test
+    void reopenPutsFailedRefundBackToRequired() {
+        RefundEntity failed = refund("FAILED", 3);
+        RefundEntity reopened = refund("REQUIRED", 0);
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(failed, reopened);
+        when(persistService.reopenFailed("REF-1")).thenReturn(true);
+
+        RefundInfoDTO dto = refundService.reopen("REF-1");
+
+        verify(persistService).reopenFailed("REF-1");
+        assertThat(dto.status()).isEqualTo("REQUIRED");
+        assertThat(dto.attempts()).isZero();
+    }
+
+    /** 只认 FAILED：REFUNDED 重开等于重复退款，UNKNOWN 得先定性，正在重试的更不该动 */
+    @Test
+    void reopenRefusesNonFailedRefund() {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("REFUNDED", 1));
+
+        assertThatThrownBy(() -> refundService.reopen("REF-1"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("只有失败转人工");
+
+        verify(persistService, never()).reopenFailed(anyString());
+    }
+
+    /** 条件更新失败（并发下别人先改了状态）：不能假装成功，否则运维以为已经排进重试了 */
+    @Test
+    void reopenFailsWhenStateChangedConcurrently() {
+        when(persistService.requireByRefundNo("REF-1")).thenReturn(refund("FAILED", 3));
+        when(persistService.reopenFailed("REF-1")).thenReturn(false);
+
+        assertThatThrownBy(() -> refundService.reopen("REF-1"))
+                .isInstanceOf(BizException.class)
+                .hasMessageContaining("并发修改");
+    }
+
     @Test
     void resolveUnknownOnlyAcceptsFinalStatus() {
         assertThatThrownBy(() -> refundService.resolveUnknown("REF-1", "REFUNDING", null))
