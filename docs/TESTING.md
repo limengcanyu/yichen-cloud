@@ -2738,3 +2738,42 @@ G 项和退款侧第六十七轮同构：持久层条件是 `WHERE order_no=? AN
 
 踩坑：这轮没踩新坑。沿用第六十六轮的两条：URL 里的中文参数要 `urllib.parse.quote`（G 项消息里有中文）；
 脚本自清理前缀，跑完 `t_order` / `t_order_item` 不留 `OD-RR-` 残留。
+
+## 库存回补不假装成功（scripts/verify-stock-release-quantity.py）
+
+前四组验证的是"毒单能不能被看见、能不能重开"，这一组换到回补动作本身：它会不会在没补成功、
+或者补错了数量的情况下，仍然把自己的账做成"已完成"。
+
+两处来源：
+
+- `InventoryService.rollback` 原来用调用方传来的 `quantity` 加库存，不看 DEDUCT 流水；
+- `InventoryClientFallbackFactory.rollback` 原来在降级时返回 `Result.ok()`。
+
+8 项断言（三条独立商品 1111 / 1112 / 1113，互不干扰）：
+
+- A 造数：订单 `OD-QN-1` 明细 1111×5、1112×3，只给 1111 造 2 件的 DEDUCT 流水；
+- B 基线：1111=100、1112=50；
+- C 跑一轮回补，`scanned=1` 且订单 `stock_released=1`；
+- D 1111 只加回 2 件（100 → 102），不是明细里的 5 件（105）；
+- E 1112 一件没加（仍是 50）——没有扣减流水说明当时没扣过，不补才是对的；
+- F 停掉库存服务，另造一单 `OD-QN-2`：回补 `failed=1`，订单 `stock_released=0`、`attempts>=1`；
+- G 起回库存服务后重跑，`stock_released=1`；
+- H 清理订单 / 流水 / 库存三条线，全部无残留。
+
+D 项和 E 项是一对：D 防"多还"，E 防"凭空还"。只断言 D，把回补改成"流水有就按流水、没流水也按请求"
+照样能过；只断言 E，"数量按流水"改成"数量按请求"照样能过。
+
+F 项是这轮最关键的一条：它把 inventory 容器 `stop` 掉再发一次 retry。旧代码里 Feign 降级返回 ok，
+订单侧立刻 `stock_released=1`，脚本会看到"服务都停了还说补成功"。断言不看 HTTP 200，只看库里的
+`stock_released` 和 `attempts`——降级路径的"成功"没有意义，库里的状态才有。
+
+G 项有一段防呆：每次失败都会累加 `release_attempts`，而 `attempts >= 5` 的单会被 retry 跳过（第六十五轮）。
+所以循环里每轮失败后把测试单的 `attempts` 归零，避免脚本自己把单推成毒单，让后续断言变成"扫不到"
+而不是"没补成"。
+
+踩坑：
+
+- 第二单必须放到 F 之前才造。一开始两单一起造，C 那轮 retry 会把 `OD-QN-2` 一并补掉（日志
+  `skipped=1` 但照样 `markStockReleased`），到 F 时已经扫不到它，F 假红。
+- 负向要两处一起改：只改数量、不改降级，只有 D 红；只改降级、不改数量，只有 F 红。
+- `finally` 里 `return` 会吞掉异常并触发 `SyntaxWarning`，把 `return` 挪到 `try/finally` 之后。

@@ -3,6 +3,43 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-13（第六十九轮）：库存回补不许"假装成功"
+
+第六十五到六十八轮一直在补"毒单能不能被看见、能不能被重开"，但回补本身有两处会**静默成功**，
+比毒单更隐蔽——毒单至少还有 `release_attempts` 计数，这两处连痕迹都没有。
+
+第一处：`InventoryService.rollback` 按**调用方传来的数量**加库存。订单明细和当时的扣减流水对不上时
+（明细被改过、早期数据按别的数量扣的），就会凭空多还几件。多还的库存直接被卖掉，等于超卖。
+
+第二处：`InventoryClientFallbackFactory` 对 `rollback` 返回 `Result.ok()`，注释还写着"回滚失败只记录
+日志，由补偿任务兜底"。但返回 ok 让调用方看到的是成功，`OrderStockReleaseService` 立刻
+`markStockReleased` 把 `stock_released` 置 1，补偿任务再也捞不到这笔单——库存永久少还。
+
+改动（三个模块）：
+
+- `InventoryService.rollback` 改为返回 `InventoryRollbackResponse`：数量以 DEDUCT 流水为准，
+  与明细不一致的记 `adjusted` 并 warn；没有流水的商品记 `skipped`——没扣过就不该还，
+  但必须让调用方看见"跳过了"，否则外部只看到一个 200，区分不了"全补了"和"全跳过"。
+  `hasDeductFlow`（count 查询）换成 `findDeductFlow`（查实体），因为要用流水里的真实数量。
+- `InternalInventoryController.rollback` 返回 `Result<InventoryRollbackResponse>`，
+  `InventoryClient.rollback` 契约同步改成 `Result<InventoryRollbackResponse>`。
+- `InventoryClientFallbackFactory.rollback` 不再返回 ok，改为抛
+  `SERVICE_UNAVAILABLE`（"库存服务暂不可用，库存回补待重试"）。调用方已有的 try/catch 会把失败
+  记成 `release_attempts + 1`，重试到顶后进毒单清单等人工——这才是一条完整链路。
+- `OrderStockReleaseService.release` 拿返回值，`skipped > 0 || adjusted > 0` 时打 warn 并带上商品 ID。
+
+单测：inventory 12 → 13（改 2 个已有用例适配 `selectOne`，新增"按流水数量回补而不是按请求数量"，
+断言 `increaseAvailable(1001, 2)` 而不是 `(1001, 5)`）；order 的 `OrderStockReleaseServiceTest` 三处
+mock 适配新返回类型。总 233 → 234。
+
+新脚本 `scripts/verify-stock-release-quantity.py`（8 项，进 CI 第 35 步）用三条独立商品走一遍：
+明细 1111×5 / 1112×3，只给 1111 造 2 件的 DEDUCT 流水 → 回补后 1111 从 100 变 102（不是 105）、
+1112 保持 50（无流水不凭空加）→ 停掉库存服务造第二单 → 回补 `failed=1`、`stock_released` 仍是 0、
+`attempts=1` → 恢复后再跑补成功 → 清理。
+
+负向验证：把"按流水数量"改回"按请求数量"、把降级改回 `Result.ok(null)`，D 和 F 同时红（6/8）：
+1111 变成 105，库存服务停着却被标记 `stock_released=1`。两处必须一起删——单独删一处只会红一项。
+
 ## 2026-12-13（第六十八轮）：库存回补毒单只能看，不能清
 
 第六十五轮给库存回补开了"人工出口"：`GET /internal/orders/stock-release/stuck` 列清单、
