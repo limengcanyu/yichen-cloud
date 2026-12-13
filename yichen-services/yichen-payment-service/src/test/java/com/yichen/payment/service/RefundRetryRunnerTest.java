@@ -80,6 +80,32 @@ class RefundRetryRunnerTest {
         assertThat(summary.scanned()).isEqualTo(2);
     }
 
+    /**
+     * 没有可重试的单，但悬单还在——这种时候更要把数字报出来，否则"本轮 0 笔"会让人以为一切正常。
+     */
+    @Test
+    void reportsStuckCountWhenNothingPending() {
+        when(persistService.findRetryable(anyInt(), anyInt(), anyInt())).thenReturn(List.of());
+        when(persistService.countUnsettled()).thenReturn(2L);
+
+        RefundRetryRunner.Summary summary = runner(20_000L).runOnce();
+
+        assertThat(summary.scanned()).isZero();
+        assertThat(summary.stuck()).isEqualTo(2L);
+    }
+
+    /** 正常跑完一轮也要带上悬单数：跑成功几笔不等于没有需要人管的 */
+    @Test
+    void reportsStuckCountAfterRound() {
+        when(persistService.findRetryable(anyInt(), anyInt(), anyInt())).thenReturn(List.of(refund("REF-1")));
+        when(persistService.countUnsettled()).thenReturn(1L);
+
+        RefundRetryRunner.Summary summary = runner(20_000L).runOnce();
+
+        assertThat(summary.done()).isEqualTo(1);
+        assertThat(summary.stuck()).isEqualTo(1L);
+    }
+
     @Test
     void passesMinGapToQuery() {
         when(persistService.findRetryable(anyInt(), anyInt(), anyInt())).thenReturn(List.of());

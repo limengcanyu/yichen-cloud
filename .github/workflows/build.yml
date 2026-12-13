@@ -242,6 +242,12 @@ jobs:
       - name: 库存回补毒单有人工出口（可列出、可手动重试、不被误碰）
         run: python3 scripts/verify-stock-release-stuck.py
 
+      # 退款的 UNKNOWN / FAILED 原来只有 unknown/count 一个数字（还不含 FAILED）。
+      # 这一步造 UNKNOWN + FAILED + REFUNDED 各一笔，断言清单只含前两种、带失败原因、
+      # 空批次也报 stuck、人工 resolve 后从清单消失。
+      - name: 悬着的退款单能列出清单（UNKNOWN + FAILED，不是只有一个数字）
+        run: python3 scripts/verify-refund-unsettled.py
+
       # 主动查单的预算原来只在"一批之后"检查：批大小 50 × 渠道读超时 2 秒 = 100 秒，
       # 而预算是 20 秒。这一步把渠道调慢到 1 秒/笔，造 100 笔待查单，
       # 断言一轮在 20 秒左右被掐断（而不是 50 秒跑完整批）。
