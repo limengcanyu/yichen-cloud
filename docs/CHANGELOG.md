@@ -3,6 +3,45 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-13（第六十七轮）：FAILED 退款单只能看，不能救
+
+第六十六轮把悬单列出来了，但列出来之后没地方下手：`execute`（`mock-refund` 走的也是它）
+第 132 行碰到 `FAILED` 直接抛"已转人工"，`findRetryable` 只捞 `REQUIRED/REFUNDING`。
+所以人工去渠道后台确认"这单其实能退、上次只是被临时拒绝"之后，在系统里**没有任何办法让它再跑一次**，
+只能改库。清单有了，闭环缺一半。
+
+改动：
+
+- `RefundPersistService.reopenFailed(refundNo)`：条件更新 `SET status='REQUIRED', attempts=0,
+  fail_reason=NULL, executing_until=NULL WHERE refund_no=? AND status='FAILED'`。
+  条件里必须带 `status='FAILED'`——两个运维同时点，或者重开的一瞬间状态被别处改掉，只有一方能成功，
+  不会把已经退成功的单打回待退款。
+- `RefundService.reopen(refundNo)`：先查状态，只有 `FAILED` 放行，其余抛 `REFUND_STATUS_INVALID`
+  并回报当前状态。**两道防线**：接口层给可读的错误，持久层兜住并发。
+- `InternalRefundController`：`POST /internal/refunds/{refundNo}/reopen`。
+
+为什么只认 FAILED：`REFUNDED` 重开等于重复退款；`UNKNOWN` 必须先用 `resolve` 定性（钱可能已经退了）；
+`REQUIRED/REFUNDING` 本来就会被自动重试捞，不需要重开。
+
+单测 +3（payment 89 → 92，总 226 → 229）：重开后状态回 REQUIRED、attempts 归零；非 FAILED 拒绝
+且不碰持久层；条件更新失败（并发）时抛错而不是假装成功——最后这条很重要，运维看到 200 就会以为
+已经排进重试队列了。
+
+新脚本 `scripts/verify-refund-reopen.py`（8 项，进 CI 第 33 步）走完整闭环：
+
+- A 造一笔 `FAILED`（attempts=3）；
+- B 它出现在第六十六轮那个悬单清单里；
+- C 先证明它是死单——直接 `mock-refund` 被拒（409，"退款失败次数超限，已转人工"）；
+- D `reopen` 后库里是 `REQUIRED / attempts=0 / fail_reason 为空`；
+- E 再 `mock-refund` → `REFUNDED`（`MockRefundGateway` 默认成功）；
+- F 从悬单清单消失；
+- G 对已 `REFUNDED` 的单再 `reopen` → 409，状态不变；
+- H 清理。
+
+实测 8/8。负向验证：把两道状态校验**同时**删掉（持久层的 `AND status='FAILED'` 和接口层的 if），
+重建 payment 服务后 G 项红（7/8）——`reopen(REFUNDED)` 返回 200，库里那笔被打回 `REQUIRED`，
+正是"重复退款"的形状。只删一道测不出来，因为另一道会兜住，所以负向必须两条一起删。
+
 ## 2026-12-13（第六十六轮）：退款转人工，也只有一个数字
 
 上一轮把库存回补毒单的出口补上了，顺着找同一类问题：**"转人工"之后人在哪看**。

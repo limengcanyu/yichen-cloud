@@ -2680,3 +2680,29 @@ B/C/E 三项红、3/7 通过——清单里只剩 UNKNOWN，FAILED 果然无处�
 报 `Lock wait timeout exceeded`，查 `information_schema.processlist` 又报
 `The table '/tmp/#sql1_abe_0' is full`。真相是磁盘满，不是锁冲突。`docker builder prune -f`
 回收 21.4G 构建缓存后一切恢复。以后见到"删表锁等待"先看一眼磁盘。
+
+## 退款 FAILED 能被重开并走通（scripts/verify-refund-reopen.py）
+
+上一轮验证了"悬单能列出来"，这一步验证"列出来之后能处理"：重开 `FAILED` → 自动重试再走一遍 → 真的退成功。
+
+造数直写 `t_refund` 一笔：`RF-RO-1 / FAILED / attempts=3 / fail_reason='channel rejected'`、
+`executing_until` 为 NULL（否则抢不到租约）。
+
+8 项断言：
+
+- A 造数状态正确；
+- B 它出现在 `GET /internal/refunds/unsettled` 里；
+- C 直接 `POST /{refundNo}/mock-refund` 被拒（409，消息含"转人工"）——先证明它是死单；
+- D `POST /{refundNo}/reopen` 后库里 `REQUIRED / attempts=0 / fail_reason 为空`；
+- E 再 `mock-refund` → `REFUNDED`；
+- F 从悬单清单消失；
+- G 对已 `REFUNDED` 的单再 `reopen` → 409，库里状态仍是 `REFUNDED`；
+- H 清理。
+
+E 项依赖 `MockRefundGateway` 默认成功——它有个 `yichen.refund.mock-fail-times` 开关（前 N 次失败），
+脚本不碰这个开关；但那个计数器是进程级的，前面的脚本（退款超时/重试）会消耗失败次数。
+因为本脚本不设开关，默认 `0`，无论计数到多少都直接成功，不受顺序影响。
+
+G 项是这轮最关键的断言：`reopen` 的持久层条件是 `WHERE refund_no=? AND status='FAILED'`，
+接口层还有一道 `if (!FAILED) throw`。**两道都要在**，负向验证时两条一起删、G 才会红（7/8，
+`reopen(REFUNDED)` 返回 200 且库里被打回 `REQUIRED`）。只删一道另一道会兜住，测不出来。
