@@ -10,7 +10,11 @@ import com.yichen.order.mapper.OrderItemMapper;
 import com.yichen.order.mapper.OrderMapper;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -169,5 +173,26 @@ public class OrderPersistService {
     public List<OrderItemEntity> itemsOf(String orderNo) {
         return orderItemMapper.selectList(
                 new LambdaQueryWrapper<OrderItemEntity>().eq(OrderItemEntity::getOrderNo, orderNo));
+    }
+
+    /**
+     * 一次把一页订单的明细都捞回来，按订单号分组。
+     *
+     * <p>列表接口原来是对每一单调一次 {@link #itemsOf(String)}：一页 25 单就是 25 条 SQL，
+     * 实测列表请求期间 {@code t_order_item} 的语句数正好是 25。单条查询走
+     * {@code idx_order_no} 只要零点几毫秒，所以看不出慢，但池连接占用和往返次数是 N 倍，
+     * 页大小一调大就更明显。
+     */
+    public Map<String, List<OrderItemEntity>> itemsByOrderNos(Collection<String> orderNos) {
+        if (orderNos == null || orderNos.isEmpty()) {
+            return Map.of();
+        }
+        List<OrderItemEntity> all = orderItemMapper.selectList(
+                new LambdaQueryWrapper<OrderItemEntity>().in(OrderItemEntity::getOrderNo, orderNos));
+        Map<String, List<OrderItemEntity>> grouped = new LinkedHashMap<>();
+        for (OrderItemEntity item : all) {
+            grouped.computeIfAbsent(item.getOrderNo(), key -> new ArrayList<>()).add(item);
+        }
+        return grouped;
     }
 }

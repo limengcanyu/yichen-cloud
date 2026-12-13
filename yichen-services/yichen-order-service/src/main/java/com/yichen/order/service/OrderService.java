@@ -246,9 +246,12 @@ public class OrderService {
                         .eq(OrderEntity::getUserId, userId)
                         .orderByDesc(OrderEntity::getId));
         // 列表刻意不查退款：每单一次远程调用会让"我的订单"随页大小线性变慢，
-        // 需要看退款进度的场景是用户点开某一单，走详情接口
+        // 需要看退款进度的场景是用户点开某一单，走详情接口。
+        // 明细也一次批量捞回来——逐单查的话一页 25 单就是 25 条 SQL，页大小越大越糟。
+        Map<String, List<OrderItemEntity>> itemsByOrder = persistService.itemsByOrderNos(
+                page.getRecords().stream().map(OrderEntity::getOrderNo).toList());
         return PageConverter.toPageResult(
-                page, order -> toResponse(order, persistService.itemsOf(order.getOrderNo()), null));
+                page, order -> toResponse(order, itemsByOrder.getOrDefault(order.getOrderNo(), List.of()), null));
     }
 
     private void publishOrderCreated(String orderNo, Long userId, BigDecimal totalAmount, List<OrderItemEntity> items) {

@@ -1,6 +1,7 @@
 package com.yichen.order.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.anyCollection;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -23,7 +24,10 @@ import com.yichen.order.entity.OrderItemEntity;
 import com.yichen.order.mapper.OrderMapper;
 import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -148,7 +152,7 @@ class OrderServiceRefundViewTest {
 
     @Test
     void should_not_query_refund_for_each_order_in_list() {
-        when(persistService.itemsOf(anyString())).thenReturn(items());
+        when(persistService.itemsByOrderNos(anyCollection())).thenReturn(Map.of("OD6", items(), "OD7", items()));
 
         var page = new com.baomidou.mybatisplus.extension.plugins.pagination.Page<OrderEntity>(1, 10);
         page.setRecords(List.of(order("OD6", "CANCELLED"), order("OD7", "CANCELLED")));
@@ -161,6 +165,49 @@ class OrderServiceRefundViewTest {
         assertThat(result.records()).hasSize(2);
         assertThat(result.records()).allSatisfy(r -> assertThat(r.refund()).isNull());
         verify(refundClient, never()).getByOrderNo(anyString());
+    }
+
+    /** 列表里明细必须一次批量查回来：逐单查的话一页多少单就是多少条 SQL。 */
+    @Test
+    void should_load_items_in_one_batch_in_list() {
+        List<OrderEntity> records = new ArrayList<>();
+        Map<String, List<OrderItemEntity>> byOrder = new LinkedHashMap<>();
+        for (int i = 1; i <= 25; i++) {
+            String orderNo = "ODB" + i;
+            records.add(order(orderNo, "PAID"));
+            byOrder.put(orderNo, List.of(itemOf(orderNo)));
+        }
+        when(persistService.itemsByOrderNos(anyCollection())).thenReturn(byOrder);
+
+        var page = new com.baomidou.mybatisplus.extension.plugins.pagination.Page<OrderEntity>(1, 25);
+        page.setRecords(records);
+        page.setTotal(records.size());
+        when(orderMapper.selectPage(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(page);
+
+        var result = orderService.myOrders(com.yichen.common.core.api.PageQuery.of(1, 25));
+
+        assertThat(result.records()).hasSize(25);
+        assertThat(result.records()).allSatisfy(r -> assertThat(r.items()).hasSize(1));
+        verify(persistService, times(1)).itemsByOrderNos(anyCollection());
+        verify(persistService, never()).itemsOf(anyString());
+    }
+
+    /** 明细缺失（历史数据/批量查询漏了）时给空列表，不能让整个列表接口 500。 */
+    @Test
+    void should_return_empty_items_when_batch_result_misses_order() {
+        when(persistService.itemsByOrderNos(anyCollection())).thenReturn(Map.of());
+
+        var page = new com.baomidou.mybatisplus.extension.plugins.pagination.Page<OrderEntity>(1, 10);
+        page.setRecords(List.of(order("ODM1", "PAID")));
+        page.setTotal(1);
+        when(orderMapper.selectPage(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any()))
+                .thenReturn(page);
+
+        var result = orderService.myOrders(com.yichen.common.core.api.PageQuery.of(1, 10));
+
+        assertThat(result.records()).hasSize(1);
+        assertThat(result.records().get(0).items()).isEmpty();
     }
 
     /**
@@ -242,6 +289,16 @@ class OrderServiceRefundViewTest {
         order.setTotalAmount(BigDecimal.TEN);
         order.setPaymentNo("PAY1");
         return order;
+    }
+
+    private OrderItemEntity itemOf(String orderNo) {
+        OrderItemEntity item = new OrderItemEntity();
+        item.setOrderNo(orderNo);
+        item.setProductId(1001L);
+        item.setProductName("机械键盘");
+        item.setPrice(BigDecimal.TEN);
+        item.setQuantity(1);
+        return item;
     }
 
     private List<OrderItemEntity> items() {
