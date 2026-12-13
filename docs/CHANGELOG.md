@@ -3,6 +3,54 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-13（第六十三轮）：订单回补任务每 60 秒扫一遍整张订单表
+
+上一轮把僵尸清理的候选查询收干净了，顺着看订单服务的三个后台任务，发现其中一个的问题更基础：
+**缺索引**。
+
+`OrderPersistService.findStockReleasePending` 是库存回补重试用的：
+
+```sql
+WHERE status = 'CANCELLED' AND stock_released = 0 AND release_attempts < 3
+ORDER BY id ASC LIMIT 50
+```
+
+`t_order` 上只有 `idx_status_create (status, create_time)` 和 `idx_user_id`。这条查询要的是
+"某个状态 + 某个回补标记 + 按 id 有序"，两个索引都给不出，`order by id` 只能按主键正序扫。
+而它的条件又极少命中——真实库里 CANCELLED 占八成多，其中 `stock_released=0` 的几乎为零
+（取消时库存通常当场就补上了），扫穿了也捞不到几条。
+
+20 万行实测：`Index scan on t_order using PRIMARY`，**扫 202729 行、129ms，返回 3 行**。
+这个任务 60 秒跑一次，每轮从游标 0 开始，等于每分钟扫一遍整张订单表；订单表是增长最快的表，
+耗时线性上涨。
+
+加 `idx_release_pending (status, stock_released, id)`：两个等值条件定位到精确前缀，
+`order by id` 由索引第三列提供，扫 3 行就停。同一次实测 **0.0275ms**（改前 129ms，差 4700 倍），
+执行计划从 `Index scan on PRIMARY` 变成 `Index lookup on idx_release_pending
+(status='CANCELLED', stock_released=0)`。
+
+改动：
+
+- `deploy/sql/01-schema.sql` 的 `t_order` 加 `KEY idx_release_pending (status, stock_released, id)`，
+  带一行注释说明没有它只能扫穿。存量库需要手工执行一次：
+  `ALTER TABLE t_order ADD KEY idx_release_pending (status, stock_released, id);`
+- `scripts/verify-query-plan.py` 加订单侧 4 项（N1~N4）：造 20 万单（CANCELLED 88% 且都已回补，
+  末尾 3 条待回补）、断言索引三列存在、断言执行计划走 `idx_release_pending` 且无 filesort、
+  断言取一批 < 5ms。M 清理扩到三个库，`t_order` 也要 0 残留。
+- 脚本原来的 `sql()` / `explain()` / `duration_seconds()` 都写死 `yichen_payment`，加了
+  `schema` 参数才能查 `yichen_order`。
+
+顺带体检了另外两条候选查询（都没动，结论记下来）：
+
+- 关单 `findTimeoutUnpaid`：`status='PENDING_PAYMENT' AND create_time < ? AND id > ? ORDER BY id`
+  ——优化器走 PRIMARY 正序扫，扫 2619 行拿到 50 条，4.2ms。
+- 订单对账 `PaymentReconcileJob.fetchBatch`：同样形状，4.7ms。
+
+这两条能接受，是因为超时未付的单会被关单任务及时消费，候选量始终很小；而且 id 与 create_time
+正相关，正序扫+提前停代价可控。回补任务不一样：条件命中率极低但扫描范围是整张表，两者相乘就是坑。
+
+实跑：`verify-query-plan.py` 18/18，N4 输出 `0.972ms（忽略索引、扫全表 321.8ms）`。
+
 ## 2026-12-13（第六十二轮）：僵尸清理的候选查询，优化器在两个坏方案之间摇摆
 
 上一轮让僵尸清理能往下扫了，这一轮看它每一批是怎么把候选捞出来的。SQL 原来是：

@@ -2556,3 +2556,38 @@ L 项断言两件事：**用了 `idx_status_create`** 且 **没有 filesort**。
 游标格式从 `id` 变成 `createTime|id`，所以改完后 `verify-zombie-cleanup.py`（10/10）和
 `verify-zombie-fairness.py`（6/6）必须重跑，不能假设"只是改了排序键"。旧格式（纯数字）
 在 `loadCursor()` 里 `indexOf('|') <= 0` 会打 warn 返回 null，从头开始扫，不会卡死。
+
+## 订单回补候选查询的索引（scripts/verify-query-plan.py N1~N4）
+
+库存回补重试捞的是"已关单但库存没回补"的订单：
+
+```sql
+WHERE deleted = 0 AND status = 'CANCELLED' AND stock_released = 0
+  AND release_attempts < 3 ORDER BY id ASC LIMIT 50
+```
+
+这条查询的形状和前面几条不同：**条件命中率极低**（真实库里 CANCELLED 占八成多，其中
+`stock_released=0` 的几乎为零），但**扫描范围没有上界**（只要 id 更大就算候选）。
+两者相乘，就是每 60 秒扫穿一次整张订单表。20 万行实测 `Index scan on t_order using PRIMARY`，
+扫 202729 行、129ms，返回 3 行。
+
+索引 `idx_release_pending (status, stock_released, id)` 的设计：前两列是等值条件，直接定位到
+`(CANCELLED, 0)` 这个前缀；第三列 id 提供 `order by id` 的顺序，扫到 limit 就停。
+`release_attempts < 3` 是范围条件，放进索引对定位没有帮助，留在回表后过滤——候选只有几行，
+过滤成本可以忽略。
+
+N2 断言索引是三列（防止有人只加了 `(status, stock_released)` 就以为完事；那样还得按 id 排序，
+照样 filesort）。N3 断言执行计划必须是 `Index lookup on idx_release_pending` 且无 filesort。
+N4 断言取一批 < 5ms，日志里同时打出 `IGNORE INDEX` 的扫全表耗时做对照（实测 0.972ms vs 321.8ms）。
+
+脚本里 `sql()` / `explain()` / `duration_seconds()` 原来都写死 `yichen_payment`，这轮加了
+`schema` 参数。M 清理也跟着扩到 `t_order`——三个库都要 0 残留，否则下次跑先扫到一批历史数据，
+断言"返回 3 行"就会莫名的红。
+
+**存量库升级**要手工执行一次：
+
+```sql
+ALTER TABLE t_order ADD KEY idx_release_pending (status, stock_released, id);
+```
+
+`01-schema.sql` 只对新建库生效，CI 每次重建所以没事，线上不会自己长出来。
