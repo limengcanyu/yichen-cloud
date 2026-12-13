@@ -21,6 +21,7 @@ import com.yichen.payment.dto.ZombieCleanupResult;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.service.PaymentPersistService;
 import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.LongStream;
@@ -35,6 +36,8 @@ class PaymentZombieCleanupJobTest {
 
     private final PaymentPersistService persistService = mock(PaymentPersistService.class);
     private final OrderInternalClient orderClient = mock(OrderInternalClient.class);
+    private static final LocalDateTime EPOCH = LocalDateTime.of(1970, 1, 1, 0, 0);
+
     private final RedisCacheHelper cacheHelper = mock(RedisCacheHelper.class);
     private final PaymentZombieCleanupJob job = new PaymentZombieCleanupJob(persistService, orderClient, cacheHelper);
 
@@ -47,6 +50,7 @@ class PaymentZombieCleanupJobTest {
         lenient().when(cacheHelper.get(anyString(), eq(String.class))).thenReturn(Optional.empty());
     }
 
+    /** 造一条候选单。create_time 跟着 id 单调递增，游标是 (create_time, id) 两列，两者要一致 */
     private PaymentEntity payment(long id, String orderNo) {
         PaymentEntity payment = new PaymentEntity();
         payment.setId(id);
@@ -54,6 +58,7 @@ class PaymentZombieCleanupJobTest {
         payment.setOrderNo(orderNo);
         payment.setAmount(new BigDecimal("399.00"));
         payment.setStatus("WAIT_PAY");
+        payment.setCreateTime(EPOCH.plusSeconds(id));
         return payment;
     }
 
@@ -69,7 +74,8 @@ class PaymentZombieCleanupJobTest {
 
     @Test
     void closesWhenOrderIsCancelled() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(List.of(payment(1, "OD1")));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(List.of(payment(1, "OD1")));
         when(orderClient.statusOf("OD1")).thenReturn(status("OD1", "CANCELLED"));
         when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
 
@@ -82,7 +88,8 @@ class PaymentZombieCleanupJobTest {
     /** 订单表里压根没这条：支付单还挂着 WAIT_PAY 没有任何意义，关掉 */
     @Test
     void closesWhenOrderIsMissing() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(List.of(payment(1, "OD1")));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(List.of(payment(1, "OD1")));
         when(orderClient.statusOf("OD1")).thenReturn(status("OD1", OrderStatusDTO.STATUS_MISSING));
         when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
 
@@ -95,7 +102,8 @@ class PaymentZombieCleanupJobTest {
     /** 订单还在等付款：这是正常在途单，清掉它等于把用户正在付的款作废 */
     @Test
     void neverTouchesOrderStillWaitingForPayment() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(List.of(payment(1, "OD1")));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(List.of(payment(1, "OD1")));
         when(orderClient.statusOf("OD1")).thenReturn(status("OD1", "PENDING_PAYMENT"));
 
         ZombieCleanupResult result = job.cleanup(0, 5);
@@ -108,7 +116,8 @@ class PaymentZombieCleanupJobTest {
     /** 订单已支付却还挂着 WAIT_PAY：历史数据有问题，必须人工看，不能顺手关掉 */
     @Test
     void neverTouchesPaidOrder() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(List.of(payment(1, "OD1")));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(List.of(payment(1, "OD1")));
         when(orderClient.statusOf("OD1")).thenReturn(status("OD1", "PAID"));
 
         ZombieCleanupResult result = job.cleanup(0, 5);
@@ -120,7 +129,8 @@ class PaymentZombieCleanupJobTest {
     /** 订单服务不可用：不知道 ≠ 不存在，必须跳过 */
     @Test
     void skipsWhenOrderStatusUnknown() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(List.of(payment(1, "OD1")));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(List.of(payment(1, "OD1")));
         when(orderClient.statusOf("OD1")).thenReturn(Result.ok(null));
 
         ZombieCleanupResult result = job.cleanup(0, 5);
@@ -133,7 +143,8 @@ class PaymentZombieCleanupJobTest {
     /** 条件更新 0 行说明这一瞬间用户付了钱，不能算关闭 */
     @Test
     void doesNotCountWhenConditionalUpdateLoses() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(List.of(payment(1, "OD1")));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(List.of(payment(1, "OD1")));
         when(orderClient.statusOf("OD1")).thenReturn(status("OD1", "CANCELLED"));
         when(persistService.closeAsZombie(any(), anyString())).thenReturn(false);
 
@@ -146,7 +157,8 @@ class PaymentZombieCleanupJobTest {
     /** 订单服务整体挂了：连续查不到就收工，别白打几百次 Feign */
     @Test
     void abortsEarlyWhenOrderServiceKeepsFailing() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(orders(1, 100));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(orders(1, 100));
         when(orderClient.statusOf(anyString())).thenReturn(Result.ok(null));
 
         ZombieCleanupResult result = job.cleanup(0, 5);
@@ -154,14 +166,16 @@ class PaymentZombieCleanupJobTest {
         // 阈值 20：第 20 次就该退出，不会把 100 条全问一遍
         assertThat(result.skipped()).isEqualTo(20);
         verify(orderClient, times(20)).statusOf(anyString());
-        verify(persistService, times(1)).findZombieCandidates(anyLong(), anyLong(), anyInt());
+        verify(persistService, times(1)).findZombieCandidates(anyLong(), any(LocalDateTime.class), anyLong(), anyInt());
     }
 
     /** 满批必须继续翻页：存量近两千条，每轮只清 100 条要跑十几轮 */
     @Test
     void keepsFetchingNextBatchWhileFull() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(orders(1, 100));
-        when(persistService.findZombieCandidates(anyLong(), eq(100L), anyInt())).thenReturn(orders(101, 30));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(orders(1, 100));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(100L), anyInt()))
+                .thenReturn(orders(101, 30));
         when(orderClient.statusOf(anyString())).thenAnswer(inv -> status(inv.getArgument(0), "CANCELLED"));
         when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
 
@@ -169,7 +183,7 @@ class PaymentZombieCleanupJobTest {
 
         assertThat(result.scanned()).isEqualTo(130);
         assertThat(result.closed()).isEqualTo(130);
-        verify(persistService).findZombieCandidates(anyLong(), eq(100L), anyInt());
+        verify(persistService).findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(100L), anyInt());
     }
 
     private List<PaymentEntity> orders(long fromId, int count) {
@@ -184,7 +198,8 @@ class PaymentZombieCleanupJobTest {
         // 预算只在批末检查的话，这一批会跑完 100 条（1.5 秒），等于没有预算。
         ReflectionTestUtils.setField(job, "batchSize", 100);
         ReflectionTestUtils.setField(job, "maxDurationMillis", 60L);
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(manyPayments(100));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(manyPayments(100));
         when(orderClient.statusOf(anyString())).thenAnswer(invocation -> {
             Thread.sleep(15);
             String orderNo = invocation.getArgument(0);
@@ -201,7 +216,7 @@ class PaymentZombieCleanupJobTest {
     @Test
     void keepsGoingAfterOneCallTimesOut() {
         // 读超时抛出来的是 RuntimeException：这一条算跳过，不能把整轮带崩
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt()))
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
                 .thenReturn(List.of(payment(1, "OD-SLOW"), payment(2, "OD-OK")));
         when(orderClient.statusOf("OD-SLOW")).thenThrow(new IllegalStateException("Read timed out"));
         when(orderClient.statusOf("OD-OK")).thenReturn(status("OD-OK", "CANCELLED"));
@@ -214,20 +229,20 @@ class PaymentZombieCleanupJobTest {
         verify(persistService).closeAsZombie(any(), eq("ORDER_CANCELLED"));
     }
 
-    /** 上一轮停在 id=500，这一轮必须从 500 之后接着扫，不能又从 0 开始 */
+    /** 上一轮停在 (00:08:20, 500)，这一轮必须从它之后接着扫，不能又从时间起点开始 */
     @Test
     void should_resume_from_saved_cursor() {
         when(cacheHelper.get(eq(PaymentZombieCleanupJob.CURSOR_KEY), eq(String.class)))
-                .thenReturn(Optional.of("500"));
-        when(persistService.findZombieCandidates(anyLong(), eq(500L), anyInt()))
+                .thenReturn(Optional.of("1970-01-01T00:08:20|500"));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(500L), anyInt()))
                 .thenReturn(List.of(payment(501, "OD501")));
         when(orderClient.statusOf("OD501")).thenReturn(status("OD501", "CANCELLED"));
         when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
 
         job.cleanup(0, 5);
 
-        verify(persistService).findZombieCandidates(anyLong(), eq(500L), anyInt());
-        verify(persistService, never()).findZombieCandidates(anyLong(), eq(0L), anyInt());
+        verify(persistService).findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(500L), anyInt());
+        verify(persistService, never()).findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt());
     }
 
     /**
@@ -237,8 +252,9 @@ class PaymentZombieCleanupJobTest {
     @Test
     void should_advance_cursor_even_when_whole_batch_is_skipped() {
         when(cacheHelper.get(eq(PaymentZombieCleanupJob.CURSOR_KEY), eq(String.class)))
-                .thenReturn(Optional.of("0"));
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(manyPayments(100));
+                .thenReturn(Optional.of("1970-01-01T00:00:00|0"));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(manyPayments(100));
         when(orderClient.statusOf(anyString())).thenAnswer(inv -> status(inv.getArgument(0), "PENDING_PAYMENT"));
 
         ZombieCleanupResult result = job.cleanup(0, 1);
@@ -246,27 +262,33 @@ class PaymentZombieCleanupJobTest {
         assertThat(result.scanned()).isEqualTo(100);
         assertThat(result.skipped()).isEqualTo(100);
         assertThat(result.closed()).isZero();
-        verify(cacheHelper).set(PaymentZombieCleanupJob.CURSOR_KEY, "100", java.time.Duration.ofDays(1));
+        verify(cacheHelper)
+                .set(PaymentZombieCleanupJob.CURSOR_KEY, "1970-01-01T00:01:40|100", java.time.Duration.ofDays(1));
     }
 
     /** 满批之后继续翻页，游标跟着走到最后一批的末尾 */
     @Test
     void should_advance_cursor_to_last_row_of_full_batch() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(orders(1, 100));
-        when(persistService.findZombieCandidates(anyLong(), eq(100L), anyInt())).thenReturn(orders(101, 100));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(orders(1, 100));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(100L), anyInt()))
+                .thenReturn(orders(101, 100));
         when(orderClient.statusOf(anyString())).thenAnswer(inv -> status(inv.getArgument(0), "CANCELLED"));
         when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
 
         job.cleanup(0, 2);
 
-        verify(cacheHelper).set(PaymentZombieCleanupJob.CURSOR_KEY, "100", java.time.Duration.ofDays(1));
-        verify(cacheHelper).set(PaymentZombieCleanupJob.CURSOR_KEY, "200", java.time.Duration.ofDays(1));
+        verify(cacheHelper)
+                .set(PaymentZombieCleanupJob.CURSOR_KEY, "1970-01-01T00:01:40|100", java.time.Duration.ofDays(1));
+        verify(cacheHelper)
+                .set(PaymentZombieCleanupJob.CURSOR_KEY, "1970-01-01T00:03:20|200", java.time.Duration.ofDays(1));
     }
 
     /** 不满一批说明扫到底了：清掉游标，下一轮从头再来（在途单可能已经超时关单） */
     @Test
     void should_clear_cursor_when_batch_not_full() {
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(orders(1, 30));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(orders(1, 30));
         when(orderClient.statusOf(anyString())).thenAnswer(inv -> status(inv.getArgument(0), "CANCELLED"));
         when(persistService.closeAsZombie(any(), anyString())).thenReturn(true);
 
@@ -278,7 +300,7 @@ class PaymentZombieCleanupJobTest {
     /** 一条候选都没有也算扫到底，同样要清游标 */
     @Test
     void should_clear_cursor_when_no_candidates() {
-        when(persistService.findZombieCandidates(anyLong(), anyLong(), anyInt()))
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), anyLong(), anyInt()))
                 .thenReturn(List.of());
 
         ZombieCleanupResult result = job.cleanup(0, 5);
@@ -291,11 +313,12 @@ class PaymentZombieCleanupJobTest {
     @Test
     void should_start_from_zero_when_cursor_is_malformed() {
         when(cacheHelper.get(eq(PaymentZombieCleanupJob.CURSOR_KEY), eq(String.class)))
-                .thenReturn(Optional.of("not-a-number"));
-        when(persistService.findZombieCandidates(anyLong(), eq(0L), anyInt())).thenReturn(List.of());
+                .thenReturn(Optional.of("not-a-cursor"));
+        when(persistService.findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt()))
+                .thenReturn(List.of());
 
         job.cleanup(0, 5);
 
-        verify(persistService).findZombieCandidates(anyLong(), eq(0L), anyInt());
+        verify(persistService).findZombieCandidates(anyLong(), any(LocalDateTime.class), eq(0L), anyInt());
     }
 }

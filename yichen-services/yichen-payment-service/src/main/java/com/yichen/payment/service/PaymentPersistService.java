@@ -70,18 +70,36 @@ public class PaymentPersistService {
      * 捞出"订单已经没了、支付单还挂着 WAIT_PAY"的候选单，给存量清理用。
      *
      * <p>只查足够老的（{@code minAgeMinutes} 之外）：刚建的单正在被用户付款，
-     * 这时候去问订单状态、去关支付单，纯属添乱。正序从最老的开始——存量的都在头上，
-     * 清完一批少一批。
+     * 这时候去问订单状态、去关支付单，纯属添乱。按创建时间正序——最老的先清，
+     * 和"存量都堆在头上"的直觉一致。
      *
      * <p>这里**不判断**订单状态。订单在不在、是什么状态，只有订单服务知道，
      * 必须一条一条去问，不能靠本地字段猜。
+     *
+     * <p><b>为什么排序键是 (create_time, id) 而不是 id</b>：查询条件是
+     * {@code status = ? AND create_time < ?}，索引 {@code idx_status_create} 正好提供
+     * "status 等值 + create_time 有序"，按它排序时 <b>不需要 filesort</b>，扫到 limit
+     * 就停。按 id 排序时索引给不出这个顺序，优化器只能在两个坏方案里挑：
+     *
+     * <ul>
+     *   <li>走 PRIMARY、按 id 正序扫，用 status 过滤——20 万行的表实测 rows≈10 万、22ms；
+     *   <li>走 idx_status_create 拿全部候选，再 Sort——500 条候选实测 18.5ms。
+     * </ul>
+     *
+     * 改成 (create_time, id) 之后同一次实测是 0.12ms（索引范围扫，扫到 100 条就停）。
+     * 游标也必须跟着变成双列，否则跨批次会重复或漏。
      */
-    public List<PaymentEntity> findZombieCandidates(long minAgeMinutes, long afterId, int limit) {
+    public List<PaymentEntity> findZombieCandidates(
+            long minAgeMinutes, LocalDateTime afterCreateTime, long afterId, int limit) {
         LocalDateTime deadline = LocalDateTime.now().minusMinutes(minAgeMinutes);
         return paymentMapper.selectList(new LambdaQueryWrapper<PaymentEntity>()
                 .eq(PaymentEntity::getStatus, STATUS_WAIT_PAY)
                 .lt(PaymentEntity::getCreateTime, deadline)
-                .gt(PaymentEntity::getId, afterId)
+                // 双列游标：create_time 更大的一定在后，create_time 相同时靠 id 分先后
+                .and(wrapper -> wrapper.gt(PaymentEntity::getCreateTime, afterCreateTime)
+                        .or(inner -> inner.eq(PaymentEntity::getCreateTime, afterCreateTime)
+                                .gt(PaymentEntity::getId, afterId)))
+                .orderByAsc(PaymentEntity::getCreateTime)
                 .orderByAsc(PaymentEntity::getId)
                 .last("limit " + limit));
     }

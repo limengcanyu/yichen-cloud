@@ -8,6 +8,7 @@ import com.yichen.payment.dto.ZombieCleanupResult;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.service.PaymentPersistService;
 import java.time.Duration;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 import org.slf4j.Logger;
@@ -82,6 +83,9 @@ public class PaymentZombieCleanupJob {
     /** 游标只是"上次扫到哪"，放一天足够；过期等于从头开始，不会漏单 */
     private static final Duration CURSOR_TTL = Duration.ofDays(1);
 
+    /** 没有游标时从"时间的最小值"开始扫，语义上等于"从最老的一条起" */
+    private static final LocalDateTime CURSOR_EPOCH = LocalDateTime.of(1970, 1, 1, 0, 0);
+
     private final PaymentPersistService persistService;
     private final OrderInternalClient orderClient;
     private final RedisCacheHelper cacheHelper;
@@ -136,7 +140,9 @@ public class PaymentZombieCleanupJob {
     /** 批量大小也可以覆盖：验证脚本要把一轮的容量压到十几条，才能用小数据复现队头堵塞 */
     public ZombieCleanupResult cleanup(long minAgeMinutesParam, int maxBatchesParam, int batchSizeParam) {
         long budgetEnd = System.currentTimeMillis() + maxDurationMillis;
-        long afterId = loadCursor();
+        Cursor cursor = loadCursor();
+        LocalDateTime afterCreateTime = cursor == null ? CURSOR_EPOCH : cursor.createTime();
+        long afterId = cursor == null ? 0L : cursor.id();
         int scanned = 0;
         int closed = 0;
         int skipped = 0;
@@ -144,7 +150,7 @@ public class PaymentZombieCleanupJob {
         int unknownStreak = 0;
         for (int batch = 0; batch < maxBatchesParam; batch++) {
             List<PaymentEntity> candidates =
-                    persistService.findZombieCandidates(minAgeMinutesParam, afterId, batchSizeParam);
+                    persistService.findZombieCandidates(minAgeMinutesParam, afterCreateTime, afterId, batchSizeParam);
             if (candidates.isEmpty()) {
                 clearCursor();
                 break;
@@ -192,15 +198,16 @@ public class PaymentZombieCleanupJob {
                     log.warn("清理僵尸支付单失败 paymentNo={}", payment.getPaymentNo(), ex);
                 }
             }
-            Long lastId = candidates.get(candidates.size() - 1).getId();
-            if (lastId == null) {
-                // 理论上不该发生（主键不为空），真遇上了就别拿它当游标，否则下一轮原地踏步
+            PaymentEntity last = candidates.get(candidates.size() - 1);
+            if (last.getCreateTime() == null || last.getId() == null) {
+                // 理论上不该发生（两列都非空），真遇上了就别拿它当游标，否则下一轮原地踏步
                 clearCursor();
                 break;
             }
-            afterId = lastId;
             // 不论这批是关掉了还是跳过了都推进：skip 不是失败，卡在它身上就是队头堵塞
-            saveCursor(afterId);
+            afterCreateTime = last.getCreateTime();
+            afterId = last.getId();
+            saveCursor(afterCreateTime, afterId);
             if (candidates.size() < batchSizeParam) {
                 // 不满一批说明扫到底了。清空游标，下一轮从头再来——
                 // 那些当时还在等付款的单，这会儿可能已经超时关单了
@@ -211,22 +218,31 @@ public class PaymentZombieCleanupJob {
         return new ZombieCleanupResult(scanned, closed, skipped, failed);
     }
 
-    /** null / 格式不对 / Redis 不可用，一律当成 0（从头开始），不能因为游标坏了就整个任务不跑 */
-    private long loadCursor() {
+    /** 排序键是 (create_time, id)，游标也得是两列，否则 create_time 相同时会重复或漏 */
+    record Cursor(LocalDateTime createTime, long id) {}
+
+    /** null / 格式不对 / Redis 不可用，一律当成没有游标（从头开始），不能因为游标坏了就整个任务不跑 */
+    private Cursor loadCursor() {
         Optional<String> raw = cacheHelper.get(CURSOR_KEY, String.class);
         if (raw.isEmpty()) {
-            return 0L;
+            return null;
+        }
+        String value = raw.get();
+        int bar = value.indexOf('|');
+        if (bar <= 0) {
+            log.warn("僵尸清理游标格式不对，从头开始 raw={}", value);
+            return null;
         }
         try {
-            return Long.parseLong(raw.get().trim());
-        } catch (NumberFormatException ex) {
-            log.warn("僵尸清理游标格式不对，按 0 处理 raw={}", raw.get());
-            return 0L;
+            return new Cursor(LocalDateTime.parse(value.substring(0, bar)), Long.parseLong(value.substring(bar + 1)));
+        } catch (RuntimeException ex) {
+            log.warn("僵尸清理游标解析失败，从头开始 raw={}", value, ex);
+            return null;
         }
     }
 
-    private void saveCursor(long afterId) {
-        cacheHelper.set(CURSOR_KEY, String.valueOf(afterId), CURSOR_TTL);
+    private void saveCursor(LocalDateTime createTime, long id) {
+        cacheHelper.set(CURSOR_KEY, createTime + "|" + id, CURSOR_TTL);
     }
 
     private void clearCursor() {
