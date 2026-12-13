@@ -165,12 +165,21 @@ def reset_stock():
 
 
 def wait_ready(token):
+    """探针：一直下单到下出一条能查到 PENDING_PAYMENT 的单为止。
+
+    返回 (打通的订单号, 期间所有成功下单的 (orderNo, paymentNo))。后者必须一并返回——
+    前几次 place 可能下单成功但订单状态还没落到库里，那些单会留下 WAIT_PAY 的支付单，
+    create_time 比堵路单更早，第一轮就会先扫到它们、白占配额（CI 上服务刚起时尤其容易）。
+    """
+    created = []
     for i in range(15):
-        no, _ = place(token, "probe-{}".format(i))
-        if no and order_status(no) == "PENDING_PAYMENT":
-            return no
+        no, pay = place(token, "probe-{}".format(i))
+        if no and pay:
+            created.append((no, pay))
+            if order_status(no) == "PENDING_PAYMENT":
+                return no, created
         time.sleep(6)
-    return None
+    return None, created
 
 
 def seed_zombies():
@@ -181,7 +190,7 @@ def seed_zombies():
     for i in range(1, ZOMBIE_COUNT + 1):
         values.append(
             "({}, 'PAY{}-Z{}', '{}{}', 1, 99.00, 'WAIT_PAY', NULL, 'mock', NULL, "
-            "now(), now(), 0)".format(
+            "now() - interval 60 second, now(), 0)".format(
                 base + i, TAG, i, ZOMBIE_ORDER_PREFIX, i
             )
         )
@@ -247,20 +256,29 @@ def main():
     token = login()
     # 先把库存补齐：探针和堵路单共 11 单，前面步骤可能已经把 1001 的库存耗光
     reset_stock()
-    probe = wait_ready(token)
+    probe, probes = wait_ready(token)
     if not probe:
         bad("A 下单链路就绪", "90 秒内 order→payment 没打通")
         return finish()
-    # 探针单留着会被算进堵路，先取消掉
-    http("POST", GATEWAY + "/api/orders/{}/cancel".format(probe), token=token)
-    # 探针单要是还挂着 WAIT_PAY，第一轮会先扫到它、白占一个配额
+    # 探针单留着会被算进堵路：全部取消，再把还挂着 WAIT_PAY 的支付单删掉。
+    # 只处理最后一条是不够的——重试期间每次 place 成功都会留一条。
+    for order_no, _ in probes:
+        http("POST", GATEWAY + "/api/orders/{}/cancel".format(order_no), token=token)
     time.sleep(3)
-    if sql(
+    left = sql(
         "yichen_payment",
-        "select count(*) from t_payment where order_no='{}' and status='WAIT_PAY';".format(probe),
-    ) not in ("", "0"):
-        sql("yichen_payment", "delete from t_payment where order_no='{}' and status='WAIT_PAY';".format(probe))
-    ok("A 下单链路就绪")
+        "select count(*) from t_payment where order_no in ({}) and status='WAIT_PAY';".format(
+            ", ".join("'{}'".format(o) for o, _ in probes)
+        ),
+    )
+    if left not in ("", "0"):
+        sql(
+            "yichen_payment",
+            "delete from t_payment where order_no in ({}) and status='WAIT_PAY';".format(
+                ", ".join("'{}'".format(o) for o, _ in probes)
+            ),
+        )
+    ok("A 下单链路就绪", "{} 次探针，残留 WAIT_PAY 已清 {}".format(len(probes), left or 0))
 
     hidden = hide_env_wait_pay()
     if hidden:
@@ -278,6 +296,16 @@ def main():
         blockers.append((order_no, payment_no))
         CREATED.append(payment_no)
 
+    # 排序键是 (create_time, id)，造数的先后顺序不再天然等于扫描顺序：
+    # 显式把堵路单排到 90 秒前、真僵尸排到 60 秒前，顺序就固定了。
+    # 都压在 2 分钟以内，避开主动查单任务（它只查 2~30 分钟前的单）。
+    sql(
+        "yichen_payment",
+        "update t_payment set create_time = now() - interval 90 second where order_no in ({});".format(
+            ", ".join("'{}'".format(o) for o, _ in blockers)
+        ),
+    )
+
     zombiess = seed_zombies()
 
     states = [payment_status(p) for _, p in blockers]
@@ -290,6 +318,16 @@ def main():
     else:
         bad("B 造场景", "状态不符 blockers={} zombies={}".format(states, zstates))
         return finish()
+
+    # 把窗口内的实际顺序打出来：CI 上红了，这段就是第一手证据
+    print("    窗口内顺序（create_time, id）：")
+    for row in sql(
+        "yichen_payment",
+        "select payment_no, create_time, id from t_payment where deleted = 0"
+        " and status = 'WAIT_PAY' and create_time < now() + interval 1 minute"
+        " order by create_time, id limit {};".format(BLOCKER_COUNT + ZOMBIE_COUNT),
+    ).splitlines()[:BLOCKER_COUNT + ZOMBIE_COUNT]:
+        print("      " + row)
 
     print("\n[C] 第 1 轮：容量 10，被堵路单吃满，一条僵尸都清不到")
     r1 = trigger_cleanup(-1)
