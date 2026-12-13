@@ -3,6 +3,41 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-13（第六十八轮）：库存回补毒单只能看，不能清
+
+第六十五轮给库存回补开了"人工出口"：`GET /internal/orders/stock-release/stuck` 列清单、
+`POST /internal/orders/stock-release/retry` 手动重试。但 `retryStockRelease(maxAttempts, limit)`
+的查询条件是 `release_attempts < maxAttempts`——**恰好把清单里那些 `attempts >= 5` 的毒单排除了**。
+也就是说这个"出口"对毒单无效：列得出来、点得动，但那一轮扫不到它，`attempts` 永远是 5。
+和第六十六/六十七轮退款侧一样，是"能看不能救"，只是方向相反（退款是能看到但打不回去，
+库存是能列出来但清不动）。
+
+改动（三个文件，逻辑很薄，关键是条件）：
+
+- `OrderPersistService.reopenStockRelease(orderNo)`：条件更新
+  `SET release_attempts=0 WHERE order_no=? AND status='CANCELLED' AND stock_released=0`，
+  返回 `update > 0`。`stock_released=0` 必须写在条件里——已经补过的单如果被重开，下一轮定时任务会
+  再补一次库存，等于凭空多出货。
+- `OrderService.reopenStockRelease(orderNo)`：先 `requireByOrderNo` 查出来，`CANCELLED` 之外的状态
+  抛 `ORDER_STATUS_INVALID`；`stockReleased == 1` 抛"该订单库存已回补，不需要重开"；持久层返回 false
+  （并发下被别人改掉）也抛错而不是假装成功。**两道防线**：接口层给可读错误，持久层兜住并发。
+- `InternalOrderController`：`POST /internal/orders/stock-release/{orderNo}/reopen`，返回
+  `Result<Boolean>`。
+
+为什么重开只归零 `attempts`、不动 `stock_released`：毒单的 `stock_released` 本来就是 0，
+真正的语义是"把重试次数复位，让它重新进入定时任务的扫描范围"。下一轮定时任务自然把它补上，
+不需要在 reopen 里直接补库存——那样会把"重试"和"补库存"揉在一起，出错更难定位。
+
+单测 +4（order 54 → 58，总 229 → 233，`OrderServiceStockReleaseTest`）：正常重开；已回补拒绝且
+不碰持久层；非 CANCELLED 拒绝；条件更新返回 0（并发）时抛错。
+
+新脚本 `scripts/verify-stock-release-reopen.py`（8 项，进 CI 第 34 步）走完整闭环：
+造毒单 → 出现在清单 → 手动 retry 清不动（`scanned=0 / stuck=1 / attempts` 仍是 5）→ reopen 后
+`attempts=0` 且状态不变 → 再 retry 补成功（`released=1`）→ 从清单消失 → 已回补的单 reopen 409 → 清理。
+
+负向验证：把持久层的 `.eq(stockReleased, 0)` 和 service 层的"已回补拒绝"**两道一起删**，
+G 项变红（7/8，`reopen(已回补)` 返回 200、库里的单被打回可重试）。只删一道另一道会兜住。
+
 ## 2026-12-13（第六十七轮）：FAILED 退款单只能看，不能救
 
 第六十六轮把悬单列出来了，但列出来之后没地方下手：`execute`（`mock-refund` 走的也是它）

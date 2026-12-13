@@ -2706,3 +2706,35 @@ E 项依赖 `MockRefundGateway` 默认成功——它有个 `yichen.refund.mock-
 G 项是这轮最关键的断言：`reopen` 的持久层条件是 `WHERE refund_no=? AND status='FAILED'`，
 接口层还有一道 `if (!FAILED) throw`。**两道都要在**，负向验证时两条一起删、G 才会红（7/8，
 `reopen(REFUNDED)` 返回 200 且库里被打回 `REQUIRED`）。只删一道另一道会兜住，测不出来。
+
+## 库存回补毒单能被重开并补成功（scripts/verify-stock-release-reopen.py）
+
+上一组（第六十五轮）验证了毒单"能列出来、能手动重试"，这一步验证"重试对它真的有用"：
+手动 `retry` 只捞 `attempts < 5`，毒单永远轮不到，必须先 reopen 把次数归零。
+
+造数直写 `t_order` 一笔 `OD-RR-1 / CANCELLED / stock_released=0 / release_attempts=5`
+外加一条 `t_order_item`（`product_id=1001`）。不造 `t_inventory_log` 的 DEDUCT 流水——
+`OrderStockReleaseService.rollback` 找不到对应流水时只 warn 跳过并正常返回，脚本因此不必假装库存。
+
+8 项断言：
+
+- A 造数状态正确；
+- B 它出现在 `GET /internal/orders/stock-release/stuck?maxAttempts=5`；
+- C 手动 `POST /stock-release/retry` 返回 `scanned=0 / released=0 / stuck=1`，库里 `attempts` 仍是 5
+  ——先证明"有出口但清不动"；
+- D `POST /stock-release/OD-RR-1/reopen` 后 `attempts=0`、状态仍是 `CANCELLED`、`released` 仍是 0；
+- E 再 `retry` → `released=1`，库里 `stock_released=1`；
+- F 从毒单清单消失；
+- G 对已回补的单再 `reopen` → 409"该订单库存已回补，不需要重开"，库里 `released` 仍是 1；
+- H 清理 `OD-RR-` 前缀的订单与明细。
+
+C 项和 E 项是同一接口的前后对照，这是本脚本最值钱的地方：只断言 E 通过，看不出"没有 reopen 也能过"；
+必须先用 C 证明原样跑不动。
+
+G 项和退款侧第六十七轮同构：持久层条件是 `WHERE order_no=? AND status='CANCELLED' AND stock_released=0`，
+接口层还有一道 `stockReleased == 1` 就抛。负向验证时两道一起删、G 才红（7/8，
+`reopen(已回补)` 返回 200，库里那笔单被改成可重试——下一轮定时任务就会重复补库存）。
+只删一道另一道会兜住，测不出来。
+
+踩坑：这轮没踩新坑。沿用第六十六轮的两条：URL 里的中文参数要 `urllib.parse.quote`（G 项消息里有中文）；
+脚本自清理前缀，跑完 `t_order` / `t_order_item` 不留 `OD-RR-` 残留。
