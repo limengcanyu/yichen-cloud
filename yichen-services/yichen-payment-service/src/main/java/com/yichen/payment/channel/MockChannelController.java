@@ -3,6 +3,7 @@ package com.yichen.payment.channel;
 import com.yichen.common.core.api.Result;
 import io.swagger.v3.oas.annotations.Hidden;
 import java.math.BigDecimal;
+import java.util.Map;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -30,6 +31,18 @@ public class MockChannelController {
     public Result<ChannelTradeResult> confirmPaid(
             @PathVariable("paymentNo") String paymentNo, @RequestParam("amount") BigDecimal amount) {
         return Result.ok(gateway.confirmPaid(paymentNo, amount));
+    }
+
+    /** 每个支付单被查了几次。用来观察"预算不够时，被跳过的是最新的还是最老的" */
+    @GetMapping("/query-counts")
+    public Result<Map<String, Integer>> queryCounts() {
+        return Result.ok(gateway.queryCounts());
+    }
+
+    @PostMapping("/query-counts/reset")
+    public Result<String> resetQueryCounts() {
+        gateway.resetQueryCounts();
+        return Result.ok("ok");
     }
 
     @GetMapping("/trades/{paymentNo}")

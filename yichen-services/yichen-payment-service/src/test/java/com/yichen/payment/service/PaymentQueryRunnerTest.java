@@ -8,12 +8,14 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.yichen.common.cache.RedisCacheHelper;
 import com.yichen.payment.callback.PaymentCallbackAck;
 import com.yichen.payment.channel.ChannelQueryGateway;
 import com.yichen.payment.channel.ChannelTradeResult;
@@ -36,10 +38,13 @@ class PaymentQueryRunnerTest {
     private final PaymentPersistService persistService = mock(PaymentPersistService.class);
     private final PaymentService paymentService = mock(PaymentService.class);
     private final ChannelQueryGateway queryGateway = mock(ChannelQueryGateway.class);
+    private final RedisCacheHelper cacheHelper = mock(RedisCacheHelper.class);
 
     private PaymentQueryRunner newRunner(long maxDurationMillis) {
+        // 默认"没有游标"：绝大多数用例只关心里面的处理逻辑，不关心续跑
+        lenient().when(cacheHelper.get(anyString(), eq(String.class))).thenReturn(Optional.empty());
         return new PaymentQueryRunner(
-                persistService, paymentService, queryGateway, 2L, 30L, 50, 10, maxDurationMillis, "mock");
+                persistService, paymentService, queryGateway, cacheHelper, 2L, 30L, 50, 10, maxDurationMillis, "mock");
     }
 
     private PaymentQueryRunner runner() {
@@ -153,21 +158,21 @@ class PaymentQueryRunnerTest {
         List<PaymentEntity> full = new ArrayList<>();
         for (int i = 0; i < 50; i++) {
             PaymentEntity p = payment("PAY-" + i);
-            p.setId((long) (1000 - i));
-            // 游标要和排序键同构：排序是 (create_time desc, id desc)，createTime 为空就不该翻页
+            p.setId((long) (1000 + i));
+            // 游标要和排序键同构：排序是 (create_time asc, id asc)，createTime 为空就不该翻页
             p.setCreateTime(LAST_CREATE_TIME);
             full.add(p);
         }
         when(persistService.findStaleWaiting(anyLong(), anyLong(), isNull(), eq(0L), anyInt()))
                 .thenReturn(full);
-        when(persistService.findStaleWaiting(anyLong(), anyLong(), eq(LAST_CREATE_TIME), eq(951L), anyInt()))
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), eq(LAST_CREATE_TIME), eq(1049L), anyInt()))
                 .thenReturn(List.of());
         when(queryGateway.queryPaid(anyString())).thenReturn(Optional.empty());
 
         runner().runOnce();
 
-        // 第二批必须从第一批最后一条的 id 继续（951 = 1000 - 49）
-        verify(persistService).findStaleWaiting(anyLong(), anyLong(), eq(LAST_CREATE_TIME), eq(951L), anyInt());
+        // 第二批必须从第一批最后一条继续（1049 = 1000 + 49）
+        verify(persistService).findStaleWaiting(anyLong(), anyLong(), eq(LAST_CREATE_TIME), eq(1049L), anyInt());
     }
 
     /** 满批但末行没有 create_time：不能翻页，否则游标永远是同一个位置，死循环 */
@@ -176,7 +181,7 @@ class PaymentQueryRunnerTest {
         List<PaymentEntity> full = new ArrayList<>();
         for (int i = 0; i < 50; i++) {
             PaymentEntity p = payment("PAY-" + i);
-            p.setId((long) (1000 - i));
+            p.setId((long) (1000 + i));
             full.add(p); // 故意不设 createTime
         }
         stubBatch(full);
@@ -239,5 +244,77 @@ class PaymentQueryRunnerTest {
                 .isEqualTo(1);
         org.assertj.core.api.Assertions.assertThat(summary.truncated()).isTrue();
         verify(queryGateway, times(1)).queryPaid(anyString());
+    }
+
+    /** 有游标就从游标继续，而不是每轮从头扫最老的同一批 */
+    @Test
+    void should_resume_from_saved_cursor() {
+        // 先建 runner（它会装"没有游标"的默认桩），再覆盖成"有游标"——反过来会被覆盖掉
+        PaymentQueryRunner r = runner();
+        when(cacheHelper.get(eq(PaymentQueryRunner.CURSOR_KEY), eq(String.class)))
+                .thenReturn(Optional.of("2026-12-12T10:00:00|500"));
+        stubBatch(List.of(payment("PAY-1")));
+        when(queryGateway.queryPaid(anyString())).thenReturn(Optional.empty());
+
+        r.runOnce();
+
+        verify(persistService)
+                .findStaleWaiting(
+                        anyLong(), anyLong(), eq(LocalDateTime.of(2026, 12, 12, 10, 0, 0)), eq(500L), anyInt());
+    }
+
+    /** 扫到底（不满一批）必须把游标清掉，下一轮重新从头开始 */
+    @Test
+    void should_clear_cursor_when_batch_not_full() {
+        stubBatch(List.of(payment("PAY-1")));
+        when(queryGateway.queryPaid(anyString())).thenReturn(Optional.empty());
+
+        runner().runOnce();
+
+        verify(cacheHelper).delete(PaymentQueryRunner.CURSOR_KEY);
+    }
+
+    /** 满批且全部成功：游标推进到本批最后一条，下一轮接着往下 */
+    @Test
+    void should_advance_cursor_to_last_row_of_full_batch() {
+        List<PaymentEntity> full = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            PaymentEntity p = payment("PAY-" + i);
+            p.setId((long) (1000 + i));
+            p.setCreateTime(LAST_CREATE_TIME);
+            full.add(p);
+        }
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), isNull(), eq(0L), anyInt()))
+                .thenReturn(full);
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), eq(LAST_CREATE_TIME), eq(1049L), anyInt()))
+                .thenReturn(List.of());
+        when(queryGateway.queryPaid(anyString())).thenReturn(Optional.empty());
+
+        runner().runOnce();
+
+        verify(cacheHelper).set(eq(PaymentQueryRunner.CURSOR_KEY), eq(LAST_CREATE_TIME + "|1049"), any());
+    }
+
+    /** 本批有失败：游标停在该条之前，否则下轮就再也捞不到这条了 */
+    @Test
+    void should_not_advance_cursor_past_failure() {
+        List<PaymentEntity> full = new ArrayList<>();
+        for (int i = 0; i < 50; i++) {
+            PaymentEntity p = payment("PAY-" + i);
+            p.setId((long) (1000 + i));
+            p.setCreateTime(LAST_CREATE_TIME);
+            full.add(p);
+        }
+        when(persistService.findStaleWaiting(anyLong(), anyLong(), isNull(), eq(0L), anyInt()))
+                .thenReturn(full);
+        // PAY-10（id 1010）失败
+        when(queryGateway.queryPaid(anyString())).thenReturn(Optional.empty());
+        when(queryGateway.queryPaid("PAY-10")).thenThrow(new IllegalStateException("渠道超时"));
+
+        runner().runOnce();
+
+        // 游标只能推进到 1009（失败那条的前一条），不能是 1049
+        verify(cacheHelper).set(eq(PaymentQueryRunner.CURSOR_KEY), eq(LAST_CREATE_TIME + "|1009"), any());
+        verify(cacheHelper, never()).delete(PaymentQueryRunner.CURSOR_KEY);
     }
 }

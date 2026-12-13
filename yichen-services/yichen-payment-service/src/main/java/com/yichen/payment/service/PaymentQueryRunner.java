@@ -1,8 +1,10 @@
 package com.yichen.payment.service;
 
+import com.yichen.common.cache.RedisCacheHelper;
 import com.yichen.payment.channel.ChannelQueryGateway;
 import com.yichen.payment.channel.ChannelTradeResult;
 import com.yichen.payment.entity.PaymentEntity;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -34,9 +36,16 @@ public class PaymentQueryRunner {
 
     private static final Logger log = LoggerFactory.getLogger(PaymentQueryRunner.class);
 
+    /** 扫到哪儿了。存 Redis 而不是内存：重启后从头再来会让渠道慢的时候反复查同一批最老的单 */
+    static final String CURSOR_KEY = "yichen:payment:query:cursor";
+
+    /** 主动查单窗口才 30 分钟，游标放一天足够——过期等于"从头开始"，不会出错 */
+    private static final Duration CURSOR_TTL = Duration.ofDays(1);
+
     private final PaymentPersistService persistService;
     private final PaymentService paymentService;
     private final ChannelQueryGateway queryGateway;
+    private final RedisCacheHelper cacheHelper;
 
     private final long staleMinutes;
     private final long maxAgeMinutes;
@@ -49,6 +58,7 @@ public class PaymentQueryRunner {
             PaymentPersistService persistService,
             PaymentService paymentService,
             ChannelQueryGateway queryGateway,
+            RedisCacheHelper cacheHelper,
             @Value("${yichen.payment.query.stale-minutes:2}") long staleMinutes,
             @Value("${yichen.payment.query.max-age-minutes:30}") long maxAgeMinutes,
             @Value("${yichen.payment.query.batch-size:50}") int batchSize,
@@ -58,6 +68,7 @@ public class PaymentQueryRunner {
         this.persistService = persistService;
         this.paymentService = paymentService;
         this.queryGateway = queryGateway;
+        this.cacheHelper = cacheHelper;
         this.staleMinutes = staleMinutes;
         this.maxAgeMinutes = maxAgeMinutes;
         this.batchSize = batchSize;
@@ -71,22 +82,28 @@ public class PaymentQueryRunner {
 
     public Summary runOnce() {
         long budgetEnd = System.currentTimeMillis() + maxDurationMillis;
-        // 游标和排序键同构：排序是 (create_time desc, id desc)，翻页就必须带上 create_time
-        LocalDateTime beforeCreateTime = null;
-        long beforeId = 0L;
+        Cursor saved = loadCursor();
+        // 游标和排序键同构：排序是 (create_time asc, id asc)，翻页就必须带上 create_time
+        LocalDateTime afterCreateTime = saved == null ? null : saved.createTime();
+        long afterId = saved == null ? 0L : saved.id();
         int scanned = 0;
         int paid = 0;
         for (int batch = 0; batch < maxBatches; batch++) {
             List<PaymentEntity> waiting =
-                    persistService.findStaleWaiting(staleMinutes, maxAgeMinutes, beforeCreateTime, beforeId, batchSize);
+                    persistService.findStaleWaiting(staleMinutes, maxAgeMinutes, afterCreateTime, afterId, batchSize);
             if (waiting.isEmpty()) {
+                // 扫到底了：下一轮重新从头开始
+                clearCursor();
                 break;
             }
+            // 本批"连续成功"到哪儿。失败之后就停止推进，让下一轮从失败那条重来——
+            // 越过去等于把这条永久丢掉（和库存对账的水位规则一样）
+            PaymentEntity advanced = null;
+            boolean blocked = false;
             for (PaymentEntity payment : waiting) {
-                // 每一条之前检查，不是一批之后。一批 50 条，渠道读超时按 2 秒算就是 100 秒，
-                // 而预算是 20 秒——等批末再检查等于没有预算（第五十三轮在 Feign 那侧踩过，
-                // 同一轮把僵尸清理改对了，这里当时漏了）
+                // 每一条之前检查预算，不是一批之后
                 if (System.currentTimeMillis() >= budgetEnd) {
+                    saveCursor(advanced);
                     log.warn("主动查单超出时间预算，剩余留给下一轮 已扫描={} 已补单={}", scanned, paid);
                     return new Summary(scanned, paid, true);
                 }
@@ -95,22 +112,71 @@ public class PaymentQueryRunner {
                     if (queryAndApply(payment)) {
                         paid++;
                     }
+                    if (!blocked) {
+                        advanced = payment;
+                    }
                 } catch (RuntimeException ex) {
-                    // 单笔异常不影响整批，下一轮还会捞到
+                    // 单笔异常不影响同批后面的单，但游标停在这条之前，下一轮会重试它
+                    blocked = true;
                     log.warn("主动查单处理失败 paymentNo={}", payment.getPaymentNo(), ex);
                 }
             }
             PaymentEntity last = waiting.get(waiting.size() - 1);
-            if (waiting.size() < batchSize || last.getCreateTime() == null || last.getId() == null) {
+            boolean reachedEnd = waiting.size() < batchSize || last.getCreateTime() == null || last.getId() == null;
+            if (reachedEnd && !blocked) {
+                clearCursor();
                 break;
             }
-            beforeCreateTime = last.getCreateTime();
-            beforeId = last.getId();
+            saveCursor(advanced);
+            if (blocked) {
+                log.warn("主动查单本批有失败，游标停在该条之前 已扫描={} 已补单={}", scanned, paid);
+                break;
+            }
+            if (reachedEnd) {
+                break;
+            }
+            afterCreateTime = last.getCreateTime();
+            afterId = last.getId();
         }
         if (scanned > 0) {
             log.info("主动查单完成 扫描={} 补单={}", scanned, paid);
         }
         return new Summary(scanned, paid, false);
+    }
+
+    /** 游标：上次处理到哪一条（按 create_time、id 排序） */
+    record Cursor(LocalDateTime createTime, long id) {}
+
+    private Cursor loadCursor() {
+        return cacheHelper
+                .get(CURSOR_KEY, String.class)
+                .map(raw -> {
+                    int bar = raw.indexOf('|');
+                    if (bar <= 0) {
+                        log.warn("主动查单游标格式不对，从头开始 raw={}", raw);
+                        return null;
+                    }
+                    try {
+                        return new Cursor(
+                                LocalDateTime.parse(raw.substring(0, bar)), Long.parseLong(raw.substring(bar + 1)));
+                    } catch (RuntimeException ex) {
+                        log.warn("主动查单游标解析失败，从头开始 raw={}", raw, ex);
+                        return null;
+                    }
+                })
+                .orElse(null);
+    }
+
+    /** advanced 为 null 表示这一轮没有前进，保留旧游标不动 */
+    private void saveCursor(PaymentEntity advanced) {
+        if (advanced == null || advanced.getCreateTime() == null || advanced.getId() == null) {
+            return;
+        }
+        cacheHelper.set(CURSOR_KEY, advanced.getCreateTime() + "|" + advanced.getId(), CURSOR_TTL);
+    }
+
+    private void clearCursor() {
+        cacheHelper.delete(CURSOR_KEY);
     }
 
     private boolean queryAndApply(PaymentEntity payment) {

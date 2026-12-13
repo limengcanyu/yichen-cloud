@@ -173,28 +173,34 @@ public class PaymentPersistService {
      *       不设上限的话它们永远占着队伍头部。
      * </ul>
      *
-     * <p><b>为什么是倒序</b>：曾经用 {@code orderByAsc(id) + limit 50}，积压 1784 条时新单排在
-     * 第 1784 位，每轮捞到的都是同一批老单，回调真丢了也永远补不上——而这条丢的就是用户的钱。
-     * 改倒序后从最新的单开始问，前几批就能覆盖到真正需要注意的那批。
+     * <p><b>为什么是正序（最老优先），而不是倒序</b>：第五十七轮之前是倒序——最新的单先进第一批。
+     * 那时没有 {@code maxAgeMinutes} 上限，倒序是为了绕开"1779 条僵尸占死队头"。上限加上之后
+     * 僵尸已经进不了窗口，倒序的理由也就不成立了，而它带来了新问题：
      *
-     * <p>{@code beforeId} 是翻页游标（不含），传 0 表示从最新开始。
+     * <p>渠道慢的时候一轮查不完（一笔一秒、预算 20 秒 = 20 笔）。倒序每轮都从最新的 20 笔开始，
+     * 这些单渠道说"没付"、状态不变，下一轮还是它们——最老的那批永远轮不到，30 分钟一到滑出窗口，
+     * 回调真丢了也再没人补。正序则相反：被跳过的是最新的单，它们还有时间，等老单处理完或者
+     * 滑出窗口之后自然会轮到。
+     *
+     * <p>但正序必须配游标（{@link PaymentQueryRunner} 存在 Redis 里），否则每轮都从最老的
+     * 那笔开始，照样不推进。
+     *
+     * <p>{@code afterCreateTime} / {@code afterId} 是翻页游标（不含），传 null + 0 表示从头开始。
      */
     public List<PaymentEntity> findStaleWaiting(
-            long staleMinutes, long maxAgeMinutes, LocalDateTime beforeCreateTime, long beforeId, int limit) {
+            long staleMinutes, long maxAgeMinutes, LocalDateTime afterCreateTime, long afterId, int limit) {
         LocalDateTime now = LocalDateTime.now();
         LambdaQueryWrapper<PaymentEntity> wrapper = new LambdaQueryWrapper<PaymentEntity>()
                 .in(PaymentEntity::getStatus, STATUS_WAIT_PAY, STATUS_CLOSED)
                 .lt(PaymentEntity::getCreateTime, now.minusMinutes(staleMinutes))
                 .ge(PaymentEntity::getCreateTime, now.minusMinutes(maxAgeMinutes));
-        if (beforeCreateTime != null) {
-            // 翻页游标必须和排序键一致：排序按 (create_time, id)，游标还只看 id 的话，
-            // 跨秒边界的单会被跳过或重复
-            wrapper.and(w -> w.lt(PaymentEntity::getCreateTime, beforeCreateTime)
-                    .or(x ->
-                            x.eq(PaymentEntity::getCreateTime, beforeCreateTime).lt(PaymentEntity::getId, beforeId)));
+        if (afterCreateTime != null) {
+            // 游标必须和排序键同构：排序按 (create_time, id)，游标只看 id 的话跨秒边界会漏
+            wrapper.and(w -> w.gt(PaymentEntity::getCreateTime, afterCreateTime)
+                    .or(x -> x.eq(PaymentEntity::getCreateTime, afterCreateTime).gt(PaymentEntity::getId, afterId)));
         }
-        wrapper.orderByDesc(PaymentEntity::getCreateTime)
-                .orderByDesc(PaymentEntity::getId)
+        wrapper.orderByAsc(PaymentEntity::getCreateTime)
+                .orderByAsc(PaymentEntity::getId)
                 .last("limit " + limit);
         return paymentMapper.selectList(wrapper);
     }

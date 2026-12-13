@@ -5,6 +5,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.env.Environment;
@@ -25,6 +26,12 @@ public class MockChannelQueryGateway implements ChannelQueryGateway {
     private static final Logger log = LoggerFactory.getLogger(MockChannelQueryGateway.class);
 
     private final Map<String, ChannelTradeResult> trades = new ConcurrentHashMap<>();
+
+    /**
+     * 每个支付单被查过几次。查单在渠道返回"没付"时不改任何状态，库里没有痕迹——
+     * 想知道"预算不够时哪一批单被跳过了"，只能靠渠道这边记一笔。
+     */
+    private final Map<String, AtomicInteger> queryCounts = new ConcurrentHashMap<>();
 
     private final Environment environment;
 
@@ -50,6 +57,7 @@ public class MockChannelQueryGateway implements ChannelQueryGateway {
 
     @Override
     public Optional<ChannelTradeResult> queryPaid(String paymentNo) {
+        queryCounts.computeIfAbsent(paymentNo, k -> new AtomicInteger()).incrementAndGet();
         long delayMillis = environment.getProperty("yichen.payment.mock-query-delay-millis", Long.class, 0L);
         if (delayMillis > 0) {
             try {
@@ -60,6 +68,17 @@ public class MockChannelQueryGateway implements ChannelQueryGateway {
             }
         }
         return Optional.ofNullable(trades.get(paymentNo));
+    }
+
+    /** 每个支付单被查了几次，验证"预算不够时跳过了哪一批"用 */
+    public Map<String, Integer> queryCounts() {
+        Map<String, Integer> snapshot = new ConcurrentHashMap<>();
+        queryCounts.forEach((k, v) -> snapshot.put(k, v.get()));
+        return snapshot;
+    }
+
+    public void resetQueryCounts() {
+        queryCounts.clear();
     }
 
     /** 运维/脚本用来核对渠道侧记录，刻意不走 {@link #queryPaid} 的延迟开关 */
