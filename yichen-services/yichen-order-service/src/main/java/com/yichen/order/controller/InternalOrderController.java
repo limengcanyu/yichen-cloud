@@ -74,6 +74,18 @@ public class InternalOrderController {
     }
 
     /**
+     * 人工把回补次数到顶的订单重新打开（attempts 归零），下一轮定时任务会重新捡起它。
+     *
+     * <p>没有这一步，{@code stock-release/retry} 只捞 {@code attempts < maxAttempts}，
+     * 毒单虽然能列出来，但没有任何办法让它回到自动重试队列。
+     */
+    @PostMapping("/stock-release/{orderNo}/reopen")
+    public Result<Boolean> reopenStockRelease(@PathVariable("orderNo") String orderNo) {
+        orderService.reopenStockRelease(orderNo);
+        return Result.ok(true);
+    }
+
+    /**
      * 重试到顶、需要人工处理的单。
      *
      * <p>回补任务只捞 {@code release_attempts < maxAttempts} 的，到顶之后就被静默跳过了——

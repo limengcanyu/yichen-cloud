@@ -117,6 +117,24 @@ public class OrderPersistService {
                         .set(OrderEntity::getStockReleased, 1));
     }
 
+    /**
+     * 人工重开：把回补次数归零，让 {@code retryStockRelease} 重新把它当"待回补"捞。
+     *
+     * <p>条件里带 {@code status='CANCELLED' AND stock_released=0}：已经补上的单不能被重开，
+     * 否则下一轮会再回补一次——库存服务靠 {@code (order_no, product_id, type)} 唯一键兜住重复，
+     * 但"补上了又被打回待补"这种状态本身就是错的，不该让它出现。
+     */
+    public boolean reopenStockRelease(String orderNo) {
+        return orderMapper.update(
+                        null,
+                        new LambdaUpdateWrapper<OrderEntity>()
+                                .eq(OrderEntity::getOrderNo, orderNo)
+                                .eq(OrderEntity::getStatus, STATUS_CANCELLED)
+                                .eq(OrderEntity::getStockReleased, 0)
+                                .set(OrderEntity::getReleaseAttempts, 0))
+                > 0;
+    }
+
     /** 回补失败累加次数，超过阈值后不再自动重试，留给人工 */
     @Transactional(rollbackFor = Exception.class)
     public void increaseReleaseAttempts(String orderNo) {

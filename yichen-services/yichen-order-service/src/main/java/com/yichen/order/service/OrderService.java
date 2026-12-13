@@ -255,6 +255,27 @@ public class OrderService {
                 page, order -> toResponse(order, itemsByOrder.getOrDefault(order.getOrderNo(), List.of()), null));
     }
 
+    /**
+     * 人工把回补次数到顶的订单重新打开，交给定时任务再补一次。
+     *
+     * <p>为什么需要：{@code retryStockRelease} 只捞 {@code release_attempts < 5} 的单，
+     * 到顶之后自动任务永远不碰它，清单能看但没有"再试一次"的入口——和退款 FAILED 是同一类缺口。
+     * 重开只把 attempts 归零，状态和明细都不动；真回补成功与否由下一轮任务决定。
+     */
+    public void reopenStockRelease(String orderNo) {
+        OrderEntity order = persistService.requireByOrderNo(orderNo);
+        if (!STATUS_CANCELLED.equals(order.getStatus())) {
+            throw new BizException(ErrorCode.ORDER_STATUS_INVALID, "只有已取消的订单需要回补库存，当前=" + order.getStatus());
+        }
+        if (Integer.valueOf(1).equals(order.getStockReleased())) {
+            throw new BizException(ErrorCode.ORDER_STATUS_INVALID, "该订单库存已回补，不需要重开");
+        }
+        if (!persistService.reopenStockRelease(orderNo)) {
+            throw new BizException(ErrorCode.ORDER_STATUS_INVALID, "订单状态已被并发修改，请刷新后重试");
+        }
+        log.info("库存回补重新打开 orderNo={} 原 attempts={} 原状态={}", orderNo, order.getReleaseAttempts(), order.getStatus());
+    }
+
     /** 库存回补重试到顶的单，给人工排查用 */
     public List<StockReleaseStuckItem> listStockReleaseStuck(int maxAttempts, int limit) {
         return persistService.findStockReleaseStuck(maxAttempts, limit).stream()
