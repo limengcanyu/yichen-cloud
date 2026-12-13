@@ -84,6 +84,7 @@ yichen-cloud
 │   ├── verify-refund-retry-fairness.py # 退款重试不饿死：选单按 update_time 轮转
 │   ├── verify-query-plan.py       # 查询计划体检：退款重试 / 主动查单走不走索引（13 项）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
+│   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（4 项）
 │   └── replay-dlt.sh              # 死信重放：把 <topic>.DLT 的消息投回原 topic
 ├── deploy                         # 基础设施编排
 │   ├── docker-compose.yml         # 中间件 + 7 个业务服务的镜像编排
@@ -99,7 +100,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 207 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 211 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -310,6 +311,7 @@ python3 scripts/verify-refund-timeout.py                     # 退款渠道超�
 python3 scripts/verify-refund-retry-fairness.py              # 退款重试不饿死：老单优先、刚失败的排后面（约 20 秒）
 python3 scripts/verify-query-plan.py                         # 30 万行下验执行计划：idx_update_time / idx_status_create、无 filesort（约 60 秒）
 python3 scripts/verify-query-budget.py                       # 渠道调慢到 1 秒/笔，一轮必须 20 秒内被掐断（约 50 秒）
+python3 scripts/verify-query-fairness.py                     # 100 笔跨窗口单连跑三轮，最老的一批必须轮到（约 70 秒）
 python3 scripts/verify-mq-down.py                           # 故障注入：停 Kafka，验下单不受影响
 python3 scripts/smoke.py --skip-health   # 只跑业务断言
 bash scripts/verify-refund.sh            # 退款闭环：下单→取消→迟到支付→自动退款→幂等→详情可见
