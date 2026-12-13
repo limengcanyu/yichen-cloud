@@ -231,6 +231,11 @@ jobs:
       - name: 查询计划体检（退款重试走索引、无 filesort）
         run: python3 scripts/verify-query-plan.py
 
+      # 列表接口原来对每一单调一次明细查询，一页 25 单就是 25 条 SQL。单条走索引很快，
+      # 所以耗时上看不出来，只有数语句数（performance_schema 的 digest 计数）才能发现。
+      - name: 我的订单列表不查 N+1（一页 N 单只发一次明细查询）
+        run: python3 scripts/verify-order-list-nplus1.py
+
       # 主动查单的预算原来只在"一批之后"检查：批大小 50 × 渠道读超时 2 秒 = 100 秒，
       # 而预算是 20 秒。这一步把渠道调慢到 1 秒/笔，造 100 笔待查单，
       # 断言一轮在 20 秒左右被掐断（而不是 50 秒跑完整批）。
