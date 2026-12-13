@@ -120,7 +120,10 @@ CREATE TABLE IF NOT EXISTS t_order
     PRIMARY KEY (id),
     UNIQUE KEY uk_order_no (order_no),
     KEY idx_user_id (user_id),
-    KEY idx_status_create (status, create_time)
+    KEY idx_status_create (status, create_time),
+    -- 库存回补重试只捞 status='CANCELLED' AND stock_released=0 的少量单，
+    -- 没有这个索引时 order by id 只能按主键正序扫穿整张订单表（20 万行实测 129ms）
+    KEY idx_release_pending (status, stock_released, id)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='订单表';
 
