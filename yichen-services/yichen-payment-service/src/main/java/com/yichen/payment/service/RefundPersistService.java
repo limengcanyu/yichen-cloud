@@ -21,6 +21,8 @@ public class RefundPersistService {
     private static final String STATUS_REQUIRED = "REQUIRED";
     private static final String STATUS_REFUNDING = "REFUNDING";
     private static final String STATUS_REFUNDED = "REFUNDED";
+    /** 重试到上限转人工。这个状态不再被 findRetryable 捞，只能人看 */
+    private static final String STATUS_FAILED = "FAILED";
 
     /** 执行租约时长，够一次渠道调用往返，又不至于进程崩了之后卡太久 */
     /** 执行租约秒数。渠道超时必须比它小，见 RefundService 构造器里的校验 */
@@ -133,6 +135,27 @@ public class RefundPersistService {
     public long countUnknown() {
         return refundMapper.selectCount(
                 new LambdaQueryWrapper<RefundEntity>().eq(RefundEntity::getStatus, STATUS_UNKNOWN));
+    }
+
+    /**
+     * 悬着的退款单：{@code UNKNOWN}（渠道超时、不知道钱退没退）和 {@code FAILED}（重试到上限转人工）。
+     *
+     * <p>这两种状态都不在 {@code findRetryable} 的候选里，也没有别的地方统计它们——
+     * 原来的 {@code countUnknown()} 只给一个数字，连是哪几笔都不知道。按 update_time 升序，
+     * 卡得最久的排最前面。
+     */
+    public List<RefundEntity> findUnsettled(int limit) {
+        return refundMapper.selectList(new LambdaQueryWrapper<RefundEntity>()
+                .in(RefundEntity::getStatus, STATUS_UNKNOWN, STATUS_FAILED)
+                .orderByAsc(RefundEntity::getUpdateTime)
+                .orderByAsc(RefundEntity::getId)
+                .last("limit " + limit));
+    }
+
+    /** 悬单总数：每轮重试结束后打一条告警用，不用把清单全捞出来 */
+    public long countUnsettled() {
+        return refundMapper.selectCount(
+                new LambdaQueryWrapper<RefundEntity>().in(RefundEntity::getStatus, STATUS_UNKNOWN, STATUS_FAILED));
     }
 
     public RefundEntity requireByRefundNo(String refundNo) {

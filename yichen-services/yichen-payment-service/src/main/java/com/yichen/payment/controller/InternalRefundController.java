@@ -3,10 +3,12 @@ package com.yichen.payment.controller;
 import com.yichen.api.dto.RefundCreateRequest;
 import com.yichen.api.dto.RefundInfoDTO;
 import com.yichen.common.core.api.Result;
+import com.yichen.payment.dto.UnsettledRefundItem;
 import com.yichen.payment.service.RefundRetryRunner;
 import com.yichen.payment.service.RefundService;
 import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.validation.Valid;
+import java.util.List;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -56,6 +58,17 @@ public class InternalRefundController {
     @GetMapping("/unknown/count")
     public Result<Long> unknownCount() {
         return Result.ok(refundService.countUnknown());
+    }
+
+    /**
+     * 悬着的退款单清单：UNKNOWN（渠道超时、钱不知道退没退）+ FAILED（自动重试到上限）。
+     *
+     * <p>原来只有 {@code unknown/count} 一个数字——知道"有 2 笔"，但不知道是哪 2 笔；
+     * FAILED 更是一笔都不统计，因为 {@code findRetryable} 只捞 REQUIRED/REFUNDING。
+     */
+    @GetMapping("/unsettled")
+    public Result<List<UnsettledRefundItem>> unsettled(@RequestParam(value = "limit", defaultValue = "50") int limit) {
+        return Result.ok(refundService.listUnsettled(limit));
     }
 
     /**

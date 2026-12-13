@@ -44,13 +44,18 @@ public class RefundRetryRunner {
         this.minGapSeconds = minGapSeconds;
     }
 
-    /** 一轮重试的结果，手工触发时直接回给调用方 */
-    public record Summary(int scanned, int done, int skipped) {}
+    /**
+     * 一轮重试的结果，手工触发时直接回给调用方。
+     *
+     * <p>{@code stuck} 是悬单总数（UNKNOWN + FAILED）：这两个状态不在 {@code findRetryable} 的候选里，
+     * 自己不会消失，只能人看。放在返回值里，是因为"本轮没事可做"时更应该把它报出来。
+     */
+    public record Summary(int scanned, int done, int skipped, long stuck) {}
 
     public Summary runOnce() {
         List<RefundEntity> pending = persistService.findRetryable(MAX_ATTEMPTS, BATCH_SIZE, minGapSeconds);
         if (pending.isEmpty()) {
-            return new Summary(0, 0, 0);
+            return new Summary(0, 0, 0, reportStuck());
         }
         long budgetEnd = System.currentTimeMillis() + maxDurationMillis;
         int done = 0;
@@ -72,6 +77,17 @@ public class RefundRetryRunner {
             }
         }
         log.info("退款重试完成 扫描={} 成功={} 留到下一轮={}", pending.size(), done, skipped);
-        return new Summary(pending.size(), done, skipped);
+        return new Summary(pending.size(), done, skipped, reportStuck());
+    }
+
+    /** 悬单数每轮打一条 warn：UNKNOWN 是钱不知道去哪了，FAILED 是自动重试已经放弃 */
+    private long reportStuck() {
+        long stuck = persistService.countUnsettled();
+        if (stuck > 0) {
+            log.warn(
+                    "有 {} 笔退款没定论（UNKNOWN 渠道超时 / FAILED 重试到上限），自动重试不会碰它们，需要人工收尾；" + "清单：GET /internal/refunds/unsettled",
+                    stuck);
+        }
+        return stuck;
     }
 }

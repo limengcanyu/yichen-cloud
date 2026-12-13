@@ -4,10 +4,12 @@ import com.yichen.api.dto.RefundCreateRequest;
 import com.yichen.api.dto.RefundInfoDTO;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
+import com.yichen.payment.dto.UnsettledRefundItem;
 import com.yichen.payment.entity.PaymentEntity;
 import com.yichen.payment.entity.RefundEntity;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -228,6 +230,25 @@ public class RefundService {
 
     public long countUnknown() {
         return persistService.countUnknown();
+    }
+
+    /** 悬着的退款单清单（UNKNOWN / FAILED），运维照着这个逐笔收尾 */
+    public List<UnsettledRefundItem> listUnsettled(int limit) {
+        return persistService.findUnsettled(limit).stream()
+                .map(refund -> new UnsettledRefundItem(
+                        refund.getRefundNo(),
+                        refund.getOrderNo(),
+                        refund.getPaymentNo(),
+                        refund.getAmount(),
+                        refund.getStatus(),
+                        refund.getAttempts(),
+                        refund.getFailReason(),
+                        refund.getUpdateTime()))
+                .toList();
+    }
+
+    public long countUnsettled() {
+        return persistService.countUnsettled();
     }
 
     /** 按订单号查退款单，没有返回 null（运维排查用） */
