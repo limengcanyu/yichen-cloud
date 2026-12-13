@@ -69,9 +69,9 @@ def bad(name, detail=""):
     print("[FAIL] {} — {}".format(name, detail))
 
 
-def sql(statement):
+def sql(statement, schema=SCHEMA):
     r = subprocess.run(
-        [*COMPOSE, "exec", "-T", "mysql", "mysql", "-uroot", "-pyichen123456", "-N", "-B", SCHEMA, "-e", statement],
+        [*COMPOSE, "exec", "-T", "mysql", "mysql", "-uroot", "-pyichen123456", "-N", "-B", schema, "-e", statement],
         capture_output=True,
         text=True,
         timeout=300,
@@ -81,13 +81,13 @@ def sql(statement):
     return r.stdout.strip()
 
 
-def explain(query):
+def explain(query, schema=SCHEMA):
     """返回 (使用的 key, 是否 filesort, 扫描行数估算)。
 
     mysql -B 会把 JSON 里的换行转义成字面量 \\n，先还原再解析；
     filesort 标记在 query_block.ordering_operation 里而不是 table 里，所以要整棵树走一遍。
     """
-    raw = sql("EXPLAIN FORMAT=JSON " + query).replace("\\n", "\n").replace('\\"', '"')
+    raw = sql("EXPLAIN FORMAT=JSON " + query, schema=schema).replace("\\n", "\n").replace('\\"', '"')
     plan = json.loads(raw)
     found = {"key": None, "filesort": False, "rows": None}
 
@@ -108,7 +108,7 @@ def explain(query):
     return found["key"], found["filesort"], found["rows"]
 
 
-def duration_seconds(query, repeats=3):
+def duration_seconds(query, repeats=3, schema=SCHEMA):
     """用 profiling 拿服务端真实耗时，避开 mysql 客户端启动那几十毫秒的噪音。
 
     查询本身包进 SET @c = (...)，结果不回显——否则 SHOW PROFILES 的输出里会混进
@@ -119,7 +119,10 @@ def duration_seconds(query, repeats=3):
     """
     best = None
     for _ in range(repeats):
-        out = sql("SET profiling = 1; SET @c = (SELECT COUNT(*) FROM ({} ) x); SHOW PROFILES;".format(query))
+        out = sql(
+            "SET profiling = 1; SET @c = (SELECT COUNT(*) FROM ({} ) x); SHOW PROFILES;".format(query),
+            schema=schema,
+        )
         # SHOW PROFILES: Query_ID  Duration  Query
         value = None
         for line in out.splitlines():
@@ -168,9 +171,11 @@ def cleanup():
     """
     left_refund = int(sql("SELECT COUNT(*) FROM t_refund WHERE refund_no LIKE 'RF-QP-%';"))
     left_pay = int(sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QP-%';"))
+    left_order = int(sql("SELECT COUNT(*) FROM t_order WHERE order_no LIKE 'OD-QP-%';", schema=ORDER_SCHEMA))
     sql("DELETE FROM t_refund WHERE refund_no LIKE 'RF-QP-%';")
     sql("DELETE FROM t_payment WHERE payment_no LIKE 'PAY-QP-%';")
-    return left_refund + left_pay
+    sql("DELETE FROM t_order WHERE order_no LIKE 'OD-QP-%';", schema=ORDER_SCHEMA)
+    return left_refund + left_pay + left_order
 
 
 PAY_ROWS = 200_000
@@ -198,6 +203,43 @@ ZOMBIE_QUERY_ORDER_BY_ID = (
     "SELECT id, payment_no FROM t_payment WHERE deleted = 0 AND status = 'WAIT_PAY'"
     " AND create_time < NOW() - INTERVAL 60 MINUTE AND id > 0 ORDER BY id ASC LIMIT 100"
 )
+
+ORDER_SCHEMA = "yichen_order"
+ORDER_ROWS = 200_000
+# 与 OrderPersistService#findStockReleasePending 一致：只捞"已关单但库存没回补"的，
+# 这类单在真实库里是极少数，绝大多数 CANCELLED 都是 stock_released=1。
+RELEASE_QUERY = (
+    "SELECT id, order_no FROM t_order WHERE deleted = 0 AND status = 'CANCELLED'"
+    " AND stock_released = 0 AND release_attempts < 3 ORDER BY id ASC LIMIT 50"
+)
+RELEASE_QUERY_NO_INDEX = RELEASE_QUERY.replace(
+    " FROM t_order", " FROM t_order IGNORE INDEX (idx_release_pending)"
+)
+
+
+def seed_orders():
+    """造 20 万单，分布照着真实库来：CANCELLED 占八成多且都已回补库存。
+
+    只在末尾放 3 条"关单了但没回补"的——这正是回补任务要找的单。数量少才接近真实：
+    绝大多数订单要么没取消，要么取消时库存就补上了。
+    """
+    sql(
+        "SET SESSION cte_max_recursion_depth = {0};".format(ORDER_ROWS + 1)
+        + " INSERT INTO t_order (id, order_no, user_id, total_amount, status, payment_no,"
+        " stock_released, release_attempts, create_time, update_time, deleted, version)"
+        " WITH RECURSIVE seq AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM seq WHERE n < {0})".format(ORDER_ROWS)
+        + " SELECT 9050000000000000000 + n, CONCAT('OD-QP-', n), 1 + (n % 500), 1.00,"
+        " CASE WHEN n % 100 < 88 THEN 'CANCELLED' WHEN n % 100 < 98 THEN 'PAID' ELSE 'PENDING_PAYMENT' END,"
+        " NULL, CASE WHEN n % 100 < 88 THEN 1 ELSE 0 END, 0,"
+        " NOW() - INTERVAL (n % 100000) MINUTE, NOW(), 0, 0 FROM seq;"
+        " INSERT INTO t_order (id, order_no, user_id, total_amount, status, stock_released,"
+        " release_attempts, create_time, update_time, deleted, version) VALUES"
+        " (9050000000000200001, 'OD-QP-STUCK-1', 1, 1.00, 'CANCELLED', 0, 1, NOW(), NOW(), 0, 0),"
+        " (9050000000000200002, 'OD-QP-STUCK-2', 1, 1.00, 'CANCELLED', 0, 1, NOW(), NOW(), 0, 0),"
+        " (9050000000000200003, 'OD-QP-STUCK-3', 1, 1.00, 'CANCELLED', 0, 2, NOW(), NOW(), 0, 0);"
+        " ANALYZE TABLE t_order;",
+        schema=ORDER_SCHEMA,
+    )
 
 
 def seed_payments():
@@ -379,14 +421,56 @@ def run_checks():
     else:
         bad("L2 僵尸清理取一批 < 5ms", "{:.3f}ms，扫描没有在下发 limit 处停下".format(zombie_now * 1000))
 
+    # N 库存回补重试：status + stock_released 两个等值 + order by id，
+    # 没有 (status, stock_released, id) 时只能按 PRIMARY 正序扫穿全表。
+    seed_orders()
+    n_orders = sql("SELECT COUNT(*) FROM t_order WHERE order_no LIKE 'OD-QP-%';", schema=ORDER_SCHEMA)
+    ok("N1 造了 {} 行订单".format(n_orders), "CANCELLED 88% 且都已回补库存，末尾 3 条待回补")
+
+    idx = sql(
+        "SELECT COUNT(*) FROM information_schema.statistics"
+        " WHERE table_schema = '{}' AND table_name = 't_order'"
+        " AND index_name = 'idx_release_pending';".format(ORDER_SCHEMA),
+        schema=ORDER_SCHEMA,
+    )
+    if idx == "3":
+        ok("N2 idx_release_pending 存在", "(status, stock_released, id) 三列")
+    else:
+        bad("N2 idx_release_pending 存在", "索引列数={}（期望 3，schema 没同步？）".format(idx))
+
+    release_key, release_filesort, release_rows = explain(RELEASE_QUERY, schema=ORDER_SCHEMA)
+    if release_key == "idx_release_pending" and not release_filesort:
+        ok("N3 回补候选走 idx_release_pending 且无 filesort", "rows≈{}".format(release_rows))
+    elif release_key != "idx_release_pending":
+        bad(
+            "N3 回补候选走 idx_release_pending 且无 filesort",
+            "实际用了 {}，rows≈{}（又在扫全表了？）".format(release_key or "全表", release_rows),
+        )
+    else:
+        bad("N3 回补候选走 idx_release_pending 且无 filesort", "排序在内存里做，rows≈{}".format(release_rows))
+
+    release_now = duration_seconds(RELEASE_QUERY, schema=ORDER_SCHEMA)
+    release_old = duration_seconds(RELEASE_QUERY_NO_INDEX, schema=ORDER_SCHEMA)
+    if release_now < 0.005:
+        ok(
+            "N4 回补候选取一批 < 5ms",
+            "{:.3f}ms（忽略索引、扫全表 {:.1f}ms）".format(release_now * 1000, release_old * 1000),
+        )
+    else:
+        bad("N4 回补候选取一批 < 5ms", "{:.3f}ms，索引没起作用".format(release_now * 1000))
+
     # M 清理
     cleanup()
     left_refund = sql("SELECT COUNT(*) FROM t_refund WHERE refund_no LIKE 'RF-QP-%';")
     left_pay = sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QP-%';")
-    if left_refund == "0" and left_pay == "0":
-        ok("M 测试数据已清理", "t_refund / t_payment 都无残留")
+    left_order = sql("SELECT COUNT(*) FROM t_order WHERE order_no LIKE 'OD-QP-%';", schema=ORDER_SCHEMA)
+    if left_refund == "0" and left_pay == "0" and left_order == "0":
+        ok("M 测试数据已清理", "t_refund / t_payment / t_order 都无残留")
     else:
-        bad("M 测试数据已清理", "退款 {} 条、支付 {} 条".format(left_refund, left_pay))
+        bad(
+            "M 测试数据已清理",
+            "退款 {} 条、支付 {} 条、订单 {} 条".format(left_refund, left_pay, left_order),
+        )
 
     return finish()
 
