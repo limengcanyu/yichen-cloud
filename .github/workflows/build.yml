@@ -254,6 +254,13 @@ jobs:
       - name: 退款 FAILED 能被重开并走通（不是只能看不能救）
         run: python3 scripts/verify-refund-reopen.py
 
+      # 库存侧的对称缺口：毒单（attempts 到顶）能被列出、能手动 retry，但 retry 只捞
+      # attempts < 5 的单，所以那道"人工出口"其实清不动它。这一步走完整闭环：
+      # 造毒单 → 证明手动 retry 清不动 → reopen 把 attempts 归零 → 再 retry 补成功
+      # → 从清单消失 → 已回补的单拒绝重开（否则下一轮会重复补库存）。
+      - name: 库存回补毒单能被重开并补成功（不是只能看不能清）
+        run: python3 scripts/verify-stock-release-reopen.py
+
       # 主动查单的预算原来只在"一批之后"检查：批大小 50 × 渠道读超时 2 秒 = 100 秒，
       # 而预算是 20 秒。这一步把渠道调慢到 1 秒/笔，造 100 笔待查单，
       # 断言一轮在 20 秒左右被掐断（而不是 50 秒跑完整批）。
