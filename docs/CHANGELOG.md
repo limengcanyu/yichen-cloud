@@ -3,6 +3,52 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-13（第六十六轮）：退款转人工，也只有一个数字
+
+上一轮把库存回补毒单的出口补上了，顺着找同一类问题：**"转人工"之后人在哪看**。
+
+退款侧有两处写着转人工：
+
+- `RefundService.execute` 调渠道超时——不知道钱退没退，置 `UNKNOWN`，注释"已转人工对账"；
+- 失败次数到 `MAX_ATTEMPTS=3`——置 `FAILED`，注释"退款失败次数超限，已转人工处理"。
+
+而"人工"能看到的只有 `GET /internal/refunds/unknown/count` 一个数字。两个问题：
+
+1. 只有数量，**没有清单**——知道"有 2 笔"，不知道是哪 2 笔，`by-order/{orderNo}` 得先有订单号；
+2. `FAILED` **一笔都不统计**：`findRetryable` 只捞 `REQUIRED/REFUNDING`，`countUnknown()` 只数 UNKNOWN。
+
+比库存那轮更严重的是：这里卡住的是钱，不是库存。
+
+改动：
+
+- `RefundPersistService` 加 `findUnsettled(limit)`（`status in ('UNKNOWN','FAILED')`，
+  按 `update_time` 升序——卡最久的排最前）和 `countUnsettled()`。补上原本缺的 `STATUS_FAILED` 常量。
+- `RefundRetryRunner.Summary` 加 `stuck` 字段，每轮结束（**包括没有可重试单的早返回**）都查一次悬单数，
+  `> 0` 打 warn 并给出清单地址。没有可重试单时更该报——"本轮 0 笔"很容易被当成一切正常。
+- `InternalRefundController` 加 `GET /internal/refunds/unsettled?limit=50`，返回
+  `UnsettledRefundItem`（refundNo、orderNo、paymentNo、amount、status、attempts、failReason、updateTime）。
+  比现有 `RefundInfoDTO` 多带 `failReason` 和 `updateTime`：人工要先判断"去渠道后台查，还是直接重试"。
+- 新增 payment 服务内部 DTO，没动跨服务的 `RefundInfoDTO`——改 record 构造参数会牵动所有调用方，
+  而清单只有运维接口用得到。
+
+单测 +2（payment 87 → 89，总 224 → 226）：`RefundRetryRunnerTest` 里
+"没有可重试单时也要报 stuck" 和 "正常跑完一轮带上 stuck"。
+
+新脚本 `scripts/verify-refund-unsettled.py`（7 项，进 CI 第 32 步）：直写 `t_refund` 3 笔
+（UNKNOWN 带 failReason、FAILED attempts=3、REFUNDED），断言清单只含前两种且带失败原因；
+`retry/run` 在无可重试单时 `scanned=0` 但 `stuck >= 2`；`resolve` 把 UNKNOWN 落成 REFUNDED 后
+从清单消失；最后验证 FAILED 确实不在 `unknown/count` 里（旧接口看不见它）。
+
+F 项刻意写成相对断言（`unknown/count` 和 `stuck` 各减 1、且 `stuck > unknown`），
+不写"等于 0"：本地库里历史遗留了 6 笔 UNKNOWN，绝对值断言会假红。
+
+实测 7/7。负向验证：把 `findUnsettled` 的 `in(UNKNOWN, FAILED)` 改成只 `eq(UNKNOWN)`
+（等于退回旧行为），B/C/E 三项红（3/7，清单里只剩 UNKNOWN、FAILED 消失）。恢复后回到 7/7。
+
+顺带记一笔环境问题：负向验证时宿主机 Docker 虚拟盘写满（59G 用尽），MySQL 报
+`The table '/tmp/#sql...' is full`，`DELETE` 直接 `Lock wait timeout`。`docker builder prune -f`
+回收了 21.4G 构建缓存后恢复。这类"删表报锁等待、实际是磁盘满"的误导性报错值得记下来。
+
 ## 2026-12-13（第六十五轮）：库存回补重试到顶的单，只剩一句注释
 
 前几轮一直在收后台任务的查询成本，这轮换了个角度看同一个任务——**失败之后怎么办**。

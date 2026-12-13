@@ -2643,3 +2643,40 @@ attempts=1` 的正常待回补，`OD-SR-3/4` 是 `attempts=5` 的毒单。明细
 
 另外，定时任务那条路径单独确认过：手工留一条 attempts=5 的单，等一轮 60 秒，
 order-service 日志出现 `WARN 库存回补有 1 单重试到顶（attempts >= 5）…清单：GET /internal/orders/stock-release/stuck`。
+
+## 悬着的退款单能列清单（scripts/verify-refund-unsettled.py）
+
+退款的两种"自己不会消失"的状态——`UNKNOWN`（渠道超时，钱不知道退没退）和 `FAILED`（重试到上限）——
+原来在运维侧只有一个 `unknown/count` 数字，且不含 `FAILED`。这一步验证新清单接口。
+
+造数直写 `t_refund` 3 笔，前缀 `RF-UN-`：
+
+| 单号 | status | attempts | 用途 |
+|---|---|---|---|
+| RF-UN-1 | UNKNOWN | 1 | 应出现在清单，带 failReason |
+| RF-UN-2 | FAILED | 3 | 应出现在清单（旧接口看不见的状态） |
+| RF-UN-3 | REFUNDED | 1 | 不应出现 |
+
+不造 `REQUIRED/REFUNDING`：那样 `retry/run` 会真调渠道、还得造支付单，跟"悬单能不能被看到"无关；
+而且正因为没有可重试单，D 项才能验证"本批 0 笔也要报 stuck"这条早返回分支。
+
+7 项断言：
+
+- A 造数 3 笔；
+- B `GET /internal/refunds/unsettled` 里恰好是 UNKNOWN + FAILED，REFUNDED 不出现；
+- C 两笔都带 `failReason`；
+- D `POST /internal/refunds/retry/run` 在无可重试单时 `scanned=0`、`stuck >= 2`；
+- E `POST /internal/refunds/RF-UN-1/resolve?status=REFUNDED` 后，它从清单里消失；
+- F `unknown/count` 与 `stuck` 各减 1，且 `stuck > unknown`（多出来的是旧接口看不见的 FAILED）；
+- G 清理后 0 残留。
+
+F 项用相对断言而不是"等于 0"：本地库里历史遗留了 6 笔 UNKNOWN 退款，绝对值断言必红。
+CI 每次重建库不会有历史数据，但脚本要两边都能跑。
+
+负向验证（做过）：把 `findUnsettled` 的 `in(UNKNOWN, FAILED)` 改成只 `eq(UNKNOWN)`，重建 payment 服务后
+B/C/E 三项红、3/7 通过——清单里只剩 UNKNOWN，FAILED 果然无处可寻。恢复后 7/7。
+
+**踩坑记录**：负向验证过程中宿主机 Docker 虚拟盘写满（59G 全部用尽），MySQL 对 `t_refund` 的 `DELETE`
+报 `Lock wait timeout exceeded`，查 `information_schema.processlist` 又报
+`The table '/tmp/#sql1_abe_0' is full`。真相是磁盘满，不是锁冲突。`docker builder prune -f`
+回收 21.4G 构建缓存后一切恢复。以后见到"删表锁等待"先看一眼磁盘。
