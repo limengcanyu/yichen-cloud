@@ -50,6 +50,11 @@ BATCH_SIZE = 5
 BLOCKER_COUNT = MAX_BATCHES * BATCH_SIZE
 ZOMBIE_COUNT = 3
 
+# 环境里本来就有的 WAIT_PAY 单会被"挪到未来"藏起来，收尾时按这张表恢复。
+# 不这么做，前面步骤留下的待支付单一律落进 minAgeMinutes=-1 的窗口，把一轮 10 条的容量吃光，
+# 于是第 2 轮还是扫它们，断言"摸到真僵尸"必然红——本地干净、CI 上红就是这么来的。
+BACKUP_TABLE = "t_payment_ctime_bak_zf"
+
 # 造数统一前缀，收尾时按它清
 TAG = "ZF" + str(int(time.time()))[-8:]
 ZOMBIE_ORDER_PREFIX = "OD-" + TAG + "-MISSING-"
@@ -188,6 +193,32 @@ def seed_zombies():
     return ["PAY{}-Z{}".format(TAG, i) for i in range(1, ZOMBIE_COUNT + 1)]
 
 
+def hide_env_wait_pay():
+    """把环境里已存在的 WAIT_PAY 单挪到 2 天后，出掉所有 min-age 窗口。返回遮蔽条数"""
+    sql("yichen_payment", "DROP TABLE IF EXISTS {};".format(BACKUP_TABLE))
+    sql(
+        "yichen_payment",
+        "CREATE TABLE {} AS SELECT id, create_time FROM t_payment WHERE status='WAIT_PAY';".format(BACKUP_TABLE),
+    )
+    hidden = int(sql("yichen_payment", "SELECT COUNT(*) FROM {};".format(BACKUP_TABLE)) or 0)
+    sql(
+        "yichen_payment",
+        "UPDATE t_payment p JOIN {b} b ON p.id = b.id SET p.create_time = DATE_ADD(NOW(), INTERVAL 2 DAY);".format(
+            b=BACKUP_TABLE
+        ),
+    )
+    return hidden
+
+
+def restore_env_wait_pay():
+    """把藏起来的还原回去。中途失败也要跑——不还原等于改了别人的数据"""
+    sql(
+        "yichen_payment",
+        "UPDATE t_payment p JOIN {b} b ON p.id = b.id SET p.create_time = b.create_time;".format(b=BACKUP_TABLE),
+    )
+    sql("yichen_payment", "DROP TABLE IF EXISTS {};".format(BACKUP_TABLE))
+
+
 def cleanup():
     """把自己造的数据都清掉，跑第二遍时不受干扰"""
     try:
@@ -206,10 +237,16 @@ def cleanup():
         redis("DEL", "yichen:payment:zombie:cursor")
     except Exception as exc:  # noqa: BLE001
         print("清理失败（不影响结论）: {}".format(exc))
+    try:
+        restore_env_wait_pay()
+    except Exception as exc:  # noqa: BLE001
+        print("恢复环境数据失败: {}".format(exc))
 
 
 def main():
     token = login()
+    # 先把库存补齐：探针和堵路单共 11 单，前面步骤可能已经把 1001 的库存耗光
+    reset_stock()
     probe = wait_ready(token)
     if not probe:
         bad("A 下单链路就绪", "90 秒内 order→payment 没打通")
@@ -225,7 +262,10 @@ def main():
         sql("yichen_payment", "delete from t_payment where order_no='{}' and status='WAIT_PAY';".format(probe))
     ok("A 下单链路就绪")
 
-    reset_stock()
+    hidden = hide_env_wait_pay()
+    if hidden:
+        print("  环境里原有 {} 条 WAIT_PAY，已临时挪出时间窗（结束后还原）".format(hidden))
+
     redis("DEL", "yichen:payment:zombie:cursor")
 
     print("\n[B] 造 {} 条堵路单（订单还在等付款）+ {} 条真僵尸（订单不存在）".format(BLOCKER_COUNT, ZOMBIE_COUNT))
