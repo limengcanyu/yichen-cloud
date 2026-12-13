@@ -108,19 +108,40 @@ def explain(query):
     return found["key"], found["filesort"], found["rows"]
 
 
-def duration_seconds(query):
+def duration_seconds(query, repeats=3):
     """用 profiling 拿服务端真实耗时，避开 mysql 客户端启动那几十毫秒的噪音。
 
     查询本身包进 SET @c = (...)，结果不回显——否则 SHOW PROFILES 的输出里会混进
     业务结果行，"第一列是数字"的解析就会把某个 refund_no 当耗时。
+
+    跑 3 次取最小值：走索引那条本来就快（0.2~0.5ms），一次采样的抖动足以让倍数乱跳。
+    最小值最接近"这条查询的真实成本"，受别的进程干扰也最小。
     """
-    out = sql("SET profiling = 1; SET @c = (SELECT COUNT(*) FROM ({} ) x); SHOW PROFILES;".format(query))
-    # SHOW PROFILES: Query_ID  Duration  Query
-    for line in out.splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 2 and parts[0].isdigit():
-            return float(parts[1])
-    raise RuntimeError("拿不到 profiling 结果")
+    best = None
+    for _ in range(repeats):
+        out = sql("SET profiling = 1; SET @c = (SELECT COUNT(*) FROM ({} ) x); SHOW PROFILES;".format(query))
+        # SHOW PROFILES: Query_ID  Duration  Query
+        value = None
+        for line in out.splitlines():
+            parts = line.split("\t")
+            if len(parts) >= 2 and parts[0].isdigit():
+                value = float(parts[1])
+                break
+        if value is None:
+            raise RuntimeError("拿不到 profiling 结果")
+        best = value if best is None else min(best, value)
+    return best
+
+
+def slower_enough(fast, slow, ratio):
+    """走索引的那条快到 1ms 以下时，倍数没有意义——分母是噪声。
+
+    这时改判绝对值：慢的那条至少要 5ms。CI 的机器负载忽高忽低，只看倍数会随机红
+    （第 29 步在 CI 上红过一次，fast=0.3ms 时 slow 抖动到 0.8ms 就"不到 3 倍"了）。
+    """
+    if fast < 0.002:
+        return slow >= 0.005
+    return slow >= fast * ratio
 
 
 def seed():
@@ -262,7 +283,7 @@ def run_checks():
 
     fast = duration_seconds(QUERY)
     slow = duration_seconds(QUERY_NO_INDEX)
-    if slow >= fast * 3:
+    if slower_enough(fast, slow, 3):
         ok(
             "F 忽略索引后明显变慢",
             "有索引 {:.1f}ms，忽略索引 {:.1f}ms（{:.0f} 倍）".format(fast * 1000, slow * 1000, slow / fast if fast else 0),
@@ -309,7 +330,7 @@ def run_checks():
 
     pay_fast = duration_seconds(PAY_QUERY)
     pay_slow = duration_seconds(PAY_QUERY_NO_INDEX)
-    if pay_slow >= pay_fast * 5:
+    if slower_enough(pay_fast, pay_slow, 5):
         ok(
             "K 忽略索引后明显变慢",
             "{:.1f}ms → {:.1f}ms（{:.0f} 倍）".format(
