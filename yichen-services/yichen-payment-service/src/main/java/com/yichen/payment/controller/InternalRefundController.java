@@ -61,6 +61,16 @@ public class InternalRefundController {
     }
 
     /**
+     * 人工把 FAILED 的退款单重新打开（状态回 REQUIRED、attempts 归零），交给自动重试再走一遍。
+     *
+     * <p>没有这一步，FAILED 就是死单：{@code mock-refund}/{@code execute} 直接拒绝，自动重试也不捞。
+     */
+    @PostMapping("/{refundNo}/reopen")
+    public Result<RefundInfoDTO> reopen(@PathVariable("refundNo") String refundNo) {
+        return Result.ok(refundService.reopen(refundNo));
+    }
+
+    /**
      * 悬着的退款单清单：UNKNOWN（渠道超时、钱不知道退没退）+ FAILED（自动重试到上限）。
      *
      * <p>原来只有 {@code unknown/count} 一个数字——知道"有 2 笔"，但不知道是哪 2 笔；

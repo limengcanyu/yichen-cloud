@@ -158,6 +158,25 @@ public class RefundPersistService {
                 new LambdaQueryWrapper<RefundEntity>().in(RefundEntity::getStatus, STATUS_UNKNOWN, STATUS_FAILED));
     }
 
+    /**
+     * 把 FAILED 的单重新打开：状态回 {@code REQUIRED}、尝试次数归零、清掉失败原因和租约。
+     *
+     * <p>必须是条件更新（{@code AND status='FAILED'}）：两个运维同时点"重开"，或者重开的一瞬间
+     * 别的线程刚好把它改成别的状态，只有一方能改成功，不会把已经退成功的单打回待退款。
+     */
+    public boolean reopenFailed(String refundNo) {
+        return refundMapper.update(
+                        null,
+                        new LambdaUpdateWrapper<RefundEntity>()
+                                .eq(RefundEntity::getRefundNo, refundNo)
+                                .eq(RefundEntity::getStatus, STATUS_FAILED)
+                                .set(RefundEntity::getStatus, STATUS_REQUIRED)
+                                .set(RefundEntity::getAttempts, 0)
+                                .set(RefundEntity::getFailReason, null)
+                                .set(RefundEntity::getExecutingUntil, null))
+                > 0;
+    }
+
     public RefundEntity requireByRefundNo(String refundNo) {
         RefundEntity refund =
                 refundMapper.selectOne(new LambdaQueryWrapper<RefundEntity>().eq(RefundEntity::getRefundNo, refundNo));

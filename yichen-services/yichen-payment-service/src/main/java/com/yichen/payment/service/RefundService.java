@@ -232,6 +232,34 @@ public class RefundService {
         return persistService.countUnknown();
     }
 
+    /**
+     * 人工把 {@code FAILED} 的退款单重新打开，交给自动重试再走一遍。
+     *
+     * <p>为什么需要它：{@code execute} 碰到 FAILED 直接拒绝，自动重试也永远不捞 FAILED——
+     * 也就是说这张单在系统里是死的。人工去渠道后台确认"可以退、上次只是被临时拒绝"之后，
+     * 原来没有任何办法让它再跑一次，只能改库。这个接口就是那个入口。
+     *
+     * <p>只认 FAILED：REFUNDED 重开等于重复退款；UNKNOWN 必须先用 {@code resolve} 定性
+     * （可能已经退了）；REQUIRED/REFUNDING 本来就会被自动重试捞，不需要重开。
+     */
+    public RefundInfoDTO reopen(String refundNo) {
+        RefundEntity refund = persistService.requireByRefundNo(refundNo);
+        if (!STATUS_FAILED.equals(refund.getStatus())) {
+            throw new BizException(
+                    ErrorCode.REFUND_STATUS_INVALID, "只有失败转人工（FAILED）的退款单能重新打开，当前=" + refund.getStatus());
+        }
+        if (!persistService.reopenFailed(refundNo)) {
+            throw new BizException(ErrorCode.REFUND_STATUS_INVALID, "退款单状态已被并发修改，请刷新后重试");
+        }
+        log.info(
+                "退款单重新打开 refundNo={} orderNo={} 原 attempts={} 原失败原因={}",
+                refundNo,
+                refund.getOrderNo(),
+                refund.getAttempts(),
+                refund.getFailReason());
+        return toDto(persistService.requireByRefundNo(refundNo));
+    }
+
     /** 悬着的退款单清单（UNKNOWN / FAILED），运维照着这个逐笔收尾 */
     public List<UnsettledRefundItem> listUnsettled(int limit) {
         return persistService.findUnsettled(limit).stream()
