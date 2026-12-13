@@ -307,6 +307,8 @@ def main():
     )
 
     zombiess = seed_zombies()
+    # 也记进 CREATED：TAG 前缀的删除是主路径，这里做双保险
+    CREATED.extend(zombiess)
 
     states = [payment_status(p) for _, p in blockers]
     zstates = [payment_status(p) for p in zombiess]
