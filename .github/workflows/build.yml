@@ -231,6 +231,12 @@ jobs:
       - name: 查询计划体检（退款重试走索引、无 filesort）
         run: python3 scripts/verify-query-plan.py
 
+      # 主动查单的预算原来只在"一批之后"检查：批大小 50 × 渠道读超时 2 秒 = 100 秒，
+      # 而预算是 20 秒。这一步把渠道调慢到 1 秒/笔，造 100 笔待查单，
+      # 断言一轮在 20 秒左右被掐断（而不是 50 秒跑完整批）。
+      - name: 主动查单的时间预算（渠道慢时一轮守 20 秒）
+        run: python3 scripts/verify-query-budget.py
+
       - name: 死信队列（两个消费者都进 DLT / 重放能救回订单）
         run: python3 scripts/verify-dlt.py
 

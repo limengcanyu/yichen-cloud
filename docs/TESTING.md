@@ -2388,3 +2388,50 @@ def main():
 
 **同类脚本（`verify-pay-query.py`、`verify-zombie-cleanup.py` 等）也都有造数，
 清理时机同样只有显式调用点。** 本轮只改了大头这一个，其余留待需要时再逐个核对。
+
+## 主动查单的时间预算（scripts/verify-query-budget.py，6 项）
+
+### 缺陷形态
+
+```java
+for (int batch = 0; batch < maxBatches; batch++) {
+    List<PaymentEntity> waiting = findStaleWaiting(...);
+    for (PaymentEntity p : waiting) { queryAndApply(p); }   // 一整批
+    if (System.currentTimeMillis() >= budgetEnd) break;     // 才检查预算
+}
+```
+
+一批 50 笔 × 渠道读超时 2 秒 = 100 秒，预算是 20 秒。等批末再检查，预算不存在。
+
+同一个服务里的 `PaymentZombieCleanupJob` 早就做对了（每条之前检查），注释写着原因。
+这说明"知道该怎么做"和"每处都做到"是两件事。
+
+### 改法
+
+预算检查下沉到每一条之前，`scanned` 逐条累加，`runOnce()` 返回
+`{scanned, paid, truncated}`。执行体抽成 `PaymentQueryRunner`（对照 `RefundRetryRunner`），
+定时壳只剩 `@Scheduled`，并补 `POST /internal/payments/query/run` 供手工触发。
+
+### 验证
+
+用 `yichen.payment.mock-query-delay-millis` 让 mock 渠道每笔慢 1 秒，造 100 笔窗口内待查单：
+
+| 场景 | 扫描 | 截断 | 耗时 |
+| --- | --- | --- | --- |
+| 渠道 0ms | 100 | 否 | 0.2s |
+| 渠道 1000ms/笔 | 20 | 是 | 20.0s |
+| 恢复 0ms | 100 | 否 | 0.0s |
+
+老实现第二行会是 50 笔 / 50 秒。第三行同时证明延迟开关是每请求读 Environment 的。
+
+### 负向
+
+预算检查挪回批末 → 单测两项红：
+
+- `should_truncate_before_any_item_when_budget_already_spent`：期望 0，实际 2
+- `should_truncate_mid_batch_when_channel_is_slow`：期望 1，实际 3
+
+### 单测怎么测时间
+
+不 sleep 一大段：`newRunner(1000L)` 配一个"每笔 1200ms"的 mock，第一条放行、处理完就超，
+第二条被拦。全用例 1.2 秒。闸门卡在"处理一条的时间"上，而不是字节码层面的时间。

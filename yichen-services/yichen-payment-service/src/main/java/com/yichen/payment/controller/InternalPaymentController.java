@@ -7,6 +7,7 @@ import com.yichen.api.dto.PaymentInfoDTO;
 import com.yichen.common.core.api.Result;
 import com.yichen.payment.dto.ZombieCleanupResult;
 import com.yichen.payment.job.PaymentZombieCleanupJob;
+import com.yichen.payment.service.PaymentQueryRunner;
 import com.yichen.payment.service.PaymentService;
 import io.swagger.v3.oas.annotations.Hidden;
 import jakarta.validation.Valid;
@@ -30,10 +31,13 @@ public class InternalPaymentController {
 
     private final PaymentService paymentService;
     private final PaymentZombieCleanupJob zombieCleanupJob;
+    private final PaymentQueryRunner queryRunner;
 
-    public InternalPaymentController(PaymentService paymentService, PaymentZombieCleanupJob zombieCleanupJob) {
+    public InternalPaymentController(
+            PaymentService paymentService, PaymentZombieCleanupJob zombieCleanupJob, PaymentQueryRunner queryRunner) {
         this.paymentService = paymentService;
         this.zombieCleanupJob = zombieCleanupJob;
+        this.queryRunner = queryRunner;
     }
 
     @PostMapping
@@ -65,5 +69,14 @@ public class InternalPaymentController {
     @PostMapping("/by-order/{orderNo}/close")
     public Result<PaymentCloseResult> closeByOrderNo(@PathVariable("orderNo") String orderNo) {
         return Result.ok(paymentService.closeForOrder(orderNo));
+    }
+
+    /**
+     * 手动跑一轮主动查单。定时任务每 60 秒一次，这个接口给验证脚本和运维用——
+     * 尤其是"渠道变慢时单轮会不会超预算"这种场景，等固定调度等不准。
+     */
+    @PostMapping("/query/run")
+    public Result<PaymentQueryRunner.Summary> queryNow() {
+        return Result.ok(queryRunner.runOnce());
     }
 }

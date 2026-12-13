@@ -7,18 +7,30 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
 /**
  * 模拟渠道的"商户后台"。真实实现是调渠道的查单接口（微信 /pay/orderquery、支付宝 /trade/query），
  * 这里用一张内存表代替：{@link #confirmPaid} 相当于"用户在渠道那边真的付了款"，
  * 之后的回调是否会到达由测试自己决定——这正好能构造"付了钱但回调丢了"的场景。
+ *
+ * <p>{@code yichen.payment.mock-query-delay-millis} 可以让每次查单慢下来，用来验证
+ * "渠道变慢时主动查单还守不守时间预算"。每请求现读 {@link Environment}，Nacos 改完立刻生效，
+ * 验证脚本才能在运行中制造慢查询而不用重启。
  */
 @Component
 public class MockChannelQueryGateway implements ChannelQueryGateway {
 
     private static final Logger log = LoggerFactory.getLogger(MockChannelQueryGateway.class);
+
     private final Map<String, ChannelTradeResult> trades = new ConcurrentHashMap<>();
+
+    private final Environment environment;
+
+    public MockChannelQueryGateway(Environment environment) {
+        this.environment = environment;
+    }
 
     /** 模拟用户在渠道侧完成付款，返回渠道流水号 */
     public ChannelTradeResult confirmPaid(String paymentNo, BigDecimal amount) {
@@ -38,10 +50,20 @@ public class MockChannelQueryGateway implements ChannelQueryGateway {
 
     @Override
     public Optional<ChannelTradeResult> queryPaid(String paymentNo) {
+        long delayMillis = environment.getProperty("yichen.payment.mock-query-delay-millis", Long.class, 0L);
+        if (delayMillis > 0) {
+            try {
+                Thread.sleep(delayMillis);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException("查单被中断", ex);
+            }
+        }
         return Optional.ofNullable(trades.get(paymentNo));
     }
 
+    /** 运维/脚本用来核对渠道侧记录，刻意不走 {@link #queryPaid} 的延迟开关 */
     public Optional<ChannelTradeResult> find(String paymentNo) {
-        return queryPaid(paymentNo);
+        return Optional.ofNullable(trades.get(paymentNo));
     }
 }
