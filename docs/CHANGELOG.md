@@ -3,6 +3,48 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-13（第六十四轮）：我的订单列表，一页 25 单查 25 次明细
+
+翻 `myOrders` 的代码，看到它给每一单调一次 `persistService.itemsOf(orderNo)`：
+
+```java
+return PageConverter.toPageResult(
+        page, order -> toResponse(order, persistService.itemsOf(order.getOrderNo()), null));
+```
+
+`toResponse` 在 lambda 里逐单执行，一页 25 单就是 25 条 `SELECT ... FROM t_order_item
+WHERE deleted = 0 AND (order_no = ?)`。单条走 `idx_order_no` 只要零点几毫秒，所以这个接口
+从来不"慢"，测耗时永远测不出来——问题是语句数等于页大小，池连接占用和网络往返是 N 倍。
+
+先把它量出来：用 `performance_schema.events_statements_summary_by_digest` 取所有含
+`t_order_item` 的语句累计次数，请求 `/api/orders?pageNum=1&pageSize=25` 前后相减，
+**改前正好 25**。
+
+改法：
+
+- `OrderPersistService` 加 `itemsByOrderNos(Collection<String>)`，一次 `IN (...)` 捞回整页明细，
+  按 `orderNo` 分组返回。空集合直接返回空 Map，不碰数据库。
+- `OrderService.myOrders` 先取 page，收集订单号，调一次批量方法，再用
+  `getOrDefault(orderNo, List.of())` 拼 response——明细缺失时给空列表，不能让列表接口 500。
+- 名字没用 `itemsOf(Collection)` 重载：和 `itemsOf(String)` 并存时，传 null 会编译歧义
+  （`对itemsOf的引用不明确`），换成 `itemsByOrderNos` 既能过编译也读得出是批量。
+
+单测 +4（order 47 → 51，总 217 → 221）：
+
+- `OrderServiceRefundViewTest`：25 单只调一次批量方法、`itemsOf(String)` 一次都不调；
+  批量结果里没有某单时该单 items 为空而不是抛异常。原来的
+  `should_not_query_refund_for_each_order_in_list` 也要跟着改 stub——它原来 mock 的是
+  `itemsOf(anyString())`，返回 null 会让新代码 NPE。
+- `OrderPersistServiceTest`：三条明细按订单号分组成两组且保持返回顺序；空集合/null 不查库。
+  这里还踩了个小坑：`LambdaQueryWrapper<OrderItemEntity>` 要求 `OrderItemEntity` 的 TableInfo
+  先注册，否则 `MybatisPlus can not find lambda cache`，`@BeforeAll` 里补了一行。
+
+新脚本 `scripts/verify-order-list-nplus1.py`（5 项，进 CI 第 30 步）：SQL 直造 25 单 + 25 条明细
+（id 基准 9.06e18，比真实雪花大，按 id 倒序一定落在第一页），请求前记录 digest 计数，请求后
+断言增量 ≤ 3，再断言 25 单都在、每单都有明细，最后清 0 残留。
+
+实测：`t_order_item` 语句增量 **25 → 1**，每单明细正常。用旧代码跑这个脚本是 25，会红。
+
 ## 2026-12-13（第六十三轮）：订单回补任务每 60 秒扫一遍整张订单表
 
 上一轮把僵尸清理的候选查询收干净了，顺着看订单服务的三个后台任务，发现其中一个的问题更基础：

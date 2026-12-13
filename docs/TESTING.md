@@ -2591,3 +2591,24 @@ ALTER TABLE t_order ADD KEY idx_release_pending (status, stock_released, id);
 ```
 
 `01-schema.sql` 只对新建库生效，CI 每次重建所以没事，线上不会自己长出来。
+
+## 我的订单列表不做 N+1（scripts/verify-order-list-nplus1.py）
+
+列表接口的明细原来逐单查，一页 25 单就是 25 条 `SELECT ... FROM t_order_item WHERE order_no = ?`。
+这条 SQL 走 `idx_order_no`，单条零点几毫秒，**接口耗时上看不出来**——所以这个坑不能靠计时发现。
+
+量法是数语句条数：`performance_schema.events_statements_summary_by_digest` 里所有
+`DIGEST_TEXT LIKE '%t_order_item%'` 的 `COUNT_STAR` 求和，请求前后相减。比开 `general_log`
+干净（不用改全局参数、不留日志表），比掐耗时可靠（25 × 0.3ms 和 0.3ms 在 30ms 的连接开销里
+根本分不开）。
+
+改后 `OrderPersistService.itemsByOrderNos` 一次 `IN (...)` 捞回整页，按订单号分组；
+`myOrders` 用 `getOrDefault(orderNo, List.of())` 拼单——批量结果里没有某单时给空列表，
+不能让整个列表 500（历史数据、逻辑删除、跨库不一致都可能缺）。
+
+脚本断言的阈值是"增量 ≤ 3"而不是"必须等于 1"：`IN` 列表将来如果按长度分批，可能不止一条，
+但不该随页大小线性增长。改前是 25，所以 3 这个阈值足以把 N+1 卡住，又不会因为实现细节微调假红。
+
+造数要注意 id：脚本用的是 9.06e18 基准，比真实雪花 id 大，按 `id desc` 分页时这批一定在第一页；
+如果哪天真实数据里出现了更大的 id，D 项"第一页全是造数单"会红——那是断言在提醒你换基准，
+不是造数写错了。
