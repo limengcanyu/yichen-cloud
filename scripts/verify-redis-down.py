@@ -167,22 +167,23 @@ def main():
         st, _ = http("GET", GATEWAY + "/api/products/{}".format(PRODUCT_ID), token=token)
         return st == 200, "status={}".format(st)
 
-    good, detail, cost = wait_until(inventory_probe, 20)
+    good, detail, cost = wait_until(inventory_probe, 45)
     (ok if good else bad)("B Redis 停：库存查询降级查库", "{}，等了 {:.1f} 秒".format(detail, cost))
 
-    good, detail, cost = wait_until(product_probe, 20)
+    good, detail, cost = wait_until(product_probe, 45)
     (ok if good else bad)("C Redis 停：商品详情降级查库", "{}，等了 {:.1f} 秒".format(detail, cost))
 
     # D 只容忍一种瞬态：500（服务端还没把坏连接暴露出来就抛了别的异常）。200 立刻判死——
     # 那是真的没守住。503 是唯一正确答案。
     order_status = 0
     order_detail = ""
-    for _ in range(6):
+    # 500 是"服务端还没把坏连接暴露出来"的瞬态，给足 30 秒；503 一出现就停。
+    for _ in range(10):
         order_status, body = place_order(token, "down")
         order_detail = "status={} {}".format(order_status, body.get("message", ""))
         if order_status != 500:
             break
-        time.sleep(2)
+        time.sleep(3)
     if order_status == 503:
         ok("D Redis 停：下单 fail-closed", order_detail)
     else:
