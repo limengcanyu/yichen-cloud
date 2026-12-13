@@ -2,6 +2,7 @@ package com.yichen.inventory.controller;
 
 import com.yichen.api.dto.InventoryDeductRequest;
 import com.yichen.api.dto.InventoryDeductResponse;
+import com.yichen.api.dto.InventoryRollbackResponse;
 import com.yichen.common.core.api.Result;
 import com.yichen.inventory.dto.InventoryFlowResponse;
 import com.yichen.inventory.dto.InventoryResponse;
@@ -37,9 +38,8 @@ public class InternalInventoryController {
     }
 
     @PostMapping("/rollback")
-    public Result<Void> rollback(@Valid @RequestBody InventoryDeductRequest request) {
-        inventoryService.rollback(request);
-        return Result.ok();
+    public Result<InventoryRollbackResponse> rollback(@Valid @RequestBody InventoryDeductRequest request) {
+        return Result.ok(inventoryService.rollback(request));
     }
 
     /** 按订单号查库存流水：排查"这单扣了几件、回补过没有" */

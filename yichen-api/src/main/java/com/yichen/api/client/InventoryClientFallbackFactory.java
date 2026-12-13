@@ -2,6 +2,7 @@ package com.yichen.api.client;
 
 import com.yichen.api.dto.InventoryDeductRequest;
 import com.yichen.api.dto.InventoryDeductResponse;
+import com.yichen.api.dto.InventoryRollbackResponse;
 import com.yichen.common.core.api.Result;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
@@ -36,13 +37,18 @@ public class InventoryClientFallbackFactory implements FallbackFactory<Inventory
                 throw new BizException(ErrorCode.SERVICE_UNAVAILABLE, "库存服务暂不可用，请稍后重试");
             }
 
+            /**
+             * 回滚失败绝不能返回 ok。返回成功会让调用方（定时关单/取消订单）认为库存已经补回去、
+             * 直接把 stock_released 置 1，而库存其实一件没加——补偿任务再也不会捞到这笔单。
+             * 抛出去，让调用方累加 release_attempts，重试到顶后进毒单清单等人工。
+             */
             @Override
-            public Result<Void> rollback(InventoryDeductRequest request) {
+            public Result<InventoryRollbackResponse> rollback(InventoryDeductRequest request) {
                 if (bizException != null) {
                     throw bizException;
                 }
-                log.error("库存回滚调用失败，需要人工/补偿任务介入 orderNo={}", request.orderNo(), cause);
-                return Result.ok();
+                log.error("库存回滚调用失败，等待补偿任务重试 orderNo={}", request.orderNo(), cause);
+                throw new BizException(ErrorCode.SERVICE_UNAVAILABLE, "库存服务暂不可用，库存回补待重试");
             }
         };
     }

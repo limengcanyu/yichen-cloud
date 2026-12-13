@@ -11,6 +11,7 @@ import static org.mockito.Mockito.when;
 
 import com.yichen.api.dto.InventoryDeductRequest;
 import com.yichen.api.dto.InventoryItemRequest;
+import com.yichen.api.dto.InventoryRollbackResponse;
 import com.yichen.common.cache.RedisCacheHelper;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.inventory.entity.InventoryEntity;
@@ -87,31 +88,62 @@ class InventoryServiceTest {
 
     @Test
     void should_rollback_only_once_when_called_repeatedly() {
-        when(inventoryLogMapper.selectCount(any())).thenReturn(1L);
+        when(inventoryLogMapper.selectOne(any())).thenReturn(deductFlow(1001L, 2));
         when(inventoryLogMapper.insert(any(InventoryLogEntity.class))).thenReturn(1);
         when(inventoryMapper.increaseAvailable(1001L, 2)).thenReturn(1);
 
         InventoryDeductRequest request =
                 new InventoryDeductRequest("OD20261209002", List.of(new InventoryItemRequest(1001L, 2)));
 
-        inventoryService.rollback(request);
+        InventoryRollbackResponse first = inventoryService.rollback(request);
         // 第二次调用命中唯一索引：跳过，不再加库存
         when(inventoryLogMapper.insert(any(InventoryLogEntity.class)))
                 .thenThrow(new DuplicateKeyException("uk_order_product_type"));
-        inventoryService.rollback(request);
+        InventoryRollbackResponse second = inventoryService.rollback(request);
 
+        assertThat(first.released()).isEqualTo(1);
+        assertThat(second.released()).isZero();
         verify(inventoryMapper, times(1)).increaseAvailable(1001L, 2);
     }
 
     @Test
     void should_skip_rollback_when_no_deduct_flow() {
-        when(inventoryLogMapper.selectCount(any())).thenReturn(0L);
+        when(inventoryLogMapper.selectOne(any())).thenReturn(null);
 
-        inventoryService.rollback(
+        InventoryRollbackResponse result = inventoryService.rollback(
                 new InventoryDeductRequest("OD20261209003", List.of(new InventoryItemRequest(1001L, 1))));
 
+        // 没扣过就没什么可还的，但必须把"跳过了"报给订单侧，否则外部只看到 200
+        assertThat(result.skipped()).isEqualTo(1);
+        assertThat(result.skippedProducts()).containsExactly(1001L);
+        assertThat(result.released()).isZero();
         verify(inventoryLogMapper, never()).insert(any(InventoryLogEntity.class));
         verify(inventoryMapper, never()).increaseAvailable(any(), any(Integer.class));
+    }
+
+    @Test
+    void should_rollback_by_deduct_flow_quantity_not_request_quantity() {
+        // 明细写着 5 件，但当时实际只扣了 2 件：按请求回补会凭空多还 3 件
+        when(inventoryLogMapper.selectOne(any())).thenReturn(deductFlow(1001L, 2));
+        when(inventoryLogMapper.insert(any(InventoryLogEntity.class))).thenReturn(1);
+        when(inventoryMapper.increaseAvailable(1001L, 2)).thenReturn(1);
+
+        InventoryRollbackResponse result = inventoryService.rollback(
+                new InventoryDeductRequest("OD20261209005", List.of(new InventoryItemRequest(1001L, 5))));
+
+        verify(inventoryMapper).increaseAvailable(1001L, 2);
+        assertThat(result.adjusted()).isEqualTo(1);
+        assertThat(result.adjustedProducts()).containsExactly(1001L);
+        assertThat(result.released()).isEqualTo(1);
+    }
+
+    private InventoryLogEntity deductFlow(Long productId, int quantity) {
+        InventoryLogEntity flow = new InventoryLogEntity();
+        flow.setOrderNo("OD20261209002");
+        flow.setProductId(productId);
+        flow.setQuantity(quantity);
+        flow.setType("DEDUCT");
+        return flow;
     }
 
     @Test

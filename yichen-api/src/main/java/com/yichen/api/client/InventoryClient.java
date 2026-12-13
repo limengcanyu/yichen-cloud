@@ -2,6 +2,7 @@ package com.yichen.api.client;
 
 import com.yichen.api.dto.InventoryDeductRequest;
 import com.yichen.api.dto.InventoryDeductResponse;
+import com.yichen.api.dto.InventoryRollbackResponse;
 import com.yichen.common.core.api.Result;
 import org.springframework.cloud.openfeign.FeignClient;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -18,5 +19,5 @@ public interface InventoryClient {
     Result<InventoryDeductResponse> deduct(@RequestBody InventoryDeductRequest request);
 
     @PostMapping("/rollback")
-    Result<Void> rollback(@RequestBody InventoryDeductRequest request);
+    Result<InventoryRollbackResponse> rollback(@RequestBody InventoryDeductRequest request);
 }

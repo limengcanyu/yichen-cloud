@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.yichen.api.dto.InventoryDeductRequest;
 import com.yichen.api.dto.InventoryDeductResponse;
 import com.yichen.api.dto.InventoryItemRequest;
+import com.yichen.api.dto.InventoryRollbackResponse;
 import com.yichen.common.cache.CacheKeys;
 import com.yichen.common.cache.RedisCacheHelper;
 import com.yichen.common.core.enums.ErrorCode;
@@ -16,6 +17,7 @@ import com.yichen.inventory.mapper.InventoryLogMapper;
 import com.yichen.inventory.mapper.InventoryMapper;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -78,25 +80,56 @@ public class InventoryService {
     }
 
     /**
-     * 回滚：订单服务在下单失败时调用。
-     * 幂等由两层保证：先校验该订单确实有 DEDUCT 流水（防伪造回补），
+     * 回滚：订单服务在下单失败、超时关单、用户取消时调用。
+     *
+     * <p>幂等由两层保证：先校验该订单确实有 DEDUCT 流水（防伪造回补），
      * 再以 (order_no, product_id, type) 唯一索引拦住重复回补，重复调用不会二次加库存。
+     *
+     * <p>数量以 DEDUCT 流水为准，不用调用方传的数量：订单明细和历史流水对不上时（明细被改过、
+     * 早期数据按别的数量扣的），按请求数量加回去就会凭空多出货。数量不一致记为 adjusted 并告警。
+     *
+     * <p>没有 DEDUCT 流水说明这件商品根本没扣过（deduct 是"先写流水再扣库存"、同一事务），
+     * 跳过才是对的；但必须把跳过数返回给调用方，否则外部只看到 200，无法区分"全补了"和"全跳过"。
      */
     @Transactional(rollbackFor = Exception.class)
-    public void rollback(InventoryDeductRequest request) {
+    public InventoryRollbackResponse rollback(InventoryDeductRequest request) {
         List<InventoryItemRequest> items = normalize(request.items());
+        int released = 0;
+        int skipped = 0;
+        int adjusted = 0;
+        List<Long> skippedProducts = new ArrayList<>();
+        List<Long> adjustedProducts = new ArrayList<>();
         for (InventoryItemRequest item : items) {
-            if (!hasDeductFlow(request.orderNo(), item.productId())) {
+            InventoryLogEntity deduct = findDeductFlow(request.orderNo(), item.productId());
+            if (deduct == null) {
                 log.warn("无扣减流水，跳过回滚 orderNo={} productId={}", request.orderNo(), item.productId());
+                skipped++;
+                skippedProducts.add(item.productId());
                 continue;
             }
-            if (!tryRecordFlow(request.orderNo(), item, TYPE_ROLLBACK)) {
+            int realQuantity = deduct.getQuantity() == null ? item.quantity() : deduct.getQuantity();
+            if (realQuantity != item.quantity()) {
+                log.warn(
+                        "明细数量与扣减流水不一致，按流水回补 orderNo={} productId={} detail={} flow={}",
+                        request.orderNo(),
+                        item.productId(),
+                        item.quantity(),
+                        realQuantity);
+                adjusted++;
+                adjustedProducts.add(item.productId());
+            }
+            InventoryItemRequest real = new InventoryItemRequest(item.productId(), realQuantity);
+            if (!tryRecordFlow(request.orderNo(), real, TYPE_ROLLBACK)) {
                 log.info("库存已回滚，跳过重复请求 orderNo={} productId={}", request.orderNo(), item.productId());
                 continue;
             }
-            increaseOne(item);
+            increaseOne(real);
+            released++;
         }
-        log.info("库存回滚完成 orderNo={}", request.orderNo());
+        log.info(
+                "库存回滚完成 orderNo={} released={} skipped={} adjusted={}", request.orderNo(), released, skipped, adjusted);
+        return new InventoryRollbackResponse(
+                request.orderNo(), released, skipped, adjusted, skippedProducts, adjustedProducts);
     }
 
     /** 聚合重复商品行 + 固定加锁顺序，见 {@link #deduct} 注释 */
@@ -250,11 +283,12 @@ public class InventoryService {
         }
     }
 
-    private boolean hasDeductFlow(String orderNo, Long productId) {
-        Long count = inventoryLogMapper.selectCount(new LambdaQueryWrapper<InventoryLogEntity>()
+    /** 取这单这件商品的扣减流水（唯一键保证最多一条）；拿实体是为了用真实扣减数量回补 */
+    private InventoryLogEntity findDeductFlow(String orderNo, Long productId) {
+        return inventoryLogMapper.selectOne(new LambdaQueryWrapper<InventoryLogEntity>()
                 .eq(InventoryLogEntity::getOrderNo, orderNo)
                 .eq(InventoryLogEntity::getProductId, productId)
-                .eq(InventoryLogEntity::getType, TYPE_DEDUCT));
-        return count != null && count > 0;
+                .eq(InventoryLogEntity::getType, TYPE_DEDUCT)
+                .last("limit 1"));
     }
 }

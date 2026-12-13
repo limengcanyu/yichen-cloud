@@ -3,6 +3,8 @@ package com.yichen.order.service;
 import com.yichen.api.client.InventoryClient;
 import com.yichen.api.dto.InventoryDeductRequest;
 import com.yichen.api.dto.InventoryItemRequest;
+import com.yichen.api.dto.InventoryRollbackResponse;
+import com.yichen.common.core.api.Result;
 import com.yichen.order.entity.OrderItemEntity;
 import java.util.List;
 import org.slf4j.Logger;
@@ -39,7 +41,21 @@ public class OrderStockReleaseService {
                 .map(item -> new InventoryItemRequest(item.getProductId(), item.getQuantity()))
                 .toList();
         try {
-            inventoryClient.rollback(new InventoryDeductRequest(orderNo, requests));
+            Result<InventoryRollbackResponse> response =
+                    inventoryClient.rollback(new InventoryDeductRequest(orderNo, requests));
+            InventoryRollbackResponse result = response == null ? null : response.data();
+            if (result != null && (result.skipped() > 0 || result.adjusted() > 0)) {
+                // 跳过/纠正都不算失败，但必须留痕：跳过说明这单没扣过这件，纠正说明明细与流水对不上，
+                // 两者都是数据异常的信号，不能混在"回补成功"里悄悄过去
+                log.warn(
+                        "库存回补有差异 orderNo={} released={} skipped={} adjusted={} 跳过={} 纠正={}",
+                        orderNo,
+                        result.released(),
+                        result.skipped(),
+                        result.adjusted(),
+                        result.skippedProducts(),
+                        result.adjustedProducts());
+            }
             persistService.markStockReleased(orderNo);
             log.info("库存已回补 orderNo={} items={}", orderNo, requests.size());
             return true;

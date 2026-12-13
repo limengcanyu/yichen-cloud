@@ -10,6 +10,7 @@ import static org.mockito.Mockito.when;
 
 import com.yichen.api.client.InventoryClient;
 import com.yichen.api.dto.InventoryDeductRequest;
+import com.yichen.api.dto.InventoryRollbackResponse;
 import com.yichen.common.core.api.Result;
 import com.yichen.order.entity.OrderItemEntity;
 import java.util.List;
@@ -27,7 +28,8 @@ class OrderStockReleaseServiceTest {
     @Test
     void should_mark_released_after_rollback_success() {
         when(persistService.itemsOf("OD1")).thenReturn(List.of(item(1001L, 2)));
-        when(inventoryClient.rollback(any())).thenReturn(Result.ok());
+        when(inventoryClient.rollback(any()))
+                .thenReturn(Result.ok(new InventoryRollbackResponse("OD1", 1, 0, 0, List.of(), List.of())));
 
         assertThat(service.release("OD1")).isTrue();
         verify(persistService).markStockReleased("OD1");
