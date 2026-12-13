@@ -2612,3 +2612,34 @@ ALTER TABLE t_order ADD KEY idx_release_pending (status, stock_released, id);
 造数要注意 id：脚本用的是 9.06e18 基准，比真实雪花 id 大，按 `id desc` 分页时这批一定在第一页；
 如果哪天真实数据里出现了更大的 id，D 项"第一页全是造数单"会红——那是断言在提醒你换基准，
 不是造数写错了。
+
+## 库存回补毒单的人工出口（scripts/verify-stock-release-stuck.py）
+
+`release_attempts >= 5` 之后任务不再捞这一单，注释说"留给人工"，但原来没有任何入口能查到它们。
+这一步验证补上的出口是通的：清单能列、手动能跑、正常单被补、毒单不被误碰。
+
+造数不用走下单接口：直接往 `t_order` 写 4 单——`OD-SR-1/2` 是 `CANCELLED + stock_released=0 +
+attempts=1` 的正常待回补，`OD-SR-3/4` 是 `attempts=5` 的毒单。明细都指向 product 1001。
+之所以能这么造：库存服务 `rollback` 遇到没有 DEDUCT 流水的商品会 `warn` 跳过并正常返回，
+所以正常单会被标记成已回补（`stock_released=1`），不需要额外造库存流水和库存行——
+否则脚本就得自己维护一份"库存可用量"的期望值，和回补这件事本身没关系。
+
+8 项断言：
+
+- A 造数：4 单 / 4 条明细；
+- B `GET /internal/orders/stock-release/stuck?maxAttempts=5` 的结果里恰好是两条毒单，正常待回补的不混进来；
+- C 同一接口传 `maxAttempts=6`，attempts=5 的单不出现——阈值是 `>=`，不是"大于"；
+- D `POST /internal/orders/stock-release/retry?maxAttempts=5` 返回 `scanned >= 2` 且 `stuck >= 2`；
+- E 重试后两条正常单 `stock_released=1`；
+- F 两条毒单仍是 `stock_released=0`、`release_attempts=5`（没有被主任务顺手加一次）；
+- G 再查一次清单，毒单还在（出口是持久的，不是一次性快照）；
+- H 清理后 `OD-SR-` 前缀 0 残留。
+
+脚本里 `MAX_ATTEMPTS = 5` 是硬编码的，**故意不读配置**：阈值如果被改小/改大，这里的断言会立刻红，
+比读同一个配置源更能防"悄悄改坏"。
+
+负向验证（做过）：把 `findStockReleaseStuck` 的 `ge` 改成 `gt`，重建 order 服务后跑，B/D/G 三项红、
+5/8 通过。F 项仍然是绿的——毒单本来就没被碰，单看 F 抓不到这个回归，所以 B/D/G 三项才是护栏。
+
+另外，定时任务那条路径单独确认过：手工留一条 attempts=5 的单，等一轮 60 秒，
+order-service 日志出现 `WARN 库存回补有 1 单重试到顶（attempts >= 5）…清单：GET /internal/orders/stock-release/stuck`。

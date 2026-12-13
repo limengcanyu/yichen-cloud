@@ -3,6 +3,65 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-13（第六十五轮）：库存回补重试到顶的单，只剩一句注释
+
+前几轮一直在收后台任务的查询成本，这轮换了个角度看同一个任务——**失败之后怎么办**。
+
+`OrderTimeoutCloseJob.retryStockRelease()` 每轮捞的是：
+
+```sql
+WHERE status = 'CANCELLED' AND stock_released = 0 AND release_attempts < 5
+ORDER BY id ASC LIMIT 50
+```
+
+`release_attempts` 每次回补失败加一。第 5 次失败之后，这一单就永远不在候选集里了。
+代码注释写着"超过阈值留给人工"，服务类的类注释也写着同样的话——但"人工"这两个字没有任何落地点：
+
+- 没有接口能查出"到底是哪几单"；
+- 每轮任务只打 `扫描= 成功=`，到顶的单不进入任何计数；
+- 库存服务侧只会反复 warn "无扣减流水，跳过回滚"（如果明细丢了）或者干脆没日志。
+
+结果就是库存永久性地少着，而且没人知道少在哪几单上。这比"重试慢一点"严重得多。
+
+改动：
+
+- `OrderPersistService.findStockReleaseStuck(maxAttempts, limit)`：`status='CANCELLED'` +
+  `stock_released=0` + `release_attempts >= maxAttempts`，按 id 升序取前 N 条。
+  和"待回补"那条查询共用 `idx_release_pending (status, stock_released, id)`——两个等值条件定位，
+  只是第三列的比较方向相反，不需要新索引。
+- `OrderTimeoutCloseJob` 抽出 `retryStockRelease(int maxAttempts, int limit)`，返回
+  `record StockReleaseRetryResult(scanned, released, failed, stuck)`；失败现在单独计数
+  （原来抛异常只是 log 一下，`扫描= 成功=` 两个数字对不上时看不出差在哪）。
+  `@Scheduled` 那层变成薄封装：有积压打 info，`stuck > 0` 打一条 warn，并把查询地址写进日志。
+- `InternalOrderController` 加两个接口：
+  - `GET /internal/orders/stock-release/stuck?maxAttempts=&limit=`：毒单清单
+    （订单号、attempts、金额、创建时间——只有订单号还得回库翻）；
+  - `POST /internal/orders/stock-release/retry?maxAttempts=&limit=`：手动跑一轮回补。
+    定时任务 60 秒一轮、批量 50，验证脚本等不起；参数化之后 2~3 单、attempts=1 立刻能看到效果。
+
+单测 +3（order 51 → 54，总 221 → 224）：
+
+- `OrderTimeoutCloseJobTest`：成功/失败分开计数（抛异常也算失败，不能让一单炸了把整批算成成功）；
+  可重试的一单都没有但毒单还在时，`stuck` 仍要报出来。
+- `OrderPersistServiceTest`：用 `ArgumentCaptor` 拿到 wrapper 的 SQL 片段，断言三个条件都在、
+  且是 `>=` 不是 `>`（第 5 次失败后就已经到顶，不该等到第 6 次才暴露）。
+
+新脚本 `scripts/verify-stock-release-stuck.py`（8 项，进 CI 第 31 步）：SQL 直造 4 单——2 条正常待回补
+（attempts=1）、2 条毒单（attempts=5），明细都指向 product 1001（库存服务没有对应 DEDUCT 流水时
+会 warn 跳过并返回成功，正好不用额外造库存流水，也让"被处理"可断言）。断言：清单只含毒单；
+`maxAttempts=6` 时不出现（阈值是 `>=`）；手动重试后正常单 `stock_released=1`、毒单 attempts 仍是 5；
+回补跑完毒单仍在清单里（出口是持久的）。
+
+实测 8/8。负向验证：把 `ge` 改成 `gt` 重建 order 服务，B/D/G 三项红（5/8）——
+清单空、`stuck=0`、跑完还是空，正是"毒单消失"的样子。恢复后回到 8/8。
+
+另外确认了定时那条路径真的会告警：手工留一条 attempts=5 的单，等一轮（60 秒）后日志出现
+
+```
+WARN 库存回补有 1 单重试到顶（attempts >= 5），任务不再处理，需要人工介入；
+     清单：GET /internal/orders/stock-release/stuck?maxAttempts=5
+```
+
 ## 2026-12-13（第六十四轮）：我的订单列表，一页 25 单查 25 次明细
 
 翻 `myOrders` 的代码，看到它给每一单调一次 `persistService.itemsOf(orderNo)`：
