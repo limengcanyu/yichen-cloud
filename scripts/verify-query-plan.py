@@ -182,8 +182,19 @@ PAY_QUERY = (
     " ORDER BY create_time DESC, id DESC LIMIT 50"
 )
 PAY_QUERY_NO_INDEX = PAY_QUERY.replace(" FROM t_payment", " FROM t_payment IGNORE INDEX (idx_status_create)")
-# 僵尸清理：status 等值 + create_time 上限 + id 正序游标
+# 僵尸清理：status 等值 + create_time 上限 + (create_time, id) 双列游标。
+# 排序键必须和索引顺序一致（idx_status_create 提供 status 等值 + create_time 有序），
+# 否则优化器只能在"PRIMARY 正序扫穿"和"索引取全部候选再 Sort"之间挑，两个都不好。
 ZOMBIE_QUERY = (
+    "SELECT id, payment_no FROM t_payment WHERE deleted = 0 AND status = 'WAIT_PAY'"
+    " AND create_time < NOW() - INTERVAL 60 MINUTE"
+    " AND (create_time > '1970-01-01 00:00:00'"
+    " OR (create_time = '1970-01-01 00:00:00' AND id > 0))"
+    " ORDER BY create_time ASC, id ASC LIMIT 100"
+)
+# 上一版写法，只留作日志里的耗时对照，不参与断言：优化器在这份数据上可能选 PRIMARY
+# 正序扫（提前停，一样快），也可能选 idx_status_create 再 Sort（取全部候选再排，慢）。
+ZOMBIE_QUERY_ORDER_BY_ID = (
     "SELECT id, payment_no FROM t_payment WHERE deleted = 0 AND status = 'WAIT_PAY'"
     " AND create_time < NOW() - INTERVAL 60 MINUTE AND id > 0 ORDER BY id ASC LIMIT 100"
 )
@@ -343,15 +354,30 @@ def run_checks():
             "{:.1f}ms → {:.1f}ms（不到 5 倍）——改排序键没起作用？".format(pay_fast * 1000, pay_slow * 1000),
         )
 
-    # L 僵尸清理
+    # L 僵尸清理：既要走对索引，也不能有 filesort。
+    # 只判"没有 filesort"不够——走 PRIMARY 正序扫同样没有 filesort，但要扫穿全表。
     zombie_key, zombie_filesort, zombie_rows = explain(ZOMBIE_QUERY)
-    if not zombie_filesort:
-        ok(
-            "L 僵尸清理没有 filesort",
-            "用了 {}，rows≈{}".format(zombie_key or "全表", zombie_rows),
+    if zombie_key == "idx_status_create" and not zombie_filesort:
+        ok("L 僵尸清理走 idx_status_create 且无 filesort", "rows≈{}".format(zombie_rows))
+    elif zombie_key != "idx_status_create":
+        bad(
+            "L 僵尸清理走 idx_status_create 且无 filesort",
+            "实际用了 {}，rows≈{}（排序键和索引顺序对不上）".format(zombie_key or "全表", zombie_rows),
         )
     else:
-        bad("L 僵尸清理没有 filesort", "排序在内存里做，rows≈{}".format(zombie_rows))
+        bad("L 僵尸清理走 idx_status_create 且无 filesort", "排序在内存里做，rows≈{}".format(zombie_rows))
+
+    # L2 取一批的速度：这里判绝对值不判倍数。旧写法走 PRIMARY 时同样能提前停，
+    # 倍数完全取决于优化器当次的选择，断言倍数会在 CI 上随机红。
+    zombie_now = duration_seconds(ZOMBIE_QUERY)
+    zombie_old = duration_seconds(ZOMBIE_QUERY_ORDER_BY_ID)
+    if zombie_now < 0.005:
+        ok(
+            "L2 僵尸清理取一批 < 5ms",
+            "{:.3f}ms（按 id 排序的旧写法 {:.3f}ms）".format(zombie_now * 1000, zombie_old * 1000),
+        )
+    else:
+        bad("L2 僵尸清理取一批 < 5ms", "{:.3f}ms，扫描没有在下发 limit 处停下".format(zombie_now * 1000))
 
     # M 清理
     cleanup()
