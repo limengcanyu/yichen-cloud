@@ -3272,3 +3272,18 @@ select order_no, type, quantity from t_inventory_log where order_no in (本次�
    用 `DurationStyle.detectAndParse`，再自己兜底零值/负值/解析失败。
 2. 查 Prometheus 的标签是 `application`（不是 `app`），写错不报错、只返回空；
    而且它是拉模型，改完要等一次抓取。脚本里对这类"外部异步确认"一律写轮询，不写固定 sleep。
+
+## 接口 200 不等于"消息发出去了"（`scripts/verify-mq-down.py`）
+
+把发送挪进 outbox 之后，"下单成功"和"事件进了 Kafka"中间隔着一个后台中继。脚本如果
+在响应之后紧接着读一次 offset，读到的必然是旧值——CI 上就这么红了：`恢复后 offset 没增长：355 -> 355`。
+
+两条通用做法：
+
+1. **等结果，不等固定 sleep**：`wait_offset_at_least(target, 45)` 轮询到真涨为止；
+2. **兜底路径也要写进脚本**：中继重试预算 62 秒封顶，broker 重启常常超过它 →
+   事件转 DEAD。脚本要么承认这个边界并调用 `reopen`，要么就会把"设计内行为"报成"事件丢了"。
+
+最后一样是"钉自己那份"：offset 只能证明**至少一条**发出去了，要证明"一条不丢"，
+得按这 5 个订单号去查 outbox 的 `status`，要求 `{'SENT': 5}`。
+

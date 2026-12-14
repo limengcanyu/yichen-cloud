@@ -121,6 +121,10 @@ yichen:
       relay-interval: 2s
       metrics-initial-delay: 20s
       metrics-interval: 30s
+      # 已投递事件保留期：超过就删，只删 SENT（PENDING 还没发、DEAD 等人工）
+      retention: ${ORDER_OUTBOX_RETENTION:7d}
+      cleanup-initial-delay: 90s
+      cleanup-interval: 10m
   security:
     jwt:
       secret: ${JWT_SECRET:eWljaGVuLWNsb3VkLWxvY2FsLWRldi1zZWNyZXQtMDE=}

@@ -6,7 +6,9 @@
 1. 停服期间下单仍然是 200——事件只是写进行本地消息表（outbox），不能反过来让用户下不了单；
 2. 库存扣减照旧准确——Kafka 挂掉不能影响数据库侧的一致性；
 3. 日志里真的出现"事件发送失败"——否则说明 Kafka 根本没停成，这个用例在空转；
-4. 恢复后 offset 必须增长——只断言"不报错"不够，要证明事件真的写进去了。
+4. 恢复后 offset 必须增长——只断言"不报错"不够，要证明事件真的写进去了；
+   停服期间那几单的事件最终必须全部 SENT：自己补投，或者超过重试预算转 DEAD 后
+   经 /events/reopen 补投（62 秒预算是有边界的，broker 重启经常超过它）。
 
 另外看一个容易忽略的点：Kafka 停掉后 producer 的元数据还在缓存里，
 send() 直接进累加器就返回，所以耗时不该劣化。如果这里变慢，
@@ -30,6 +32,8 @@ import urllib.request
 import uuid
 
 GATEWAY = "http://127.0.0.1:8088"
+ORDER = "http://127.0.0.1:8204"
+INTERNAL_KEY = "yichen-internal-dev-key"
 KAFKA_CONTAINER = "yichen-cloud-kafka-1"
 ORDER_CONTAINER = "yichen-cloud-order-service-1"
 TOPIC = "yichen-order-created"
@@ -128,6 +132,56 @@ def wait_offset(timeout=120):
             return value
         time.sleep(3)
     return None
+
+
+def wait_offset_at_least(target, timeout=60, interval=2.0):
+    """等到 offset 至少到 target。
+
+    第七十六轮之后事件走的是 outbox + 中继（2 秒一轮），下单接口 200 只代表
+    "事件进了本地表"，offset 要等中继真投出去才动。原来这里是单点采样，CI 上
+    就这么红过：恢复后下单 200，紧接着读 offset，355 -> 355。
+    """
+    deadline = time.time() + timeout
+    value = topic_offset()
+    while time.time() < deadline and (value is None or value < target):
+        time.sleep(interval)
+        value = topic_offset()
+    return value
+
+
+def outbox_statuses(order_nos):
+    """这几单在 outbox 里的状态分布，返回 {status: count}。"""
+    if not order_nos:
+        return {}
+    quoted = ",".join("'%s'" % no for no in order_nos)
+    out = subprocess.run(
+        [*MYSQL, "SELECT status, COUNT(*) FROM yichen_order.t_order_event_outbox"
+                 " WHERE biz_key IN (%s) GROUP BY status;" % quoted],
+        capture_output=True, text=True)
+    counts = {}
+    for line in out.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2:
+            counts[parts[0]] = int(parts[1])
+    return counts
+
+
+def wait_outbox_sent(order_nos, timeout=90, interval=2.0):
+    """等这几单的事件全部 SENT；超时返回最后一次的状态分布。"""
+    deadline = time.time() + timeout
+    counts = outbox_statuses(order_nos)
+    while time.time() < deadline and counts.get("SENT") != len(order_nos):
+        time.sleep(interval)
+        counts = outbox_statuses(order_nos)
+    return counts
+
+
+def reopen_dead():
+    status, body = http("POST", ORDER + "/internal/orders/events/reopen?limit=100",
+                        headers={"X-Internal-Key": INTERNAL_KEY})
+    if status != 200:
+        return None
+    return (body or {}).get("data") or 0
 
 
 def place_order(token, tag, base=GATEWAY):
@@ -272,15 +326,36 @@ def main():
     else:
         print("恢复后下单 200")
 
-    after_offset = topic_offset()
     expected = baseline_offset + (1 if status == 200 else 0)
+    after_offset = wait_offset_at_least(expected, 45)
     if after_offset is None:
         failures.append("恢复后读不到 topic offset")
     elif after_offset < expected:
-        failures.append("恢复后 offset 没增长：%d -> %s，事件没真正写进 Kafka"
-                        % (baseline_offset, after_offset))
+        # 中继的重试预算是 2/4/8/16/32 秒共 5 次、约 62 秒。这段停服 + 恢复的耗时
+        # 经常超过它，事件会转 DEAD —— 这是设计内的边界，不是"事件丢了"：
+        # DEAD 的出口是人工重开（/events/reopen），重开之后必须补投成功。
+        reopened = reopen_dead()
+        if reopened is None:
+            failures.append("恢复后 offset 没增长：%d -> %s，且 reopen 接口不通"
+                            % (baseline_offset, after_offset))
+        else:
+            after_offset = wait_offset_at_least(expected, 90)
+            if after_offset is None or after_offset < expected:
+                failures.append("恢复后 offset 没增长：%d -> %s（reopen %d 条后仍然没投出去）"
+                                % (baseline_offset, after_offset, reopened))
+            else:
+                print("自动补投窗口（约 62 秒）已错过，reopen %d 条后补投成功：offset %d -> %d"
+                      % (reopened, baseline_offset, after_offset))
     else:
         print("恢复后事件已写入：offset %d -> %d" % (baseline_offset, after_offset))
+
+    # 光看 offset 涨了不够：offset 只证明"至少有一条发出去了"。停服期间这几单的
+    # 事件最后必须都是 SENT —— 自己补投或重开补投都算，一条都不能留在 PENDING/DEAD。
+    counts = wait_outbox_sent(order_nos, 90)
+    if counts.get("SENT") == len(order_nos):
+        print("停服期间 %d 单的事件全部投递成功（%s）" % (len(order_nos), counts))
+    else:
+        failures.append("停服期间 %d 单的事件没有全部投递成功：%s" % (len(order_nos), counts))
 
     print()
     if failures:
