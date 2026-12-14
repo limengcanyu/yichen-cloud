@@ -32,6 +32,7 @@ import urllib.error
 import urllib.request
 
 ORDER = os.environ.get("ORDER_URL", "http://127.0.0.1:8204")
+INVENTORY = os.environ.get("INVENTORY_URL", "http://127.0.0.1:8203")
 INTERNAL_KEY = os.environ.get("INTERNAL_KEY", "yichen-internal-dev-key")
 COMPOSE = os.environ.get("COMPOSE", "docker compose -f deploy/docker-compose.yml").split()
 
@@ -56,6 +57,8 @@ def ok(name, detail=""):
 def bad(name, detail=""):
     results.append((False, name, detail))
     print("[FAIL] {} — {}".format(name, detail))
+    # CI 的日志匿名拉不到，annotation 是唯一能读到的失败细节
+    print("::error::{} — {}".format(name, detail))
 
 
 def sql(statement, schema=ORDER_SCHEMA):
@@ -131,6 +134,34 @@ def wait_healthy(service, seconds=240):
         text=True,
     )
     print("    等 healthy 超时，容器状态: {}".format(ps.stdout.strip() or "（没有容器）"))
+    return False
+
+
+def probe_inventory(timeout=3):
+    """库存服务在宿主上的探活：连不上 = 真的不可达。"""
+    try:
+        with urllib.request.urlopen(INVENTORY + "/actuator/health", timeout=timeout) as resp:
+            return resp.status == 200
+    except Exception:  # noqa: BLE001  拒连、超时、5xx 都算不可达
+        return False
+
+
+def wait_container_down(service, seconds=90):
+    """停容器后不能只 sleep 3 秒：compose stop 返回时进程可能还在收尾、Nacos 也还没摘除。
+    等到容器不是 running、且端口探活失败，再去做"下游挂了"的断言。"""
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        r = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Status}}", "yichen-cloud-{}-1".format(service)],
+            capture_output=True,
+            text=True,
+        )
+        status = r.stdout.strip()
+        if status != "running" and not probe_inventory():
+            print("    容器状态={}，探活已失败".format(status))
+            return True
+        time.sleep(3)
+    print("    {} 没有停干净（状态={} 探活={}）".format(service, status, probe_inventory()))
     return False
 
 
@@ -223,7 +254,8 @@ def main():
     summary = retry_once()
     current = order_state(ORDER_NO)
     print("    retry 返回 {}，订单 {}".format(summary, current))
-    if summary.get("scanned") == 1 and current and current["released"] == 1:
+    # 只看目标订单：库里有别的待回补单时 scanned 会更大，那不是这条断言要管的事
+    if summary.get("scanned", 0) >= 1 and current and current["released"] == 1:
         ok("C 订单已标记回补", "stock_released=1")
     else:
         bad("C 订单已标记回补", "{}".format(current))
@@ -245,10 +277,15 @@ def main():
         bad("E 无流水不凭空加", "1112={}，期望 50".format(b1))
 
     print("\n[F] 停掉库存服务：回补必须真失败，不能假装成功")
-    seed_down_order()
     compose("stop", "inventory-service")
-    # 容器刚 stop 时 Nacos 还没摘除，先等它真的不在了，避免"停服务后仍调成功"的假红
-    time.sleep(3)
+    # 先停干净（容器非 running + 端口探活失败）再造数：造数在停服务之后，时序上就没有
+    # "单造好了但服务还能连上"的窗口——CI 上第一次红就是这里，compose stop 返回不等于进程已退出
+    if not wait_container_down("inventory-service"):
+        bad("F 库存服务停干净", "90 秒内容器仍在 running 或端口仍可连")
+        compose("start", "inventory-service")
+        wait_healthy("inventory-service")
+        return finish()
+    seed_down_order()
     started = False
     try:
         summary = retry_once()
@@ -262,7 +299,7 @@ def main():
         compose("start", "inventory-service")
         started = wait_healthy("inventory-service")
     if not started:
-        bad("F 恢复库存服务", "180 秒内没健康")
+        bad("F 恢复库存服务", "240 秒内没健康")
         return finish()
 
     print("\n[G] 库存服务恢复后，再跑一轮补成功")

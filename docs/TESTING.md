@@ -2949,3 +2949,37 @@ curl -s -X POST -H 'X-Internal-Key: yichen-internal-dev-key' \
 - 指标恢复后要等一个抓取周期（`scrape_interval` 15s）才在 Prometheus 里回落，F 项用轮询而不是睡固定秒数。
 - 负向验证改 Gauge 要重建镜像（约 2~3 分钟），比 promtool 那种 1 秒的负向贵得多；两处都做，
   是因为 promtool 只证明规则表达式对，证明不了"指标真的在变"。
+
+## 停服务类的断言：怎么才算"真的停了"（`scripts/verify-stock-release-quantity.py`）
+
+"下游挂了，我这边的行为要对"这类验证，最容易错的一步是**怎么确定下游真的挂了**。
+`docker compose stop` 返回只代表信号发出去了：进程可能还在收尾、端口还能 accept、Nacos 还没摘除。
+
+现在 F 段的做法：
+
+```python
+compose("stop", "inventory-service")
+if not wait_container_down("inventory-service"):   # 容器非 running 且 /actuator/health 连不上
+    bad("F 库存服务停干净", ...)                    # 明说是"没停干净"，不去撞运气
+    return finish()
+seed_down_order()                                  # 停干净之后才造数
+retry_once()                                       # 这时 released=0 才是可信的
+```
+
+三个要点：
+
+1. **两个条件都要满足**：容器状态 + 端口探活。只看 `docker inspect` 会漏掉"容器 exited 但
+   宿主端口还被占着"；只看探活会漏掉"容器在 restarting、探活偶发成功"。
+2. **先停干净再造数**。反过来写的话，中间那段窗口里单已经存在、服务却还活着，
+   一旦 retry 撞进去就把单标记成已回补，后面再也没法验。
+3. **等不到就判红并说明原因**，不要跳过、也不要继续往下做。CI 上最贵的是"红在一句
+   exit code 1、不知道红在哪"。
+
+### 踩坑记录
+
+- `time.sleep(3)` 这种固定等待在本地够、在 CI 上不够（容器多、CPU 紧张）。凡是"等某个状态"
+  都应该轮询状态本身，而不是睡固定秒数。
+- 断言里带 `scanned == 1` 这种"全世界只有这一笔"的条件很脆：别的步骤留了数据就红，
+  而且红得莫名其妙。断言要盯住自己造的那笔。
+- 脚本要给 CI 留可读的失败细节：`print("::error::...")` 会变成 check-run 的 annotation，
+  而 `actions/runs/{id}/logs` 匿名是 403。
