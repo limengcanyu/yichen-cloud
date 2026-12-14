@@ -203,20 +203,25 @@ def main():
         # 这里必须轮询，不能查一次就下结论：send() 是异步的，失败回调要等
         # delivery.timeout.ms（5 秒）之后才会打日志。机器快的时候 5 单 3 秒就跑完了，
         # 立刻查日志一条都没有，会误判成"异常被吞"。CI 上因为这个红过一次。
+        #
+        # 第七十五轮把发送挪进了 OrderEventDispatcher：send() 阻塞抛出的异常现在由投递线程
+        # 接住，日志文案是「下单事件投递失败」；whenComplete 回调那条仍是「事件发送失败」。
+        # 两个都是"发不出去"的证据，认哪个都行——钉死其中一个等于把日志文案当契约。
         since = int(time.time() - stopped_at)
         deadline = time.time() + 20
         failed = 0
         while True:
             logs = subprocess.run(["docker", "logs", "--since", "%ds" % since, ORDER_CONTAINER],
                                   capture_output=True, text=True)
-            failed = logs.stdout.count("事件发送失败") + logs.stderr.count("事件发送失败")
+            text = logs.stdout + logs.stderr
+            failed = text.count("事件发送失败") + text.count("下单事件投递失败")
             if failed > 0 or time.time() >= deadline:
                 break
             time.sleep(1)
         if failed == 0:
-            failures.append("日志里没有「事件发送失败」，可能 Kafka 没停成，或者异常被吞了")
+            failures.append("日志里没有「事件发送失败 / 下单事件投递失败」，可能 Kafka 没停成，或者异常被吞了")
         else:
-            print("日志出现「事件发送失败」%d 次（确认发送确实失败过）" % failed)
+            print("日志出现发送失败记录 %d 次（确认发送确实失败过）" % failed)
 
         print("\n恢复 Kafka…")
         compose(args.compose, "start", "kafka")
