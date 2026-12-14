@@ -87,3 +87,16 @@ groups:
         annotations:
           summary: "{{ $labels.application }} 有悬着的退款单"
           description: "已有 {{ $value }} 笔退款处于 UNKNOWN/FAILED 超过 30 分钟，人工入口：GET /internal/refunds/unsettled"
+
+  # 暂停主动查单是手工动作（验证脚本要独占游标、排查时临时停手）。
+  # 忘恢复的后果是静默的：回调丢了的单不会有人补查，订单一直停在 PENDING_PAYMENT 等超时关单。
+  - name: yichen-query-job-gate
+    rules:
+      - alert: YichenQueryJobPaused
+        expr: max by (application) (yichen_payment_query_job_paused) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 的主动查单定时任务被暂停"
+          description: "已暂停超过 10 分钟，渠道回调丢失的单不会有人补查。恢复：POST /internal/payments/query/job/resume"

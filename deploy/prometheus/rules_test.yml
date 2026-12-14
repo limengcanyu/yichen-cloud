@@ -160,3 +160,23 @@ tests:
             exp_annotations:
               summary: "payment-service 有悬着的退款单"
               description: "已有 1 笔退款处于 UNKNOWN/FAILED 超过 30 分钟，人工入口：GET /internal/refunds/unsettled"
+
+  # ---------- 10. 主动查单被暂停忘恢复 ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_payment_query_job_paused{application="payment-service",job="yichen-services",env="local"}'
+        values: '1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: YichenQueryJobPaused
+        # for: 10m，还差一分钟
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: YichenQueryJobPaused
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: payment-service
+            exp_annotations:
+              summary: "payment-service 的主动查单定时任务被暂停"
+              description: "已暂停超过 10 分钟，渠道回调丢失的单不会有人补查。恢复：POST /internal/payments/query/job/resume"
