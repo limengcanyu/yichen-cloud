@@ -27,6 +27,8 @@ import com.yichen.order.dto.CreateOrderRequest;
 import com.yichen.order.dto.OrderItemRequest;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.mapper.OrderMapper;
+import com.yichen.order.support.OrderCreateBudget;
+import com.yichen.order.support.OrderEventDispatcher;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -50,6 +52,8 @@ class OrderServiceMergeItemsTest {
     private final RefundClient refundClient = mock(RefundClient.class);
     private final DomainEventPublisher eventPublisher = mock(DomainEventPublisher.class);
     private final RedisCacheHelper cacheHelper = mock(RedisCacheHelper.class);
+    private final OrderCreateBudget createBudget = mock(OrderCreateBudget.class);
+    private final OrderEventDispatcher eventDispatcher = mock(OrderEventDispatcher.class);
     private final OrderService orderService = new OrderService(
             orderMapper,
             persistService,
@@ -59,7 +63,9 @@ class OrderServiceMergeItemsTest {
             paymentClient,
             refundClient,
             eventPublisher,
-            cacheHelper);
+            cacheHelper,
+            createBudget,
+            eventDispatcher);
 
     @BeforeEach
     void setUp() {

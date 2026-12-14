@@ -35,6 +35,8 @@ import com.yichen.order.dto.StockReleaseStuckItem;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.entity.OrderItemEntity;
 import com.yichen.order.mapper.OrderMapper;
+import com.yichen.order.support.OrderCreateBudget;
+import com.yichen.order.support.OrderEventDispatcher;
 import com.yichen.order.support.OrderNoGenerator;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -74,6 +76,8 @@ public class OrderService {
     private final RefundClient refundClient;
     private final DomainEventPublisher eventPublisher;
     private final RedisCacheHelper cacheHelper;
+    private final OrderCreateBudget createBudget;
+    private final OrderEventDispatcher eventDispatcher;
 
     public OrderService(
             OrderMapper orderMapper,
@@ -84,7 +88,9 @@ public class OrderService {
             PaymentClient paymentClient,
             RefundClient refundClient,
             DomainEventPublisher eventPublisher,
-            RedisCacheHelper cacheHelper) {
+            RedisCacheHelper cacheHelper,
+            OrderCreateBudget createBudget,
+            OrderEventDispatcher eventDispatcher) {
         this.orderMapper = orderMapper;
         this.persistService = persistService;
         this.stockReleaseService = stockReleaseService;
@@ -94,6 +100,8 @@ public class OrderService {
         this.refundClient = refundClient;
         this.eventPublisher = eventPublisher;
         this.cacheHelper = cacheHelper;
+        this.createBudget = createBudget;
+        this.eventDispatcher = eventDispatcher;
     }
 
     public OrderResponse create(CreateOrderRequest request, String idempotencyKey) {
@@ -104,6 +112,8 @@ public class OrderService {
         List<OrderItemRequest> mergedItems = mergeItems(request.items());
         boolean idempotentLocked = acquireIdempotentLock(idempotencyKey);
         try {
+            // 预算从锁之后起算：等锁的时间不该算进"我还能不能在网关超时前答完"
+            long deadline = createBudget.start();
             String orderNo = OrderNoGenerator.next();
 
             List<OrderItemEntity> items = new ArrayList<>(mergedItems.size());
@@ -111,6 +121,7 @@ public class OrderService {
             BigDecimal totalAmount = BigDecimal.ZERO;
 
             for (OrderItemRequest itemRequest : mergedItems) {
+                createBudget.check(deadline, "查询商品 " + itemRequest.productId());
                 ProductDTO product =
                         unwrap(productClient.getProduct(itemRequest.productId()), ErrorCode.PRODUCT_NOT_FOUND);
                 if (product == null) {
@@ -132,11 +143,13 @@ public class OrderService {
             }
 
             InventoryDeductRequest deductRequest = new InventoryDeductRequest(orderNo, inventoryItems);
+            createBudget.check(deadline, "扣减库存");
             unwrap(inventoryClient.deduct(deductRequest), ErrorCode.INVENTORY_NOT_ENOUGH);
 
             try {
                 OrderEntity order = persistService.save(orderNo, userId, totalAmount, request.remark(), items);
 
+                createBudget.check(deadline, "创建支付单");
                 PaymentCreateResponse payment = unwrap(
                         paymentClient.create(new PaymentCreateRequest(orderNo, totalAmount, userId)),
                         ErrorCode.SERVICE_UNAVAILABLE);
@@ -290,12 +303,10 @@ public class OrderService {
                         item.getProductId(), item.getProductName(), item.getQuantity(), item.getPrice()))
                 .toList();
         OrderCreatedPayload payload = new OrderCreatedPayload(orderNo, userId, totalAmount, payloads);
-        try {
-            eventPublisher.publish(KafkaTopics.ORDER_CREATED, EventEnvelope.of("ORDER_CREATED", orderNo, payload));
-        } catch (RuntimeException ex) {
-            // 消息发送失败不影响下单主流程，由订单状态对账任务兜底
-            log.error("订单创建事件发送失败 orderNo={}", orderNo, ex);
-        }
+        EventEnvelope envelope = EventEnvelope.of("ORDER_CREATED", orderNo, payload);
+        // 必须异步：KafkaTemplate.send 在拿不到元数据时会按 max.block.ms 阻塞调用线程，
+        // 调大这个值原本是为了"别丢消息"，结果会把下单请求拖过网关超时（详见 OrderEventDispatcher）
+        eventDispatcher.dispatch(() -> eventPublisher.publish(KafkaTopics.ORDER_CREATED, envelope));
     }
 
     /**

@@ -16,6 +16,8 @@ import com.yichen.common.core.exception.BizException;
 import com.yichen.common.mq.publisher.DomainEventPublisher;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.mapper.OrderMapper;
+import com.yichen.order.support.OrderCreateBudget;
+import com.yichen.order.support.OrderEventDispatcher;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -32,6 +34,8 @@ class OrderServiceStockReleaseTest {
     private final RefundClient refundClient = mock(RefundClient.class);
     private final DomainEventPublisher eventPublisher = mock(DomainEventPublisher.class);
     private final RedisCacheHelper cacheHelper = mock(RedisCacheHelper.class);
+    private final OrderCreateBudget createBudget = mock(OrderCreateBudget.class);
+    private final OrderEventDispatcher eventDispatcher = mock(OrderEventDispatcher.class);
     private final OrderService orderService = new OrderService(
             orderMapper,
             persistService,
@@ -41,7 +45,9 @@ class OrderServiceStockReleaseTest {
             paymentClient,
             refundClient,
             eventPublisher,
-            cacheHelper);
+            cacheHelper,
+            createBudget,
+            eventDispatcher);
 
     private OrderEntity order(String status, int stockReleased, int attempts) {
         OrderEntity order = new OrderEntity();

@@ -105,6 +105,11 @@ yichen:
   # 订单超时关单：待支付超过 timeout-minutes 分钟自动关闭并回补库存
   order:
     timeout-minutes: ${ORDER_TIMEOUT_MINUTES:15}
+    # 单笔下单的响应预算。网关 response-timeout 是 15s，这里留 5s 余量：
+    # 超出预算就在扣库存/建支付单之前主动 503，而不是让网关先 504——
+    # 504 之后 order 还在跑，会造成"用户看到失败、单其实成了"。
+    # 从 Nacos 热读，改完立即生效（不用重启）。
+    create-budget: ${ORDER_CREATE_BUDGET:10s}
     timeout-close:
       enabled: true
       initial-delay: 45s
