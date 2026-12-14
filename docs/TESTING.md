@@ -2777,3 +2777,36 @@ G 项有一段防呆：每次失败都会累加 `release_attempts`，而 `attemp
   `skipped=1` 但照样 `markStockReleased`），到 F 时已经扫不到它，F 假红。
 - 负向要两处一起改：只改数量、不改降级，只有 D 红；只改降级、不改数量，只有 F 红。
 - `finally` 里 `return` 会吞掉异常并触发 `SyntaxWarning`，把 `return` 挪到 `try/finally` 之后。
+
+## 明细缺失的单不会被当成已回补（scripts/verify-stock-release-missing-items.py）
+
+第三种"假装成功"，比前两种更彻底：不是数量补错、也不是降级放行，而是**根本没有可补的东西**，
+却把自己的账做成已完成。
+
+造数很直接：往 `t_order` 插一笔 `OD-MI-1 / CANCELLED / stock_released=0 / release_attempts=0`，
+不插 `t_order_item`。
+
+6 项断言：
+
+- A 造数正确且明细数为 0；
+- B 跑一轮回补：`failed=1`、`stock_released=0`、`attempts=1`；
+- C 再跑 4 轮：`attempts=5`，仍未标记回补；
+- D 出现在毒单清单（`GET /internal/orders/stock-release/stuck?maxAttempts=5`）；
+- E `reopen` 后 `attempts` 归零，再跑一轮又失败（`attempts=1`、`released=0`）；
+- F 清理。
+
+B 项是核心：旧实现这里返回 `released=1`，因为明细为空时直接 `markStockReleased`。
+C 项证明"失败"不是一脚踩空——它会按正常节奏累积，最后进入人工可查的清单；
+如果只改 B 不改累积逻辑（比如返回 false 但不计数），C 会停在 `attempts=1` 永远进不了清单。
+
+E 项专门验证重开不会绕过这条判断：`reopen` 只把 `attempts` 归零（第六十八轮），
+缺明细这件事没变，所以下一轮仍然失败。这和退款侧"重开只对 FAILED 有效"是同一个纪律：
+重开是给"能救但被拦下的单"用的，不是给"根本没法处理"的单开绿灯。
+
+负向验证：改回 `markStockReleased + return true`，B/C/D/E 一起红（2/6）——
+订单直接变成已回补、清单里消失、reopen 被 409 拒。四项同时红说明这条链路的判断都压在同一个点上，
+不存在"改回去还能靠别的断言兜住"。
+
+踩坑：本地连续跑三个脚本（missing → reopen → quantity）时，前两个偶发 6/8。原因是
+`docker compose up -d --force-recreate` 之后立刻跑，order 刚通过健康检查、Nacos 实例列表还没拉全，
+第一次 Feign 调用失败。单独重跑即 8/8——是本地时序问题，CI 里步骤之间天然有间隔，不受影响。

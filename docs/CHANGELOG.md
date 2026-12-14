@@ -3,6 +3,38 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-14（第七十轮）：明细缺失不能算"已回补"
+
+第六十九轮把两处"假装成功"堵掉了，还剩第三处：`OrderStockReleaseService.release` 碰到订单明细为空，
+只打一条 error 就把 `stock_released` 置 1，注释写的是"回补无从下手，标记已处理避免无限重试"。
+
+问题不在"避免无限重试"这个动机，而在"标记已处理"这个动作：这笔单从此既不在待回补清单里
+（`stock_released=0` 才是候选条件），也不会进毒单清单（`attempts` 一直是 0），
+库存少还了却没有任何地方能看到。**无从下手不等于处理完成。**
+
+改动只有一处：明细为空时改成 `increaseReleaseAttempts(orderNo)` 并返回 false，
+让它按正常重试节奏累积到 `MAX_RELEASE_ATTEMPTS=5`，然后进毒单清单等人工。
+定时任务的 `failed` 计数也会把它算进去，日志里能一眼看到"扫描 1、失败 1"。
+
+不改成"抛异常"的原因：明细缺失是稳定状态，不是瞬时故障。抛异常会让这一轮循环提前中断；
+记失败次数则和别的回补失败走同一条路，语义统一。
+
+单测 `OrderStockReleaseServiceTest` 第三个用例从 `should_mark_released_when_items_missing` 改成
+`should_count_attempt_when_items_missing`：断言返回 false、`increaseReleaseAttempts` 被调用、
+`markStockReleased` 从未被调用。数量不变（总 234）。
+
+新脚本 `scripts/verify-stock-release-missing-items.py`（6 项，进 CI 第 36 步）：
+
+- A 造单 `OD-MI-1`（CANCELLED / released=0 / attempts=0），故意不造 `t_order_item`；
+- B 跑一轮回补：`failed=1`、`stock_released` 仍是 0、`attempts=1`；
+- C 再跑 4 轮：`attempts=5`，仍在待回补状态；
+- D 出现在 `GET /internal/orders/stock-release/stuck?maxAttempts=5`；
+- E reopen 后 `attempts=0`，再跑一轮仍失败（`attempts=1`、`released=0`）——重开不能把"缺明细"变成"已回补"；
+- F 清理。
+
+负向验证：把这段改回 `markStockReleased + return true`，B/C/D/E 全红（2/6）：
+订单直接变成 `stock_released=1`，清单里找不到它，reopen 也被 409 拒掉。
+
 ## 2026-12-13（第六十九轮）：库存回补不许"假装成功"
 
 第六十五到六十八轮一直在补"毒单能不能被看见、能不能被重开"，但回补本身有两处会**静默成功**，
