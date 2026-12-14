@@ -3,6 +3,38 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-14（第七十三轮）：暂停之后忘了恢复，没人知道主动查单停了
+
+第七十二轮把"暂停定时查单"做成了一条手工命令（验证脚本独占游标、排查时临时停手）。少了一半：
+**暂停了没人知道，忘了恢复也没人知道**。主动查单停摆不像报错那么显眼——不抛异常、不打 ERROR，
+只是不再有人把"渠道回调丢了"的单补回来，订单一直停在 `PENDING_PAYMENT`，直到超时关单。
+
+这轮把门闩状态变成指标 + 一条告警：
+
+- payment：`yichen_payment_query_job_paused`（0/1）与 `yichen_payment_query_job_skipped_rounds`
+  （累计被挡掉的轮次）。都在 `metrics/QueryJobGateMetrics.java`。
+- 和上一轮积压指标的区别：**这两个值本来就在内存里**，Gauge 直接读 `QueryJobGate` 的原子变量，
+  不需要 `@Scheduled` 刷新，也不碰数据库。上一轮要定时刷新是因为得 COUNT 表。
+- 规则（`rules.yml` 新增 `yichen-query-job-gate` 组）：`YichenQueryJobPaused`，
+  `max by (application) (yichen_payment_query_job_paused) > 0`，`for: 10m`。
+  10 分钟的依据：一次验证脚本暂停几十秒到两三分钟，10 分钟足够区分"正在跑验证"和"忘了"。
+- `rules_test.yml` 第 10 组：1 持续 9 分钟不触发、12 分钟触发（`for` 真的在等）。
+
+`skipped_rounds` 没配告警：它只在暂停期间涨，属于排查用的旁证（"暂停生效了没有"），
+配规则会和 `paused` 重复报一次。
+
+**验证**（`scripts/verify-query-job-gate-metrics.py`，7 项）：
+
+- A 开跑前没被别人暂停着 → B pause 后 actuator `paused=1`、`skipped_rounds` 可读
+  → C Prometheus 通过抓取拿到 1 → D 规则 `health=ok` → E **此刻不告警**（`for: 10m` 在等，
+  只认 `state=firing`，`/api/v1/alerts` 里的 pending 不算）→ F resume 后 actuator 与 Prometheus 都回到 0
+  → G 收尾时门闩是恢复状态（别把服务留在暂停里）。
+- 实测 `7/7`。
+- 负向两处：
+  - Gauge 改成恒 0（`g -> 0d`）重建 → `5/7`，B、C 红（指标不再反映暂停）；
+  - 规则 `for: 10m` 改 `1s` → promtool 在 `eval_time: 9m` 处报 `FAILED`（该不报的时候报了）。
+- 回归：`mvn verify` 244 个单测全绿（payment 100 → 102）。
+
 ## 2026-12-14（第七十二轮）：查单脚本在 CI 上随机红——不是脚本的错，是定时任务在抢游标
 
 第七十一轮的 CI 红了：第 39 步"主动查单的公平性（`scripts/verify-query-fairness.py`）"失败，

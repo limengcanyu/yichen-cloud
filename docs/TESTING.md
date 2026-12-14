@@ -2910,3 +2910,42 @@ curl -s -X POST -H 'X-Internal-Key: yichen-internal-dev-key' \
 - F 项最坏要等两分钟（定时间隔 60 秒 + 一轮最多 20 秒 + 相位），CI 步骤给了 `timeout-minutes: 6`。
 - 脚本失败时打印 `::error::`：CI 的 `/logs` 匿名 403，`check-runs/{id}/annotations` 是唯一能读到的
   失败细节（只有一句 "exit code 1" 时什么都判断不了）。
+
+## 暂停能被看见：门闩指标与"忘恢复"告警（`scripts/verify-query-job-gate-metrics.py`，7 项）
+
+主动查单的暂停是手工动作（`POST /internal/payments/query/job/pause`）。停摆是静默的：
+不报错、不打 ERROR，只是没人再补查"渠道回调丢了"的单，订单停在 `PENDING_PAYMENT` 等超时关单。
+所以 `paused` 要有指标、要有规则。
+
+| 指标 | 类型 | 来源 | 说明 |
+| --- | --- | --- | --- |
+| `yichen_payment_query_job_paused` | Gauge 0/1 | `QueryJobGate.isPaused()` | 暂停中为 1 |
+| `yichen_payment_query_job_skipped_rounds` | Gauge（累计） | `QueryJobGate.skippedRounds()` | 只在"该跑却没跑"时涨 |
+
+两个 Gauge 都**直读内存**，没有 `@Scheduled` 刷新——值本来就在原子变量里。上一轮的积压指标要
+定时刷新，是因为那得 COUNT 表；这里别照抄。
+
+规则：`YichenQueryJobPaused`，`max by (application) (yichen_payment_query_job_paused) > 0`，`for: 10m`。
+10 分钟是"一次验证脚本暂停几十秒到两三分钟"和"忘了恢复"的分界线。
+
+### 七项与红了的含义
+
+| 项 | 断言 | 红了的含义 |
+| --- | --- | --- |
+| A | 开跑前 `paused=false` | 别人把服务留在暂停里；脚本会先 resume 再继续 |
+| B | pause 后 actuator `paused=1`，`skipped_rounds` 可读 | Gauge 没注册、或读错了字段 |
+| C | Prometheus `max by (application)` 为 1 | 抓取链路断了 / 指标名对不上 |
+| D | 规则 `health=ok` | 规则文件解析失败（表达式写错、label 名错） |
+| E | 此刻没有 `firing` 的 `YichenQueryJobPaused` | `for` 没生效，一暂停就报——这种告警会被当噪音关掉 |
+| F | resume 后 actuator 与 Prometheus 都回 0 | 指标只涨不落，恢复后看板还显示暂停中 |
+| G | 收尾 `paused=false` | 脚本失败了没恢复，服务被留在暂停里 |
+
+### 踩坑记录
+
+- `/api/v1/alerts` **同时返回 pending 和 firing**。只按 `alertname` 过滤会把 pending 当成"已经告警"，
+  E 项必红。要判 `state == "firing"`。
+- 内部接口 `GET /internal/payments/query/job` 也要带 `X-Internal-Key`，不带是 401——脚本里
+  普通 `get()` 没带 header，第一次跑就是这么挂的（A、G 两项红，B 以后根本没跑）。
+- 指标恢复后要等一个抓取周期（`scrape_interval` 15s）才在 Prometheus 里回落，F 项用轮询而不是睡固定秒数。
+- 负向验证改 Gauge 要重建镜像（约 2~3 分钟），比 promtool 那种 1 秒的负向贵得多；两处都做，
+  是因为 promtool 只证明规则表达式对，证明不了"指标真的在变"。
