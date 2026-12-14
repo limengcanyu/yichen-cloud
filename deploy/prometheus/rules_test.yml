@@ -180,3 +180,21 @@ tests:
             exp_annotations:
               summary: "payment-service 的主动查单定时任务被暂停"
               description: "已暂停超过 10 分钟，渠道回调丢失的单不会有人补查。恢复：POST /internal/payments/query/job/resume"
+
+  # ---------- 11. 主动查单暂停超过 1 小时（升级为 critical） ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_payment_query_job_pause_seconds{application="payment-service",job="yichen-services",env="local"}'
+        # 第 5 分钟起涨到 3700，一直持续
+        values: '0 0 0 0 3700 3700 3700 3700 3700 3700 3700 3700 3700'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: YichenQueryJobPausedLong
+        # 3700 秒在 5m 出现，for: 1m，7m 之后就该报
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              application: payment-service
+            exp_annotations:
+              summary: "payment-service 的主动查单已暂停 3700 秒"
+              description: "暂停超过 1 小时，这一小时里渠道回调丢失的单全部没人补。恢复：POST /internal/payments/query/job/resume"

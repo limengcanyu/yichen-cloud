@@ -29,6 +29,15 @@ public class QueryJobGate {
 
     private final AtomicLong skippedRounds = new AtomicLong();
 
+    /** 本次暂停的起点（epoch millis），-1 表示没在暂停 */
+    private final AtomicLong pauseStartedAt = new AtomicLong(-1L);
+
+    /** 最近一次完整暂停的时长（秒），给复盘用："那次忘了恢复，停了 38 分钟" */
+    private final AtomicLong lastPauseSeconds = new AtomicLong();
+
+    /** 累计暂停次数 */
+    private final AtomicLong pauseCount = new AtomicLong();
+
     /**
      * 定时任务每轮进来先过这道门。
      *
@@ -58,7 +67,12 @@ public class QueryJobGate {
      * @return true 表示已经静止（暂停生效且没有轮次在跑）；false 表示等超时，可能还有一轮在跑
      */
     public boolean pause() {
-        paused.set(true);
+        // 已经在暂停里就别重置起点：脚本重跑、运维手滑点两下，都不该把"已经停了多久"清零，
+        // 也不该让暂停次数 +1
+        if (!paused.getAndSet(true)) {
+            pauseCount.incrementAndGet();
+            pauseStartedAt.set(System.currentTimeMillis());
+        }
         long deadline = System.currentTimeMillis() + WAIT_RUNNING_MILLIS;
         while (running.get() && System.currentTimeMillis() < deadline) {
             try {
@@ -72,7 +86,12 @@ public class QueryJobGate {
     }
 
     public void resume() {
-        paused.set(false);
+        if (paused.getAndSet(false)) {
+            long started = pauseStartedAt.getAndSet(-1L);
+            if (started > 0) {
+                lastPauseSeconds.set(Math.max(0L, (System.currentTimeMillis() - started) / 1000L));
+            }
+        }
     }
 
     public boolean isPaused() {
@@ -86,5 +105,27 @@ public class QueryJobGate {
     /** 累计被门闩挡住的定时轮次数，给验证脚本判断"暂停真的拦到东西了" */
     public long skippedRounds() {
         return skippedRounds.get();
+    }
+
+    /**
+     * 当前这次暂停已经持续了多少秒；没在暂停就是 0。
+     *
+     * <p>用 Gauge 直读它，看板上就是"已经停了 N 秒"，比只有一个 0/1 的 paused 更有信息量，
+     * 告警也能按"停了多久"分级。
+     */
+    public long pausedSeconds() {
+        long started = pauseStartedAt.get();
+        if (!paused.get() || started <= 0) {
+            return 0L;
+        }
+        return Math.max(0L, (System.currentTimeMillis() - started) / 1000L);
+    }
+
+    public long lastPauseSeconds() {
+        return lastPauseSeconds.get();
+    }
+
+    public long pauseCount() {
+        return pauseCount.get();
     }
 }

@@ -79,4 +79,42 @@ class QueryJobGateTest {
         gate.leave();
         assertThat(gate.tryEnter()).isTrue();
     }
+
+    @Test
+    void should_measure_how_long_the_pause_lasted() throws Exception {
+        QueryJobGate gate = new QueryJobGate();
+        assertThat(gate.pausedSeconds()).isZero();
+
+        gate.pause();
+        Thread.sleep(1_100L);
+
+        // 暂停中秒数在涨：看板上就是"已经停了 N 秒"
+        assertThat(gate.pausedSeconds()).isGreaterThanOrEqualTo(1L);
+        assertThat(gate.pauseCount()).isEqualTo(1L);
+
+        gate.resume();
+
+        // 恢复后当前值归零，但"上次停了多久"要留下——复盘要这个数
+        assertThat(gate.pausedSeconds()).isZero();
+        assertThat(gate.lastPauseSeconds()).isGreaterThanOrEqualTo(1L);
+        assertThat(gate.pauseCount()).isEqualTo(1L);
+    }
+
+    @Test
+    void should_not_restart_timer_when_paused_twice() throws Exception {
+        QueryJobGate gate = new QueryJobGate();
+        gate.pause();
+        Thread.sleep(1_100L);
+        long afterFirst = gate.pausedSeconds();
+
+        // 脚本重跑、运维手滑点两下：不能把"已经停了多久"清零，也不能多算一次
+        gate.pause();
+
+        assertThat(gate.pausedSeconds()).isGreaterThanOrEqualTo(afterFirst);
+        assertThat(gate.pauseCount()).isEqualTo(1L);
+
+        gate.resume();
+        assertThat(gate.pauseCount()).isEqualTo(1L);
+        assertThat(gate.lastPauseSeconds()).isGreaterThanOrEqualTo(1L);
+    }
 }

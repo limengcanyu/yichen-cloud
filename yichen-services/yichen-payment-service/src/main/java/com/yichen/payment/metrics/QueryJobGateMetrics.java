@@ -25,5 +25,15 @@ public class QueryJobGateMetrics {
         Gauge.builder("yichen_payment_query_job_skipped_rounds", gate, QueryJobGate::skippedRounds)
                 .description("累计被门闩挡掉的定时查单轮次")
                 .register(registry);
+        // 暂停中的秒数（没暂停是 0）：看板上直接是"已经停了 N 秒"，告警按它分级
+        Gauge.builder("yichen_payment_query_job_pause_seconds", gate, QueryJobGate::pausedSeconds)
+                .description("本次暂停已持续的秒数（未暂停为 0）")
+                .register(registry);
+        Gauge.builder("yichen_payment_query_job_last_pause_seconds", gate, QueryJobGate::lastPauseSeconds)
+                .description("最近一次完整暂停的时长（秒），复盘用")
+                .register(registry);
+        Gauge.builder("yichen_payment_query_job_pause_count", gate, QueryJobGate::pauseCount)
+                .description("累计暂停次数")
+                .register(registry);
     }
 }

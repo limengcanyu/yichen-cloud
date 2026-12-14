@@ -63,4 +63,38 @@ class QueryJobGateMetricsTest {
                         .value())
                 .isEqualTo(1d);
     }
+
+    @Test
+    void should_expose_pause_duration_and_count() {
+        QueryJobGate gate = new QueryJobGate();
+        SimpleMeterRegistry registry = new SimpleMeterRegistry();
+
+        new QueryJobGateMetrics(gate, registry);
+
+        assertThat(registry.get("yichen_payment_query_job_pause_seconds")
+                        .gauge()
+                        .value())
+                .isEqualTo(0d);
+        assertThat(registry.get("yichen_payment_query_job_pause_count").gauge().value())
+                .isEqualTo(0d);
+        assertThat(registry.get("yichen_payment_query_job_last_pause_seconds")
+                        .gauge()
+                        .value())
+                .isEqualTo(0d);
+
+        gate.pause();
+
+        // 刚暂停，秒数还是 0，但次数已经是 1
+        assertThat(registry.get("yichen_payment_query_job_pause_count").gauge().value())
+                .isEqualTo(1d);
+
+        gate.resume();
+
+        assertThat(registry.get("yichen_payment_query_job_pause_seconds")
+                        .gauge()
+                        .value())
+                .isEqualTo(0d);
+        assertThat(registry.get("yichen_payment_query_job_pause_count").gauge().value())
+                .isEqualTo(1d);
+    }
 }

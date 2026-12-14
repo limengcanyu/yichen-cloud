@@ -100,3 +100,13 @@ groups:
         annotations:
           summary: "{{ $labels.application }} 的主动查单定时任务被暂停"
           description: "已暂停超过 10 分钟，渠道回调丢失的单不会有人补查。恢复：POST /internal/payments/query/job/resume"
+
+      # 10 分钟是 warning，1 小时升级：这时候大概率不是"正在跑验证"，是忘了，或者人已经下班了
+      - alert: YichenQueryJobPausedLong
+        expr: max by (application) (yichen_payment_query_job_pause_seconds) > 3600
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.application }} 的主动查单已暂停 {{ $value }} 秒"
+          description: "暂停超过 1 小时，这一小时里渠道回调丢失的单全部没人补。恢复：POST /internal/payments/query/job/resume"
