@@ -46,12 +46,14 @@ class OrderStockReleaseServiceTest {
     }
 
     @Test
-    void should_mark_released_when_items_missing() {
+    void should_count_attempt_when_items_missing() {
+        // 明细缺失属于"无从下手"，不能算"已回补"：否则这笔单直接消失在待回补清单里
         when(persistService.itemsOf("OD3")).thenReturn(List.of());
 
-        assertThat(service.release("OD3")).isTrue();
+        assertThat(service.release("OD3")).isFalse();
         verify(inventoryClient, never()).rollback(any(InventoryDeductRequest.class));
-        verify(persistService).markStockReleased("OD3");
+        verify(persistService).increaseReleaseAttempts("OD3");
+        verify(persistService, never()).markStockReleased(anyString());
     }
 
     private OrderItemEntity item(Long productId, int quantity) {

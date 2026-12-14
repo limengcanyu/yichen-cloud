@@ -32,10 +32,12 @@ public class OrderStockReleaseService {
     public boolean release(String orderNo) {
         List<OrderItemEntity> items = persistService.itemsOf(orderNo);
         if (items.isEmpty()) {
-            // 订单明细缺失属于数据异常，回补无从下手，标记已处理避免无限重试
-            log.error("订单明细缺失，跳过库存回补 orderNo={}", orderNo);
-            persistService.markStockReleased(orderNo);
-            return true;
+            // 明细缺失确实无从下手，但"无从下手"不等于"处理完成"：原来直接标记已回补，这笔单
+            // 从此既不在待回补清单里，也没人知道库存少还了。改成记失败次数，让它按正常重试节奏
+            // 累积到阈值、进毒单清单，至少"有单没能自动回补"这件事是可见的。
+            persistService.increaseReleaseAttempts(orderNo);
+            log.error("订单明细缺失，无法回补，已累计重试次数 orderNo={}", orderNo);
+            return false;
         }
         List<InventoryItemRequest> requests = items.stream()
                 .map(item -> new InventoryItemRequest(item.getProductId(), item.getQuantity()))
