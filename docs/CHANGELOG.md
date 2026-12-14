@@ -3,6 +3,45 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-14（第七十二轮）：查单脚本在 CI 上随机红——不是脚本的错，是定时任务在抢游标
+
+第七十一轮的 CI 红了：第 39 步"主动查单的公平性（`scripts/verify-query-fairness.py`）"失败，
+第 40 步起全部 skipped。这一步本轮没动过，前一版 CI 是绿的，本地也一直绿——典型的偶发。
+
+**定位**：`verify-query-fairness.py` 要证明"预算掐断时，被跳过的是最新的单，最老的 20 笔一定会轮到"，
+它靠的是 Redis 里那个跨轮共享的游标 `yichen:payment:query:cursor`，连跑三轮手工轮次。
+而 payment 里还有一个 60 秒一轮的 `PaymentQueryJob`，用的是**同一个**游标。它插进来的那一轮同样
+按正序推进游标，于是会出现：脚本清完游标造好数，定时任务先跑了一轮，把它推到 n=20，
+脚本的三轮从 21 开头——"最老的 20 笔必须被查到"直接红。
+
+脚本里已经加过两轮补丁（开跑前清游标、把"重叠几笔"改成"是否推进"），都只是降低概率：
+清游标的时机和定时任务的相位无关，本地连跑两次就复现出"相邻重复 9 笔"（正常是 0 笔）。
+
+**修法**：给定时查单加一个门闩 `QueryJobGate`，让脚本能确定性地独占游标。
+
+- `job/QueryJobGate.java`（新增）：`paused` + `running` 两个 `AtomicBoolean` + `skippedRounds` 计数。
+  `tryEnter()` 用 CAS 拿"一轮在跑"的位，拿不到就跳过这一轮（**不排队**——排队会让 fixedDelay 越积越多）；
+  拿到之后再看一次 `paused`，与 `pause()` 交错时以暂停为准，宁可少跑一轮也不要在暂停期间偷偷推游标。
+  `pause()` 置位后**等正在跑的那一轮走完**（上限 40 秒，一轮被预算掐断在 20 秒内），放它跑完的话它还会推一次游标。
+- `job/PaymentQueryJob.java`：`queryWaitingPayments()` 首行进 `gate.tryEnter()`，末尾 `finally gate.leave()`；
+  跳过时打一行信息日志带累计跳过数。手工接口 `/query/run` 走的是 runner，不经过门闩，运维仍然能随时手工跑。
+- `controller/InternalPaymentController.java`：新增 `POST /internal/payments/query/job/pause`、
+  `POST /internal/payments/query/job/resume`、`GET /internal/payments/query/job`，返回
+  `dto/QueryJobState(paused, running, skippedRounds)`。
+- `scripts/verify-query-fairness.py`：从 4 项扩到 7 项。开跑先 pause（断言 `paused=true running=false`），
+  跑完在 `finally` 里 resume（resume 失败会打印补救命令，不静默）；新增 F 项**等定时任务真的撞上门闩**
+  （`skippedRounds` 增长 ≥ 1，最多等 150 秒）——只断言接口返回 200 是测不到门闩的；
+  清理也算一项。失败时额外打印 `::error::` 行，CI 的日志匿名拉不到，annotation 是唯一能读到的失败细节。
+- `.github/workflows/build.yml`：该步骤加 `timeout-minutes: 6`（F 项最坏要等两分钟）。
+
+**验证**：
+- 正向：`7 通过 / 0 失败`，相邻重复 **0 笔**（改之前本地两次分别是 9 笔和 0 笔）。
+  门闩一次就拦到：`F 暂停期间定时轮次被门闩挡住 — 等了 0s，被挡 1 轮`。
+- 负向：把 `queryWaitingPayments()` 的门闩判断改成 `if (gate.isPaused() && false)`（永远放行）重建后重跑 →
+  `6 通过 / 1 失败`，红的是 F（等了 150 秒被挡 0 轮）；同一轮里 E 的相邻重复从 0 涨到 **10 笔**，
+  正是 CI 上那种插队形态。
+- 回归：`verify-query-budget.py` 仍 `6 通过 / 0 失败`；`mvn verify` 242 个单测全绿（payment 94 → 100）。
+
 ## 2026-12-14（第七十一轮）：积压从"能查"变成"会喊人"
 
 前六轮把库存回补和退款两条线做成了：可列清单、可重开、不假装成功。但它们的共同前提是**有人主动去查**。

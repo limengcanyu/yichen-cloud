@@ -2856,3 +2856,57 @@ E 项查的是 `health` 而不是"规则在不在"：规则文件写错（指标
   本地验证要 `docker exec $PROM kill -HUP 1`；CI 是全栈新起，直接加载新文件。
 - 规则里用 `max by (application)` 而不是裸指标：自定义 Gauge 带 `application/job/instance/env`，
   裸表达式会在每个实例上各报一条，`exp_labels` 也难写。
+
+## 主动查单的公平性：脚本怎么独占游标（`scripts/verify-query-fairness.py`，7 项）
+
+**这项验证的前提是"游标只由本轮推进"**。`yichen:payment:query:cursor` 是跨轮共享的，
+payment 里 60 秒一轮的 `PaymentQueryJob` 也用同一个游标。脚本清完游标造好 100 笔单之后，
+只要定时任务插一轮，老的那批就被它扫掉了，脚本三轮从中间开始——"最老的 20 笔必须被查到"随机红。
+本地连跑两次就能看到"相邻重复 9 笔"（正常是 0 笔），CI 上则表现为整步失败。
+
+### 门闩
+
+```bash
+# 暂停（内部等正在跑的那一轮收尾，最多 40 秒）
+curl -s -X POST -H 'X-Internal-Key: yichen-internal-dev-key' \
+  http://127.0.0.1:8205/internal/payments/query/job/pause
+# {"code":200,"data":{"paused":true,"running":false,"skippedRounds":0}}
+# 恢复
+curl -s -X POST -H 'X-Internal-Key: yichen-internal-dev-key' \
+  http://127.0.0.1:8205/internal/payments/query/job/resume
+```
+
+- `paused=true running=false` 才是真的静止；`running=true` 说明等超时了，还有一轮在跑。
+- 门闩只挡定时任务，手工 `POST /internal/payments/query/run` 不受影响——运维要跑还是能跑。
+- `skippedRounds` 是累计被挡住的轮次数，脚本靠它在 F 项证明"暂停真的拦到东西了"，
+  而不是只看接口有没有返回 200。
+
+### 七项
+
+| 项 | 断言 | 红了的含义 |
+| --- | --- | --- |
+| A | `paused=true running=false` | 暂停没生效 / 等超时，后面三项不成立 |
+| B | 造 100 笔（`PAY-QF-1..100`），时间从 25 分钟前铺到 3.5 分钟前 | 造数失败 |
+| C | 三轮都跑完，且三轮内部都是"被预算掐断" | 渠道没调慢，或预算开关没生效 |
+| D | 最老的 20 笔全部被覆盖 | 按 create_time 倒序（最新优先）实现，最老的单永远轮不到 |
+| E | 每轮最老 n 比上一轮至少推进 5 | 正序但不带游标：每轮都从同一批开头 |
+| F | 暂停期间 `skippedRounds` 至少 +1 | 门闩没拦住定时任务（负向验证就改这里） |
+| G | 清理（清掉 100 笔，表里无残留） | 造数没清干净，会污染下一次 |
+
+### 负向验证
+
+把 `PaymentQueryJob.queryWaitingPayments()` 的第一行改成 `if (gate.isPaused() && false) {`（永远放行）：
+重建 payment 后重跑 → `6 通过 / 1 失败`，红的是 F（等 150 秒被挡 0 轮）。同一次运行里 E 会显示
+相邻重复 10 笔，把"定时任务插队"这件事直接摆在数字上。
+
+### 踩坑记录
+
+- 只是"清游标"不够：清完到第 1 轮开始之间有几十毫秒到几秒的空隙，定时任务正好落在里面就是红。
+  必须让定时任务在这段时间里进不来。
+- `pause()` 不能只置标志位：正在跑的那一轮用它已经拿到的游标，跑完还会写一次。要等 `running` 落回 false。
+- `tryEnter()` 与 `pause()` 交错时以 `paused` 为准。反过来会出现"暂停已返回，但还有一轮在推进游标"。
+- `fixedDelay` 的任务不要排队：`tryEnter()` 拿不到位就直接跳过。排队在慢渠道下会越积越多，
+  积到后面全是过期轮次。
+- F 项最坏要等两分钟（定时间隔 60 秒 + 一轮最多 20 秒 + 相位），CI 步骤给了 `timeout-minutes: 6`。
+- 脚本失败时打印 `::error::`：CI 的 `/logs` 匿名 403，`check-runs/{id}/annotations` 是唯一能读到的
+  失败细节（只有一句 "exit code 1" 时什么都判断不了）。
