@@ -332,6 +332,8 @@ jobs:
       # Redis 停掉时：查询必须降级查库（200），下单必须 fail-closed（503）。
       # 放在最后，因为它是唯一会主动停基础设施的用例。
       - name: Redis 挂掉降级（查询退化为查库 · 下单 503 不重复扣款）
+        # 最坏链路：等 Redis 真停 60s + B/C 各 45s + D 30s + E 45s + F 40s，给到 6 分钟
+        timeout-minutes: 6
         run: python3 scripts/verify-redis-down.py
 
       - name: 失败时导出容器日志
