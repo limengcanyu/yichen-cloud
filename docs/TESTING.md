@@ -3286,4 +3286,3 @@ select order_no, type, quantity from t_inventory_log where order_no in (本次�
 
 最后一样是"钉自己那份"：offset 只能证明**至少一条**发出去了，要证明"一条不丢"，
 得按这 5 个订单号去查 outbox 的 `status`，要求 `{'SENT': 5}`。
-
