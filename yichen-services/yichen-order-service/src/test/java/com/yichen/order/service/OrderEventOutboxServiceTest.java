@@ -2,6 +2,7 @@ package com.yichen.order.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -16,6 +17,7 @@ import com.yichen.order.entity.OrderEventOutboxEntity;
 import com.yichen.order.mapper.OrderEventOutboxMapper;
 import java.time.LocalDateTime;
 import java.util.List;
+import org.apache.ibatis.annotations.Delete;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -108,6 +110,33 @@ class OrderEventOutboxServiceTest {
         assertThat(set).contains("status=", "attempts=", "next_retry_time=");
         // limit 要用固定数字，不能把用户传的数量原样拼进 SQL
         assertThat(where).containsIgnoringCase("limit 50");
+    }
+
+    @Test
+    void should_delete_only_sent_rows_before_cutoff() {
+        LocalDateTime cutoff = LocalDateTime.now().minusDays(7);
+        when(mapper.purgeSentBefore(any(), anyInt())).thenReturn(37);
+
+        int deleted = service.deleteSentBefore(cutoff, 1000);
+
+        verify(mapper).purgeSentBefore(cutoff, 1000);
+        assertThat(deleted).isEqualTo(37);
+    }
+
+    @Test
+    void purge_sql_should_be_physical_delete_on_sent_only() throws Exception {
+        // 实体带 @TableLogic，BaseMapper#delete 会被改写成 UPDATE deleted = 1：行留在表里，表继续长。
+        // 清理的意义就是让表别无限增长，所以这里钉死"必须是 DELETE、必须只碰 SENT、必须带 limit"。
+        String[] sql = OrderEventOutboxMapper.class
+                .getMethod("purgeSentBefore", LocalDateTime.class, int.class)
+                .getAnnotation(Delete.class)
+                .value();
+        String sqlText = String.join("", sql);
+
+        assertThat(sqlText).startsWith("DELETE FROM");
+        assertThat(sqlText).doesNotContain("deleted");
+        assertThat(sqlText).contains("status = 'SENT'", "update_time < #{cutoff}");
+        assertThat(sqlText).containsIgnoringCase("limit #{limit}");
     }
 
     @Test
