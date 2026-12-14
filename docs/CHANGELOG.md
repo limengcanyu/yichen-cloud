@@ -3,6 +3,59 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-14（第七十七轮）：outbox 只涨不跌 —— 过期的已投递事件按保留期物理删除
+
+第七十六轮把事件改成"同事务写表 + 中继补投"之后，每下一单就多一行 `t_order_event_outbox`。
+PENDING 会自己变 SENT，SENT 却永远留着：一单一行，一年就是几百万行。表本身还查得动
+（`idx_due` 只碰 PENDING），但备份、迁移、DDL 都会跟着变慢。这轮补上清理。
+
+**改了什么**
+
+- `mapper/OrderEventOutboxMapper`：新增 `purgeSentBefore(cutoff, limit)`，`@Delete` 写死原生 SQL
+  `DELETE ... WHERE status='SENT' AND update_time < ? ORDER BY id LIMIT ?`；
+- `service/OrderEventOutboxService`：`deleteSentBefore(cutoff, limit)` 改走上面这个方法；
+- 新增 `job/OrderEventOutboxCleanupJob`：`BATCH_SIZE=1000`、单轮最多 5 批、时间预算 20 秒、
+  默认保留期 7 天、Counter `yichen_order_event_outbox_cleaned_total`；`cleanupNow(int)` 给接口用；
+- `controller/InternalOrderController`：`POST /internal/orders/events/cleanup?batches=5`，返回删掉的行数；
+- `resources/application.yml`：`yichen.order.outbox.retention`（默认 `7d`）、`cleanup-initial-delay: 90s`、
+  `cleanup-interval: 10m`；
+- 新增 `scripts/verify-outbox-retention.py`（8 项）与 CI 第 50 步（`timeout-minutes: 3`）；
+- 单测：`OrderEventOutboxCleanupJobTest` 7 个、`OrderEventOutboxServiceTest` +2 个。
+
+**踩到的三个坑**
+
+1. **`BaseMapper#delete` 不是删除**。实体基类带 `@TableLogic`，`mapper.delete(wrapper)` 被改写成
+   `UPDATE ... SET deleted = 1`：行还在表里，保留期一过只是"看不见"，表该长多长还长多长，
+   清理白做。所以换成原生 `DELETE`，并加了一条单测直接读注解里的 SQL 文本，钉住
+   "必须是 `DELETE FROM`、不含 `deleted`、只碰 SENT、带 limit"。
+2. **`environment.getProperty(name, Duration.class, 默认值)` 有环境前提**。单测里用
+   `MockEnvironment` 直接抛 `ConverterNotFoundException`：转换器是 Boot 的
+   `ApplicationConversionService` 注册的，普通 `Environment` 没有。一条"清理旧数据"的后台任务
+   不该依赖这个，改用 `DurationStyle.detectAndParse`（和 `OrderCreateBudget` 一致），
+   解析失败/零值/负值一律退回 7 天。
+3. **Prometheus 的标签是 `application`，不是 `app`**。查询串写错标签不会报错，只是安静地返回空结果——
+   脚本第一次跑 F 项红成 `0.0 → 0.0`，指标本身明明是 3。另外 Prometheus 是拉模型，清理完要等一次
+   抓取才看得到新样本，脚本加了个最多 40 秒的轮询。
+
+**验收（本地实跑）**
+
+造 7 行探针：3 条 8 天前 SENT、1 条 6 天前 SENT（边界内）、1 条新 SENT、1 条 8 天前 PENDING
+（`next_retry_time` 推到一年后，免得中继把它投出去）、1 条 8 天前 DEAD。
+
+- 连续两遍 **8/8 通过**，约 20 秒：3 条 8 天前的行**从表里消失**（不是打标记）、
+  6 天前 SENT 与新 SENT 都在、PENDING 仍是 `(PENDING, attempts=0)`、DEAD 还在、
+  接口返回 `removed=3`、`cleaned_total` 3 → 6 → 9、第二次调用返回 0、
+  `summary.sent` 与库里 `COUNT(*) WHERE status='SENT'` 一致（24 = 24）。
+- 负向：把脚本拷到 `/tmp`，在清理前先自己删掉那行 PENDING（模拟"清理误删未发出事件"），
+  C/D/G 三项立刻红，`PENDING 状态没被动过 — 期望 ('PENDING', 0)，实际 None`，退出码 1。
+
+**边界（写在前面，免得以后误判）**
+
+- 只删 SENT，PENDING / DEAD **永不动**：前者还没发出去，后者等人工重开，删掉就是真丢事件；
+- 定时任务 10 分钟一轮、启动 90 秒后开始；单轮最多 5000 行 / 20 秒，清不完留给下一轮；
+- 保留期看的是 `update_time`（最后一次状态变更），不是 `create_time`——一条 3 天前创建、
+  今天才投出去的事件，从投出去那天开始算 7 天。
+
 ## 2026-12-14（第七十六轮补）：库存断言被"别人的补偿"污染（CI run 49279586369）
 
 第 45 步 `verify-mq-down.py` 红，annotation 只有一行：

@@ -3245,3 +3245,30 @@ select order_no, type, quantity from t_inventory_log where order_no in (本次�
 推广到所有"共享计数"场景：库存、销量、topic offset、连接数、表行数——
 凡是后台任务也会动的量，断言都要收敛到"本次操作自己的痕迹"（订单号、事件 ID、流水行），
 否则迟早有一条别的任务的补偿在 CI 上把你打成红的。
+
+## 清理类任务先问一句：删的是行，还是标记（`scripts/verify-outbox-retention.py`）
+
+"过期数据按保留期删掉"听起来没有歧义，但在这套代码里 `mapper.delete(wrapper)` **不是删除**：
+实体基类 `BaseEntity` 上有 `@TableLogic`，MyBatis-Plus 会把 `DELETE` 改写成
+`UPDATE ... SET deleted = 1`。行还在表里，业务查询过滤掉看不见，可备份、迁移、DDL 一个都躲不过。
+清理任务的目的恰恰是"让表别无限长"，用逻辑删除等于没做。
+
+所以验证脚本的 B 项不是"接口返回 3"，而是"这 3 行**查不到了**"：
+`SELECT biz_key ... WHERE biz_key IN (...)`，删掉的行不出现在结果里。接口返回值和指标只是附带口径。
+
+**只钉"删掉了该删的"还不够，更要钉"没删不该删的"。** 同一张表里还有两种行不能碰：
+
+- `PENDING`：还没投出去，删掉就是事件真丢（商品销量少算，只能靠对账猜）；
+- `DEAD`：重试用尽等人工重开（`/events/reopen`），删掉等于把人工出口也堵了。
+
+脚本各造一条 8 天前的 PENDING / DEAD（PENDING 的 `next_retry_time` 推到一年后，否则中继会把它
+投出去、变成 SENT，用例自己失效），断言它们都还在、且 PENDING 仍是 `attempts=0`。
+负向就是把 PENDING 先删掉，C/D/G 三项立刻红。
+
+两个小坑顺手记下：
+
+1. 保留期从 `Environment` 读 `Duration` 时别用 `getProperty(name, Duration.class, 默认值)`——
+   单测里的 `MockEnvironment` 没有 Boot 注册的转换器，直接抛 `ConverterNotFoundException`。
+   用 `DurationStyle.detectAndParse`，再自己兜底零值/负值/解析失败。
+2. 查 Prometheus 的标签是 `application`（不是 `app`），写错不报错、只返回空；
+   而且它是拉模型，改完要等一次抓取。脚本里对这类"外部异步确认"一律写轮询，不写固定 sleep。
