@@ -2818,3 +2818,41 @@ CI 第一次跑第 35 步（`verify-stock-release-quantity.py`）也红了一次
 - `stop` 之后 sleep 3 秒再 retry，避免容器刚停、Nacos 还没摘除时"停着却调成功"的假红；
 - `start` 之后 wait_healthy 放宽到 240 秒，并先 sleep 5 秒再重试，重试轮次 8 → 10，
   每轮打印 `retry` 返回值与订单状态，失败时能直接从输出定位是"没补成"还是"没扫到"。
+
+## 积压指标能抓、规则能加载（scripts/verify-backlog-metrics.py）
+
+前面几组验证的都是"有入口能查"，这一组验证"不查也会被叫醒"：把毒单数、退款悬单数做成 Prometheus
+指标，配上 `for` 时长的告警规则。
+
+8 项断言：
+
+- A 造 3 笔毒单（`attempts=5`，不在自动重试的候选里）；
+- B order 的 `/actuator/prometheus` 里 `yichen_order_stock_release_stuck` 在刷新后变成 3；
+- C 同期 `..._pending` 为 0——毒单不算"还能自动重试"，两个指标不能混；
+- D `http://127.0.0.1:9090/api/v1/query` 读到同一个值（抓取链路通）；
+- E `/api/v1/rules` 里 `YichenStockReleaseStuck` 与 `YichenRefundUnsettled` 都已加载且 `health=ok`；
+- F payment 的 `yichen_payment_refund_unsettled` 与 Prometheus 里的值一致（本地历史 UNKNOWN 6 笔，
+  所以只比"两边相等"，不比绝对值）；
+- G 清理后指标回落到 0（只会涨的指标意味着天天误报）；
+- H 数据清干净。
+
+B 项要等两个周期：指标刷新 30 秒 + Prometheus scrape 15 秒，脚本用轮询而不是 sleep 固定值，
+超时打日志（`stuck 超时，最后一次读到 X`），失败时能直接看出是"没暴露"还是"没刷新"。
+
+E 项查的是 `health` 而不是"规则在不在"：规则文件写错（指标名拼错、表达式语法错）时 Prometheus
+仍会列出这条规则，但 `health` 是 `err`，只看名字会漏掉。
+
+负向验证：
+
+- Gauge 改名 → B/D/G 红（5/8）：actuator 上找不到、Prometheus 查不到、清理后也"回落"不到 0；
+- 规则 `for: 5m` 改 `for: 1s` → `docker exec -u 0 $PROM /bin/promtool test rules` 失败，
+  因为 3m 的用例期望此时还没触发。
+
+踩坑：
+
+- promtool 要 `docker exec -u 0`：容器内进程是 nobody，`docker cp` 进去的文件是 root:root 600，
+  不加 `-u 0` 会报 `permission denied`。
+- 改完 `rules.yml` 宿主机文件不会自动生效（只读挂载，Prometheus 不自动 reload），
+  本地验证要 `docker exec $PROM kill -HUP 1`；CI 是全栈新起，直接加载新文件。
+- 规则里用 `max by (application)` 而不是裸指标：自定义 Gauge 带 `application/job/instance/env`，
+  裸表达式会在每个实例上各报一条，`exp_labels` 也难写。

@@ -90,6 +90,7 @@ yichen-cloud
 │   ├── verify-stock-release-reopen.py # 库存回补毒单重开：毒单 → 重开 → 补成功（8 项）
 │   ├── verify-stock-release-quantity.py # 库存回补按流水数量 · 下游挂了不标记（8 项）
 │   ├── verify-stock-release-missing-items.py # 明细缺失不算已回补：失败计数并进毒单清单（6 项）
+│   ├── verify-backlog-metrics.py # 积压指标与告警规则：毒单/悬单能被抓取和告警（8 项）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（4 项）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -108,7 +109,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 234 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 238 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -325,6 +326,7 @@ python3 scripts/verify-refund-reopen.py                      # 退款 FAILED 重
 python3 scripts/verify-stock-release-reopen.py               # 库存回补毒单重开并补成功（约 10 秒）
 python3 scripts/verify-stock-release-quantity.py             # 库存回补按流水数量、下游挂了不标记（约 60 秒）
 python3 scripts/verify-stock-release-missing-items.py        # 明细缺失不算已回补，进毒单清单（约 5 秒）
+python3 scripts/verify-backlog-metrics.py                    # 毒单/悬单指标能被抓取、规则已加载（约 90 秒）
 python3 scripts/verify-query-budget.py                       # 渠道调慢到 1 秒/笔，一轮必须 20 秒内被掐断（约 50 秒）
 python3 scripts/verify-query-fairness.py                     # 100 笔跨窗口单连跑三轮，最老的一批必须轮到（约 70 秒）
 python3 scripts/verify-zombie-fairness.py                    # 10 条在途单堵住队头，3 条真僵尸第二轮必须被清掉（约 40 秒）

@@ -3,6 +3,39 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-14（第七十一轮）：积压从"能查"变成"会喊人"
+
+前六轮把库存回补和退款两条线做成了：可列清单、可重开、不假装成功。但它们的共同前提是**有人主动去查**。
+日志会被后面几万行刷走，清单接口不拉就永远没人知道，毒单可以静静地躺几天。
+
+这轮把两个积压数变成 Prometheus 指标：
+
+- order：`yichen_order_stock_release_pending`（还能自动重试的）与 `yichen_order_stock_release_stuck`
+  （重试到顶、只能人工的）。分开两个指标是因为只看总数分不清"系统还在自愈"和"已经有单卡死了"。
+- payment：`yichen_payment_refund_unsettled`（UNKNOWN + FAILED），复用第六十六轮的 `countUnsettled()`。
+
+实现上用 `@Scheduled` 每 30 秒把查询结果写进 `AtomicInteger`，Gauge 只读内存。**不**在 Gauge 的
+取数函数里直接查库：Gauge 每次 scrape 都会求值，等于把数据库查询挂到监控抓取路径上，抓取越密越慢。
+刷新失败时保留上一次的值并 warn——清成 0 会让看板显示"全部处理完了"，比不刷新更糟。
+
+规则（`deploy/prometheus/rules.yml` 新增 `yichen-business-backlog` 组）：
+
+- `YichenStockReleaseStuck`：`max by (application) (yichen_order_stock_release_stuck) > 0`，`for: 5m`；
+- `YichenRefundUnsettled`：`max by (application) (yichen_payment_refund_unsettled) > 0`，`for: 30m`。
+
+阈值差异来自业务语义：毒单意味着库存已经少还、可能超卖，出现就该看；悬单短暂存在是正常的
+（渠道超时后等自动重试），持续半小时才是问题。
+
+单测 +4（总 234 → 238）：两个指标类各两个用例，重点是"刷新抛异常后值不变"。
+
+新脚本 `scripts/verify-backlog-metrics.py`（8 项，进 CI 第 37 步）验证的不是"代码里注册了 Gauge"，
+而是整条链路：造 3 笔毒单 → actuator 上的指标变成 3 → pending 仍是 0（毒单不算可重试）→
+Prometheus 抓到同一个值 → 两条规则 health=ok → 退款悬单两边数值一致 → 清理后指标回落 → 数据清干净。
+
+负向验证两处：
+- 把 Gauge 名字改成 `..._stuck_v2`，B/D/G 三项红（5/8）——指标断链、Prometheus 查不到、清理后也无法回落；
+- 把规则 `for: 5m` 改成 `for: 1s`，`promtool test rules` 立刻失败（3m 时就触发了，但用例期望为空）。
+
 ## 2026-12-14（第七十轮）：明细缺失不能算"已回补"
 
 第六十九轮把两处"假装成功"堵掉了，还剩第三处：`OrderStockReleaseService.release` 碰到订单明细为空，
