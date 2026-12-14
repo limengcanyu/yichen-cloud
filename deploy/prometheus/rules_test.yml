@@ -198,3 +198,24 @@ tests:
             exp_annotations:
               summary: "payment-service 的主动查单已暂停 3700 秒"
               description: "暂停超过 1 小时，这一小时里渠道回调丢失的单全部没人补。恢复：POST /internal/payments/query/job/resume"
+
+  # ---------- 12. 订单事件重试用尽（DEAD） ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_order_event_outbox_dead{application="order-service",job="yichen-services",env="local"}'
+        # 1 分钟就有 1 条，一直不降
+        values: '1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: YichenOrderEventOutboxDead
+        # for: 5m，还差一点
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: YichenOrderEventOutboxDead
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: order-service
+            exp_annotations:
+              summary: "order-service 有发不出去的订单事件"
+              description: "有 1 条订单事件重试用尽转 DEAD，商品销量会一直少算。人工入口：GET /internal/orders/events/dead，恢复：POST /internal/orders/events/reopen"

@@ -88,6 +88,18 @@ groups:
           summary: "{{ $labels.application }} 有悬着的退款单"
           description: "已有 {{ $value }} 笔退款处于 UNKNOWN/FAILED 超过 30 分钟，人工入口：GET /internal/refunds/unsettled"
 
+      # outbox 里的 DEAD 是"重试用尽、事件还在但没人再来发了"。
+      # 它是可以人工救的（POST /internal/orders/events/reopen），但前提是有人知道；
+      # 没有告警的话，这批单的商品销量永远少算，而且再也不会自己恢复。
+      - alert: YichenOrderEventOutboxDead
+        expr: max by (application) (yichen_order_event_outbox_dead) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 有发不出去的订单事件"
+          description: "有 {{ $value }} 条订单事件重试用尽转 DEAD，商品销量会一直少算。人工入口：GET /internal/orders/events/dead，恢复：POST /internal/orders/events/reopen"
+
   # 暂停主动查单是手工动作（验证脚本要独占游标、排查时临时停手）。
   # 忘恢复的后果是静默的：回调丢了的单不会有人补查，订单一直停在 PENDING_PAYMENT 等超时关单。
   - name: yichen-query-job-gate
