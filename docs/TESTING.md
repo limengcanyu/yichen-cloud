@@ -2809,4 +2809,12 @@ E 项专门验证重开不会绕过这条判断：`reopen` 只把 `attempts` 归
 
 踩坑：本地连续跑三个脚本（missing → reopen → quantity）时，前两个偶发 6/8。原因是
 `docker compose up -d --force-recreate` 之后立刻跑，order 刚通过健康检查、Nacos 实例列表还没拉全，
-第一次 Feign 调用失败。单独重跑即 8/8——是本地时序问题，CI 里步骤之间天然有间隔，不受影响。
+第一次 Feign 调用失败。单独重跑即 8/8。
+
+CI 第一次跑第 35 步（`verify-stock-release-quantity.py`）也红了一次，本地复跑 8/8。这一类
+"停服务再起服务"的脚本对注册中心时序敏感，做了三处加固：
+
+- `internal()` 捕获连接类异常（原来只捕 `HTTPError`，下游没起时脚本直接崩、看不到任何断言结果）；
+- `stop` 之后 sleep 3 秒再 retry，避免容器刚停、Nacos 还没摘除时"停着却调成功"的假红；
+- `start` 之后 wait_healthy 放宽到 240 秒，并先 sleep 5 秒再重试，重试轮次 8 → 10，
+  每轮打印 `retry` 返回值与订单状态，失败时能直接从输出定位是"没补成"还是"没扫到"。

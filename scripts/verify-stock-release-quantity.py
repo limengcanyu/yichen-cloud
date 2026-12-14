@@ -81,6 +81,8 @@ def internal(method, path):
             return ex.code, json.loads(ex.read().decode())
         except Exception:  # noqa: BLE001
             return ex.code, {}
+    except Exception as ex:  # noqa: BLE001  连接被拒/超时也要给出可读结果，不能让脚本崩掉
+        return 0, {"message": "调用失败: {}".format(ex)}
 
 
 def retry_once():
@@ -113,7 +115,7 @@ def compose(*args, timeout=240):
         raise RuntimeError("docker compose {} 失败: {}".format(" ".join(args), r.stderr.strip()[-500:]))
 
 
-def wait_healthy(service, seconds=180):
+def wait_healthy(service, seconds=240):
     for _ in range(seconds // 5):
         r = subprocess.run(
             ["docker", "inspect", "-f", "{{.State.Health.Status}}", "yichen-cloud-{}-1".format(service)],
@@ -123,6 +125,12 @@ def wait_healthy(service, seconds=180):
         if r.stdout.strip() == "healthy":
             return True
         time.sleep(5)
+    ps = subprocess.run(
+        ["docker", "ps", "-a", "--filter", "name={}".format(service), "--format", "{{.Names}} {{.Status}}"],
+        capture_output=True,
+        text=True,
+    )
+    print("    等 healthy 超时，容器状态: {}".format(ps.stdout.strip() or "（没有容器）"))
     return False
 
 
@@ -239,6 +247,8 @@ def main():
     print("\n[F] 停掉库存服务：回补必须真失败，不能假装成功")
     seed_down_order()
     compose("stop", "inventory-service")
+    # 容器刚 stop 时 Nacos 还没摘除，先等它真的不在了，避免"停服务后仍调成功"的假红
+    time.sleep(3)
     started = False
     try:
         summary = retry_once()
@@ -256,10 +266,13 @@ def main():
         return finish()
 
     print("\n[G] 库存服务恢复后，再跑一轮补成功")
+    # Nacos 注册/摘除有延迟，启动后先给几秒让 order 侧重新看到实例
+    time.sleep(5)
     final = None
-    for _ in range(8):
-        retry_once()
+    for attempt in range(1, 11):
+        summary = retry_once()
         final = order_state(ORDER_NO_DOWN)
+        print("    第 {} 轮 retry={} 订单={}".format(attempt, summary, final))
         if final and final["released"] == 1:
             break
         # 每次失败都会累加 attempts，别把测试单自己推成毒单
@@ -268,7 +281,7 @@ def main():
                 ORDER_NO_DOWN
             )
         )
-        time.sleep(8)
+        time.sleep(6)
     print("    订单 {}".format(final))
     if final and final["released"] == 1:
         ok("G 恢复后补成功", "stock_released=1")
