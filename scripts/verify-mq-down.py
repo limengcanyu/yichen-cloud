@@ -70,6 +70,26 @@ def stock():
     return int(out.stdout.strip())
 
 
+def inventory_logs(order_nos):
+    """按订单号取库存流水：{order_no: [(type, quantity), ...]}。
+
+    比"总库存减了几件"更硬：总库存会被别的任务在同一时间窗里抬高（超时关单回补、
+    毒单回补），而这些流水只会由这几单自己写出来。
+    """
+    if not order_nos:
+        return {}
+    quoted = ",".join("'%s'" % no for no in order_nos)
+    out = subprocess.run(list(MYSQL) + [
+        "select order_no, type, quantity from yichen_inventory.t_inventory_log "
+        "where order_no in (%s) order by id" % quoted], capture_output=True, text=True)
+    logs = {}
+    for line in out.stdout.strip().splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            logs.setdefault(parts[0], []).append((parts[1], int(parts[2])))
+    return logs
+
+
 def topic_offset():
     """返回 topic 所有分区 offset 之和；拿不到就返回 None。"""
     out = subprocess.run(["docker", "exec", KAFKA_CONTAINER, "/opt/kafka/bin/kafka-get-offsets.sh",
@@ -154,9 +174,13 @@ def main():
         before_stock = stock()
 
         results = []
+        order_nos = []
         for i in range(args.rounds):
             started = time.time()
             status, body = place_order(token, "down%d" % i, base)
+            order_no = ((body or {}).get("data") or {}).get("orderNo")
+            if order_no:
+                order_nos.append(order_no)
             results.append({
                 "http": status,
                 "code": (body or {}).get("code"),
@@ -190,13 +214,18 @@ def main():
             failures.append("%d/%d 单超过 1.5 秒（p50 %.0fms），不是偶发抖动"
                             % (len(slow), len(results), p50_ms))
 
+        # 库存按单扣减：看这几单自己的流水，不看总库存的增减。
+        # 总库存会被同一时间窗里别的补偿抬高（超时关单回补、毒单回补），
+        # CI 上就因为这条红过一次：104 - 5 应为 99，实际 109（+5 是别人补回来的）。
         after_stock = stock()
-        ok_count = sum(1 for r in results if r["http"] == 200)
-        if after_stock != before_stock - ok_count:
-            failures.append("库存不对：%d - %d 次成功 应为 %d，实际 %d"
-                            % (before_stock, ok_count, before_stock - ok_count, after_stock))
+        logs = inventory_logs(order_nos)
+        wrong = {no: rows for no, rows in logs.items() if rows != [("DEDUCT", 1)]}
+        missing = [no for no in order_nos if no not in logs]
+        if missing or wrong:
+            failures.append("库存没按单扣减：缺流水 %d 单，流水不对 %s" % (len(missing), list(wrong.items())[:3]))
         else:
-            print("库存按成功单数准确扣减：%d -> %d" % (before_stock, after_stock))
+            print("每单各有 1 条扣减流水（%d 单），总库存 %d -> %d（%+d，差额里可能含其它任务的补偿）"
+                  % (len(order_nos), before_stock, after_stock, after_stock - before_stock))
 
         # 反向证据：确认 Kafka 真的断了、发送真的失败了。没有这条，用例可能空转。
         #
