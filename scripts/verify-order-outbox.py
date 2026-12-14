@@ -210,7 +210,7 @@ def wait_until(probe, timeout, interval=1.0):
     return False
 
 
-def wait_kafka_down(timeout=60):
+def wait_kafka_down(timeout=45):
     """`docker compose stop` 返回只代表信号发出，进程可能还在跑——两个条件都满足才算停干净。"""
 
     def stopped():
@@ -234,7 +234,7 @@ def wait_kafka_down(timeout=60):
     return wait_until(stopped, timeout, 2.0)
 
 
-def wait_kafka_up(timeout=120):
+def wait_kafka_up(timeout=90):
     def ready():
         return kafka_offset() > 0
 
@@ -314,7 +314,7 @@ def run(created):
     compose("stop")
     if not wait_kafka_down():
         compose("start")
-        bad("C Kafka 停干净", "60 秒内还没停，后面测的是「Kafka 还活着」，先恢复")
+        bad("C Kafka 停干净", "45 秒内还没停，后面测的是「Kafka 还活着」，先恢复")
         return 1
     ok("C Kafka 停干净", "docker status 非 running 且 get-offsets 不通")
 
@@ -338,7 +338,7 @@ def run(created):
         found = rows(down)
         return len(found) == 3 and all(item[2] >= 1 for item in found.values())
 
-    if wait_until(relay_touched, 60):
+    if wait_until(relay_touched, 45):
         found = rows(down)
         ok(
             "C 事件一条不丢",
@@ -360,7 +360,7 @@ def run(created):
         row = rows([victim]).get(victim)
         return row is not None and row[1] == "DEAD"
 
-    if wait_until(became_dead, 60):
+    if wait_until(became_dead, 45):
         listed = victim in dead_orders()
         counts = summary()
         if listed and counts.get("dead", 0) >= 1:
@@ -371,7 +371,7 @@ def run(created):
         else:
             bad("D 次数用尽转 DEAD", "清单命中={} summary={}".format(listed, counts))
     else:
-        bad("D 次数用尽转 DEAD", "60 秒内没转，库里 {}".format(rows([victim])))
+        bad("D 次数用尽转 DEAD", "45 秒内没转，库里 {}".format(rows([victim])))
 
     print("\n[E] 起 Kafka：事件必须自己出结果，不许卡在 PENDING")
     # 起 broker 的耗时也算在重试预算里（2+4+8+16+32≈62 秒），所以这里只钉
@@ -379,7 +379,7 @@ def run(created):
     started = time.time()
     compose("start")
     if not wait_kafka_up():
-        bad("E Kafka 起回来", "120 秒内 get-offsets 还不通")
+        bad("E Kafka 起回来", "90 秒内 get-offsets 还不通")
     else:
         ok("E Kafka 起回来", "耗时 {:.0f} 秒".format(time.time() - started))
 
@@ -387,7 +387,7 @@ def run(created):
             found = rows(down)
             return len(found) == 3 and all(item[1] in ("SENT", "DEAD") for item in found.values())
 
-        if wait_until(settled, 240, 3.0):
+        if wait_until(settled, 120, 3.0):
             found = rows(down)
             sent_now = [no for no in down if found[no][1] == "SENT"]
             ok(
@@ -417,7 +417,7 @@ def run(created):
             found_now = rows(dead_now)
             return len(found_now) == len(dead_now) and all(r[1] == "SENT" and r[2] == 0 for r in found_now.values())
 
-        if st == 200 and reopened >= len(dead_now) and wait_until(reopened_then_sent, 120, 2.0):
+        if st == 200 and reopened >= len(dead_now) and wait_until(reopened_then_sent, 90, 2.0):
             ok("F 重开成功", "reopen 返回 {}，{} 条回队列（attempts 归零后才发出）".format(reopened, len(dead_now)))
         else:
             bad("F 重开成功", "status={} 返回={} 库里={}".format(st, reopened, rows(dead_now)))
@@ -435,7 +435,7 @@ def run(created):
         found = rows(down)
         return len(found) == 3 and all(item[1] == "SENT" for item in found.values())
 
-    if wait_until(all_sent, 120, 2.0):
+    if wait_until(all_sent, 90, 2.0):
         delta = kafka_offset() - base
         expect = 3 - sent_before
         if delta >= expect:
@@ -443,7 +443,7 @@ def run(created):
         else:
             bad("F 三单全部投出去", "状态变了但 offset 只 +{}，应有 +{}".format(delta, expect))
     else:
-        bad("F 三单全部投出去", "120 秒内没投完，库里 {}".format(rows(down)))
+        bad("F 三单全部投出去", "90 秒内没投完，库里 {}".format(rows(down)))
 
     print("\n[G] 指标能抓：pending / dead 两个 Gauge 有值，sent_total 在涨")
     pending_metric = prom('yichen_order_event_outbox_pending{{application="{}"}}'.format(APP))
