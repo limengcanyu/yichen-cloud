@@ -5,8 +5,10 @@ import com.yichen.api.dto.PaymentCreateRequest;
 import com.yichen.api.dto.PaymentCreateResponse;
 import com.yichen.api.dto.PaymentInfoDTO;
 import com.yichen.common.core.api.Result;
+import com.yichen.payment.dto.QueryJobState;
 import com.yichen.payment.dto.ZombieCleanupResult;
 import com.yichen.payment.job.PaymentZombieCleanupJob;
+import com.yichen.payment.job.QueryJobGate;
 import com.yichen.payment.service.PaymentQueryRunner;
 import com.yichen.payment.service.PaymentService;
 import io.swagger.v3.oas.annotations.Hidden;
@@ -33,11 +35,17 @@ public class InternalPaymentController {
     private final PaymentZombieCleanupJob zombieCleanupJob;
     private final PaymentQueryRunner queryRunner;
 
+    private final QueryJobGate queryJobGate;
+
     public InternalPaymentController(
-            PaymentService paymentService, PaymentZombieCleanupJob zombieCleanupJob, PaymentQueryRunner queryRunner) {
+            PaymentService paymentService,
+            PaymentZombieCleanupJob zombieCleanupJob,
+            PaymentQueryRunner queryRunner,
+            QueryJobGate queryJobGate) {
         this.paymentService = paymentService;
         this.zombieCleanupJob = zombieCleanupJob;
         this.queryRunner = queryRunner;
+        this.queryJobGate = queryJobGate;
     }
 
     @PostMapping
@@ -82,5 +90,34 @@ public class InternalPaymentController {
     @PostMapping("/query/run")
     public Result<PaymentQueryRunner.Summary> queryNow() {
         return Result.ok(queryRunner.runOnce());
+    }
+
+    /**
+     * 暂停定时主动查单，等正在跑的那一轮收尾。
+     *
+     * <p>游标是跨轮共享的：验证脚本要独占几轮证明"预算不够时轮到最老的单"，定时任务插一轮就把
+     * 游标推走了。手工跑 {@code /query/run} 不受影响。
+     */
+    @PostMapping("/query/job/pause")
+    public Result<QueryJobState> pauseQueryJob() {
+        // pause() 内部会等正在跑的那一轮收尾，返回 false 表示等超时（还有一轮在跑），
+        // 这时候调用方的三段断言同样不成立，所以把真实状态原样带出去由调用方判断
+        queryJobGate.pause();
+        return Result.ok(state());
+    }
+
+    @PostMapping("/query/job/resume")
+    public Result<QueryJobState> resumeQueryJob() {
+        queryJobGate.resume();
+        return Result.ok(state());
+    }
+
+    @GetMapping("/query/job")
+    public Result<QueryJobState> queryJob() {
+        return Result.ok(state());
+    }
+
+    private QueryJobState state() {
+        return new QueryJobState(queryJobGate.isPaused(), queryJobGate.isRunning(), queryJobGate.skippedRounds());
     }
 }
