@@ -72,7 +72,7 @@ yichen-cloud
 │   ├── verify-grafana.py          # 看板：数据源/面板/每条查询真的能出数（429 需真限流）
 │   ├── verify-cache.py            # 库存缓存：扣减/回补失效、并发一致性、击穿、穿透、订单自清理
 │   ├── verify-close-throughput.py # 关单吞吐：积压 N 单必须一轮清完，不能每轮只关 50 个
-│   ├── verify-redis-down.py       # Redis 停机：查询降级查库、下单 503 不重复扣款
+│   ├── verify-redis-down.py       # Redis 停机：先等容器真停，再验查询降级、下单 503 不重复扣款
 │   ├── verify-oversell.py         # 并发抢购：不超卖 + 流水与订单数对齐
 │   ├── verify-feign-timeout.py    # 下游卡住：调用方按时放弃 + 不留孤儿流水
 │   ├── verify-reconcile.py        # 库存对账：孤儿流水清理 + 不误伤真订单
@@ -309,7 +309,7 @@ python3 scripts/verify-trace.py                              # 链路追踪：�
 python3 scripts/verify-grafana.py                            # Grafana 看板：面板真的有数（35 秒）
 python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性 + 自清理（50 秒）
 python3 scripts/verify-close-throughput.py                   # 关单吞吐：200 单积压必须一轮清完（90 秒）
-python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（55 秒，会停 redis）
+python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）
 python3 scripts/verify-reconcile.py                          # 库存对账：孤儿清理与幂等（约 60 秒）

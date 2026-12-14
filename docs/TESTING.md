@@ -3057,3 +3057,37 @@ if (!paused.getAndSet(true)) {   // 只有从"没暂停"翻到"暂停"才记起�
 - 有 "warm-up" 的链路（新建连接、JIT、缓存冷）先跑一次不计入。
 - 判"有没有退化"看中位数/分位数，判"个别请求被拖死"看超标单数，两者都要有条件。
 - 统计口径变化时，所有基线都要跟着挪（比如加了预热单，库存基线就得在预热之后读）。
+
+## 停容器类断言：先确认它真停了，再断言"降级"
+
+`docker compose stop <svc>` 返回 0 只说明信号发出去了。容器可能还在 `running`、端口还通、
+上游连接池里的老连接还好用。这时候去断言"Redis 挂了以后查询要降级"，测到的其实是
+"Redis 好好的时候查询正常"——结果不是假绿就是假红，而且**假红会长成另一项的失败**：
+
+- Redis 没停 → 库存查询走缓存 200、值与库一致 → 降级项通过；
+- Redis 没停 → 下单正常 200 → fail-closed 项（期望 503）红。
+
+日志上看到"下单 fail-closed 失败"，人会去查幂等和锁，方向完全错。
+
+**范式**（`verify-redis-down.py` 的 `wait_redis_down`、`verify-stock-release-quantity.py` 的
+`wait_container_down` 同一套）：
+
+```python
+def wait_redis_down(timeout=60):          # 双条件，缺一不可
+    while not timeout:
+        status = docker_inspect("State.Status")
+        if status != "running" and redis_cli("PING") != "PONG":
+            return True                    # 进程退了 + 端口不通
+        sleep(2)
+    return False
+```
+
+配套三条：
+
+1. **等不到就判前置项红**，措辞写"没停干净，后面的断言不成立"，别让它伪装成业务断言失败；
+2. **失败路径自己把环境恢复**（本例 `start` + 等 `PONG`），脚本不能留下一个停着的 Redis；
+3. **`bad()` 带 `::error::`**。CI 日志匿名拉不到，annotation 是唯一能读到的失败细节。
+
+同一个坑已经在 `verify-stock-release-quantity.py`（Feign 停服后三秒还通）、
+`verify-redis-down.py`（Redis 停服后仍返回 200）上各踩过一次。凡是"停掉某个依赖，
+断言上游要降级/拒绝"的脚本，都要走这个范式。
