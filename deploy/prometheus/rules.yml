@@ -62,3 +62,28 @@ groups:
         annotations:
           summary: "下单接口 P95 超过 1s"
           description: "近 5 分钟 P95 = {{ $value }}s，检查库存扣减与支付建单的耗时（网关会剥掉 /api 前缀，故按 /orders 匹配）。"
+
+  # 业务积压：这类不是"服务挂了"，而是"有单卡住了没人管"。
+  # 日志会被刷走，清单要人主动拉，只有指标能持续喊人。
+  - name: yichen-business-backlog
+    rules:
+      # 毒单意味着库存少还了一部分，可能已经超卖；有 1 笔就值得看一眼
+      - alert: YichenStockReleaseStuck
+        expr: max by (application) (yichen_order_stock_release_stuck) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 有库存回补毒单"
+          description: "有 {{ $value }} 笔订单重试到顶仍未把库存还回去，人工入口：GET /internal/orders/stock-release/stuck?maxAttempts=5"
+
+      # 悬单（UNKNOWN/FAILED）短暂存在是正常的（渠道超时后等自动重试），
+      # 持续 30 分钟还在说明渠道侧没定论、或者已经重试到顶在等人工
+      - alert: YichenRefundUnsettled
+        expr: max by (application) (yichen_payment_refund_unsettled) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 有悬着的退款单"
+          description: "已有 {{ $value }} 笔退款处于 UNKNOWN/FAILED 超过 30 分钟，人工入口：GET /internal/refunds/unsettled"

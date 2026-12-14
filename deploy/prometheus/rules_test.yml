@@ -117,3 +117,46 @@ tests:
       - eval_time: 20m
         alertname: YichenJvmHeapHigh
         exp_alerts: []
+
+  # ---------- 8. 库存回补毒单 ----------
+  - interval: 1m
+    input_series:
+      # 三个实例，只有 order-service 有 2 笔毒单；max by (application) 取最大值
+      - series: 'yichen_order_stock_release_stuck{application="order-service",job="yichen-services",env="local"}'
+        values: '0 0 2 2 2 2 2 2'
+      - series: 'yichen_order_stock_release_stuck{application="inventory-service",job="yichen-services",env="local"}'
+        values: '0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: YichenStockReleaseStuck
+        # for: 5m，刚变 2 还没到时长
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: YichenStockReleaseStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: order-service
+            exp_annotations:
+              summary: "order-service 有库存回补毒单"
+              description: "有 2 笔订单重试到顶仍未把库存还回去，人工入口：GET /internal/orders/stock-release/stuck?maxAttempts=5"
+
+  # ---------- 9. 退款悬单 ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_payment_refund_unsettled{application="payment-service",job="yichen-services",env="local"}'
+        values: '0 0 0 0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: YichenRefundUnsettled
+        # for: 30m，还差一点
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: YichenRefundUnsettled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: payment-service
+            exp_annotations:
+              summary: "payment-service 有悬着的退款单"
+              description: "已有 1 笔退款处于 UNKNOWN/FAILED 超过 30 分钟，人工入口：GET /internal/refunds/unsettled"
