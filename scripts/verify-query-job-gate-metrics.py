@@ -13,6 +13,9 @@
     D 规则 YichenQueryJobPaused 已加载且 health=ok
     E 此刻还没触发告警（for: 10m 真的在等，不是一暂停就报）
     F 恢复后 actuator 回到 0，Prometheus 也跟着回落
+    H 暂停 12 秒后 pause_seconds 也是 12 上下（0/1 之外还能看到"停了多久"）
+    I 恢复后 pause_seconds 归零，last_pause_seconds 留下这次的时长
+    J 升级规则 YichenQueryJobPausedLong 已加载（暂停超过 1 小时报 critical）
     G 收尾时门闩是恢复状态（别把服务留在暂停里）
 
 用法：python3 scripts/verify-query-job-gate-metrics.py
@@ -34,6 +37,7 @@ JOB_URL = PAYMENT + "/internal/payments/query/job"
 PAUSED_METRIC = "yichen_payment_query_job_paused"
 SKIPPED_METRIC = "yichen_payment_query_job_skipped_rounds"
 ALERT = "YichenQueryJobPaused"
+ALERT_LONG = "YichenQueryJobPausedLong"
 
 results = []
 
@@ -124,7 +128,7 @@ def wait_value(reader, predicate, seconds, label):
     return last
 
 
-def rule_health():
+def rule_health(name=ALERT):
     body = get(PROM + "/api/v1/rules")
     if not body:
         return None
@@ -134,7 +138,7 @@ def rule_health():
         return None
     for group in groups:
         for rule in group.get("rules", []):
-            if rule.get("name") == ALERT:
+            if rule.get("name") == name:
                 return rule.get("health")
     return "missing"
 
@@ -149,7 +153,10 @@ def active_alerts():
         return None
     # /api/v1/alerts 里 pending 也在：for: 10m 没到之前它是 pending，不是 firing。
     # 这里只认 firing——"暂停几十秒就开始报"才是要防的误报
-    return [a for a in alerts if a.get("labels", {}).get("alertname") == ALERT and a.get("state") == "firing"]
+    names = (ALERT, ALERT_LONG)
+    return [
+        a for a in alerts if a.get("labels", {}).get("alertname") in names and a.get("state") == "firing"
+    ]
 
 
 def main():
@@ -214,6 +221,36 @@ def main():
         ok("F 恢复后两边都回到 0", "actuator=0，Prometheus=0")
     else:
         bad("F 恢复后两边都回到 0", "actuator={} Prometheus={}".format(actuator_back, prom_back))
+
+    print("[H] 暂停 12 秒：pause_seconds 应该也在 12 上下")
+    job("pause")
+    time.sleep(12)
+    pause_seconds = metric("yichen_payment_query_job_pause_seconds")
+    pause_count = metric("yichen_payment_query_job_pause_count")
+    if pause_seconds is not None and 8 <= pause_seconds <= 40:
+        ok(
+            "H 暂停时长在涨",
+            "pause_seconds={}（12 秒后再抓，允许抓取/时钟误差），已暂停 {} 次".format(pause_seconds, pause_count),
+        )
+    else:
+        bad("H 暂停时长在涨", "pause_seconds={}，期望 8~40".format(pause_seconds))
+
+    print("[I] 恢复：当前值归零，上次停多久留下来")
+    job("resume")
+    current_back = wait_value(lambda: metric("yichen_payment_query_job_pause_seconds"), lambda v: v == 0.0, 30,
+                              "pause_seconds 归零")
+    last = metric("yichen_payment_query_job_last_pause_seconds")
+    if current_back == 0.0 and last is not None and last >= 8:
+        ok("I 恢复后归零、保留上次时长", "pause_seconds=0，last_pause_seconds={}".format(last))
+    else:
+        bad("I 恢复后归零、保留上次时长", "pause_seconds={} last_pause_seconds={}".format(current_back, last))
+
+    print("[J] 升级规则（暂停超过 1 小时报 critical）")
+    long_health = rule_health(ALERT_LONG)
+    if long_health == "ok":
+        ok("J 规则 YichenQueryJobPausedLong health=ok", "10 分钟 warning、1 小时 critical 两层都在")
+    else:
+        bad("J 规则 YichenQueryJobPausedLong health=ok", "health={}".format(long_health))
 
     return finish()
 
