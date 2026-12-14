@@ -13,12 +13,15 @@
 游标存 Redis，扫到底（不满一批）就清掉，下一轮重新从头——正常场景窗口里只有几笔，
 一轮扫完，游标每轮都是空的，行为和不加游标一样。
 
-五组：
-  A 造 100 笔单，create_time 从 25 分钟前到 3 分钟前均匀分布
-  B 渠道 1 秒/笔时，一轮被预算掐断（只查得动二十来笔）
-  C 三轮合计必须覆盖到最老的那批（倒序实现会漏掉）
-  D 三轮之间不能反复查同一批（正序但不带游标会漏在这）
-  E 清理
+七组：
+  A 暂停定时查单（等正在跑的那一轮收尾）—— 游标是跨轮共享的，定时任务插一轮就把它推走了，
+    这也是这个脚本在 CI 上随机红的根因
+  B 造 100 笔单，create_time 从 25 分钟前到 3 分钟前均匀分布
+  C 渠道 1 秒/笔时，一轮被预算掐断（只查得动二十来笔）
+  D 三轮合计必须覆盖到最老的那批（倒序实现会漏掉）
+  E 三轮之间不能反复查同一批（正序但不带游标会漏在这）
+  F 暂停期间定时轮次确实被门闩挡掉了（不是"接口返回 200 就算过"）
+  G 清理
 
 用法：python3 scripts/verify-query-fairness.py
 前置：全栈已起，payment 已构建到含 /internal/payments/query/run 的版本
@@ -58,6 +61,8 @@ def check(name, ok, detail=""):
     else:
         failed += 1
         print("[FAIL] {} — {}".format(name, detail))
+        # CI 的日志匿名拉不到，annotation 是唯一能读到的失败细节
+        print("::error::{} — {}".format(name, detail))
 
 
 def http(method, url, body=None, headers=None, raw=False):
@@ -146,6 +151,35 @@ def seed():
     )
 
 
+JOB_URL = PAYMENT + "/internal/payments/query/job"
+
+
+def job(action="", method="POST"):
+    """查/暂停/恢复定时主动查单的门闩。"""
+    url = JOB_URL + ("/" + action if action else "")
+    st, body = http(method, url, headers={"X-Internal-Key": INTERNAL_KEY})
+    if st != 200:
+        raise RuntimeError(
+            "门闩接口 {} 返回 {}: {}（payment 是不是还没升到带 /query/job 的版本？）".format(
+                action or "状态", st, body
+            )
+        )
+    return body["data"] or {}
+
+
+def wait_skipped_round(baseline, timeout=150):
+    """等定时任务撞上门闩（fixedDelay 60s、一轮最多 20s，所以最坏一分钟后才有下一次）。"""
+    deadline = time.time() + timeout
+    waited = 0.0
+    while time.time() < deadline:
+        now = int(job(method="GET").get("skippedRounds", 0))
+        if now > baseline:
+            return now - baseline, waited
+        time.sleep(3)
+        waited += 3
+    return 0, waited
+
+
 def reset_counts():
     http("POST", PAYMENT + "/internal/mock-channel/query-counts/reset", headers={"X-Internal-Key": INTERNAL_KEY})
 
@@ -171,12 +205,21 @@ def main():
     if stale:
         print("  注意：清掉了上次留下的 {} 笔造数（上一次没跑完？）".format(stale))
     original = read_nacos()
+    gate = {}
     try:
-        return run_checks(original)
+        gate = job("pause")
+        if gate.get("paused") is not True or gate.get("running") is not False:
+            raise RuntimeError("暂停没生效，定时任务还在跑：{}".format(gate))
+        return run_checks(original, gate)
     except KeyboardInterrupt:
         print("\n中断，正在清理…")
         return 130
     finally:
+        if gate.get("paused"):
+            try:
+                job("resume")
+            except Exception as ex:  # noqa: BLE001
+                print("恢复定时查单失败：{}（手工调 POST {} 补一下）".format(ex, JOB_URL + "/resume"))
         try:
             current = read_nacos()
             publish_nacos(with_delay(current if current is not None else original or "", 0))
@@ -186,7 +229,15 @@ def main():
         clear_cursor()
 
 
-def run_checks(original):
+def run_checks(original, gate):
+    check(
+        "A 暂停定时查单（等正在跑的一轮收尾）",
+        gate.get("paused") is True and gate.get("running") is False,
+        "paused={} running={} 已累计跳过 {} 轮".format(
+            gate.get("paused"), gate.get("running"), gate.get("skippedRounds")
+        ),
+    )
+    baseline = int(gate.get("skippedRounds", 0))
     # 先把渠道调慢，再清游标、造数——三者紧挨着，第 1 轮才不会被定时任务插队推走游标
     publish_nacos(with_delay(original or "", SLOW_MILLIS))
     time.sleep(2)
@@ -194,7 +245,7 @@ def run_checks(original):
     clear_cursor()
     seed()
     total = sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QF-%';")
-    check("A 造了 {} 笔跨窗口的待查单".format(ROWS), total == str(ROWS), "25 分钟前 → 3.5 分钟前均匀分布")
+    check("B 造了 {} 笔跨窗口的待查单".format(ROWS), total == str(ROWS), "25 分钟前 → 3.5 分钟前均匀分布")
 
     reset_counts()
 
@@ -220,7 +271,7 @@ def run_checks(original):
         )
 
     check(
-        "B 三轮都跑完了",
+        "C 三轮都跑完了",
         len(per_round) == ROUNDS and all(len(x) > 0 for x in per_round),
         "{} 轮各 {} 笔".format(ROUNDS, [len(x) for x in per_round]),
     )
@@ -228,7 +279,7 @@ def run_checks(original):
     oldest_batch = set(range(1, 21))
     covered = set().union(*per_round)
     check(
-        "C 最老的 20 笔必须被查到",
+        "D 最老的 20 笔必须被查到",
         oldest_batch.issubset(covered),
         "最老的 20 笔里只覆盖了 {} 笔（倒序实现会一笔都轮不到）".format(len(oldest_batch & covered)),
     )
@@ -241,10 +292,22 @@ def run_checks(original):
     # 前进性很稳：每轮覆盖的最老 n 必须比上一轮至少推进 5 个位置。真正的失败形态是每轮都从
     # 同一批开始，那时 min 不动。
     check(
-        "D 相邻两轮在往前推进",
+        "E 相邻两轮在往前推进",
         all(g >= 5 for g in gaps),
         "各轮最老 n={}（每轮推进 {}），相邻重复 {} 笔".format(oldest, gaps, overlaps),
     )
+    # 这里才是"暂停真的有用"的证据：定时任务每 60 秒一次，暂停期间它应该一次都进不来
+    blocked, waited = wait_skipped_round(baseline)
+    check(
+        "F 暂停期间定时轮次被门闩挡住",
+        blocked >= 1,
+        "等了 {:.0f}s，被挡 {} 轮（累计 {} 轮）".format(waited, blocked, baseline + blocked),
+    )
+    print("  注意：C~E 三轮期间定时任务没插队，游标只由本轮推进")
+
+    left = cleanup()
+    check("G 造数清干净", left > 0 and sql("SELECT COUNT(*) FROM t_payment WHERE payment_no LIKE 'PAY-QF-%';") == "0",
+          "清掉 {} 笔".format(left))
     return 1 if failed else 0
 
 

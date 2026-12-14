@@ -288,7 +288,11 @@ jobs:
       # 渠道慢到一轮查不完时，倒序"最新优先"会让最老的单永远轮不到，滑出 30 分钟窗口
       # 就等于永久丢失。这一步造 100 笔跨窗口的单，连跑三轮，断言最老的 20 笔被覆盖到、
       # 且相邻两轮不反复查同一批（游标存在 Redis 里）。
+      # 先暂停 60 秒一轮的定时查单（/internal/payments/query/job/pause）：它和本轮共用同一个
+      # 游标，插一轮就把"最老的 20 笔"推走——这一步历史上两次红都是这么来的。
+      # 最后一项等定时任务撞门闩，最坏要等两分钟，所以给了 5 分钟超时。
       - name: 主动查单的公平性（预算不够时最老的单也得轮到）
+        timeout-minutes: 6
         run: python3 scripts/verify-query-fairness.py
       - name: 僵尸单清理的公平性（队头清不动的单不能堵死后面的）
         run: python3 scripts/verify-zombie-fairness.py
