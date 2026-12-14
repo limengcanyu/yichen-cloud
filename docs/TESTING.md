@@ -2983,3 +2983,46 @@ retry_once()                                       # 这时 released=0 才是可
   而且红得莫名其妙。断言要盯住自己造的那笔。
 - 脚本要给 CI 留可读的失败细节：`print("::error::...")` 会变成 check-run 的 annotation，
   而 `actions/runs/{id}/logs` 匿名是 403。
+
+## 暂停时长：0/1 之外的三个数（`scripts/verify-query-job-gate-metrics.py`，10 项）
+
+| 指标 | 含义 | 用途 |
+| --- | --- | --- |
+| `yichen_payment_query_job_paused` | 0/1 | 有/没有暂停 |
+| `yichen_payment_query_job_pause_seconds` | 本次已暂停秒数（未暂停 0） | 看板直接显示"停了 N 秒"；critical 规则按它分级 |
+| `yichen_payment_query_job_last_pause_seconds` | 最近一次完整暂停时长 | 复盘："那次忘了恢复，停了 38 分钟" |
+| `yichen_payment_query_job_pause_count` | 累计暂停次数 | 分辨"偶尔暂停"和"一直在被暂停" |
+
+### 重复 pause 不重置起点
+
+```java
+if (!paused.getAndSet(true)) {   // 只有从"没暂停"翻到"暂停"才记起点、才 +1
+    pauseCount.incrementAndGet();
+    pauseStartedAt.set(System.currentTimeMillis());
+}
+```
+
+脚本重跑、运维手滑点两下，都不该把"已经停了 47 分钟"清零——那正是最该留住的数字。
+单测 `should_not_restart_timer_when_paused_twice` 钉住这一条。
+
+### 两层告警
+
+| 规则 | 表达式 | for | 级别 | 语义 |
+| --- | --- | --- | --- | --- |
+| `YichenQueryJobPaused` | `paused > 0` | 10m | warning | 停太久，大概不是"正在跑验证" |
+| `YichenQueryJobPausedLong` | `pause_seconds > 3600` | 1m | critical | 停了 1 小时，人可能已经走了 |
+
+第二个用 `pause_seconds` 而不是 `paused ... for 1h`：`for` 是"连续满足 1 小时"，中间只要恢复过一次就重新计时；
+`pause_seconds` 是门闩自己记的**这一段**停了多久，语义一致但告警文本能带上具体秒数。
+
+### 踩坑记录
+
+- **`sed -i` 会换 inode，单文件 bind mount 会断**。`sed -i '' s/x/y/ deploy/prometheus/rules.yml` 之后，
+  容器里 `/etc/prometheus/rules.yml` 变成 dangling：`docker exec cat` 报 No such file，
+  Prometheus reload 报 `loading groups failed ... no such file or directory`，但 `ls` 还列得出文件名。
+  现象是"SIGHUP 之后规则没更新"，很容易误判成 YAML 写错。改这类被单文件挂载的配置，用
+  `python open(...,'w')` 或 `cp`（就地写，inode 不变），或者改完 `docker compose up -d --force-recreate prometheus`。
+- 重建 prometheus 之后 `/tmp` 里的 `rules_test.yml` 也没了（容器重建 = 新文件系统），
+  `promtool test rules` 前要重新 `docker cp`。
+- 新规则刚加载时 `health` 是 `unknown`，要等一个 `evaluation_interval`（这里 30s~1m）才变 `ok`。
+  脚本 D/J 项如果紧接着 reload 就跑，会读到 unknown——本地验证时等 40 秒再查。

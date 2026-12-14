@@ -91,7 +91,7 @@ yichen-cloud
 │   ├── verify-stock-release-quantity.py # 库存回补按流水数量 · 下游挂了不标记（8 项）
 │   ├── verify-stock-release-missing-items.py # 明细缺失不算已回补：失败计数并进毒单清单（6 项）
 │   ├── verify-backlog-metrics.py # 积压指标与告警规则：毒单/悬单能被抓取和告警（8 项）
-│   ├── verify-query-job-gate-metrics.py # 暂停能被看见：paused 指标 + 忘恢复的告警（7 项）
+│   ├── verify-query-job-gate-metrics.py # 暂停能被看见：paused/时长指标 + 两层告警（10 项）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -110,7 +110,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 244 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 247 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 

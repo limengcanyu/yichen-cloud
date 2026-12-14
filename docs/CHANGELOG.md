@@ -3,6 +3,38 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-14（第七十四轮）：0/1 只知道"停了"，不知道"停了多久"
+
+第七十三轮让 `paused` 能被看见，但它只有 0 和 1。告警里 `paused > 0 for 10m` 说的是"已经停了十分钟以上"，
+看板上也只有一个"暂停中"的红点——出了事故复盘要写"那次忘了恢复，停了多久"，翻不出来。
+
+这轮把时长补上：
+
+- `QueryJobGate`：`pauseStartedAt`（本次起点）、`pausedSeconds()`（暂停中实时算，未暂停 0）、
+  `lastPauseSeconds()`（最近一次完整暂停的时长）、`pauseCount()`（累计次数）。
+- **重复 pause 不重置起点**：`pause()` 里先 `paused.getAndSet(true)`，只有从"没暂停"翻到"暂停"时才记起点、
+  才把次数 +1。脚本重跑、运维手滑点两下，都不该把"已经停了 47 分钟"清零——那正是最该留住的数字。
+- 新指标：`yichen_payment_query_job_pause_seconds`（实时秒数）、`_last_pause_seconds`（上次时长）、
+  `_pause_count`（累计次数）。依旧是 Gauge 直读内存，不刷新、不查库。
+- 新规则 `YichenQueryJobPausedLong`：`yichen_payment_query_job_pause_seconds > 3600`，`for: 1m`，`severity: critical`。
+  和原来的 `YichenQueryJobPaused`（`paused > 0 for 10m`，warning）形成两层：10 分钟大概是"正在跑验证"，
+  1 小时则大概率是忘了或者人已经走了。描述里带 `{{ $value }}`，告警文本直接是"已暂停 3700 秒"。
+
+**验证**（`scripts/verify-query-job-gate-metrics.py` 从 7 项扩到 10 项）：
+
+- H：暂停 12 秒后 `pause_seconds=12.0`、`pause_count=2.0`；
+- I：resume 后 `pause_seconds=0`、`last_pause_seconds=12.0`（当前值归零，历史留下）；
+- J：`YichenQueryJobPausedLong` health=ok。
+- 实测 `10/10`。
+- 负向两处：`pausedSeconds()` 改成恒 `0` 重建 → `9/10`，H 红（`pause_seconds=0.0`）；
+  `for: 1m` 改 `10m` → promtool 在 `eval_time: 8m` 处 `FAILED`（该报没报）。
+
+**顺手记一个本地环境的坑**：负向验证用 `sed -i ''` 改过 `rules.yml`，`sed -i` 是"写临时文件再 rename"，
+宿主机 inode 变了，而 compose 是**单文件 bind mount**，容器里挂载点变成 dangling——`docker exec cat` 报
+No such file，Prometheus reload 报 `loading groups failed`，但 `docker exec ls` 还列得出文件名。
+表现出来的现象是"SIGHUP 之后规则没更新"，很容易误判成 YAML 写错。修法是重建 prometheus 容器，
+或者改文件时用 `python open(...,'w')` / `cp` 这种就地写（不动 inode）。已记进 `docs/TESTING.md`。
+
 ## 2026-12-14（第七十三轮补）：库存回补脚本在 CI 上红了——`compose stop` 返回不等于进程已退出
 
 第七十三轮的 CI 在第 35 步 `verify-stock-release-quantity.py` 红了，第 36 步起全部 skipped。
