@@ -13,8 +13,6 @@ import com.yichen.api.dto.PaymentCreateRequest;
 import com.yichen.api.dto.PaymentCreateResponse;
 import com.yichen.api.dto.ProductDTO;
 import com.yichen.api.dto.RefundInfoDTO;
-import com.yichen.api.event.OrderCreatedPayload;
-import com.yichen.api.event.OrderItemPayload;
 import com.yichen.common.cache.CacheKeys;
 import com.yichen.common.cache.RedisCacheHelper;
 import com.yichen.common.core.api.PageQuery;
@@ -24,9 +22,6 @@ import com.yichen.common.core.context.UserContext;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
 import com.yichen.common.data.support.PageConverter;
-import com.yichen.common.mq.event.EventEnvelope;
-import com.yichen.common.mq.event.KafkaTopics;
-import com.yichen.common.mq.publisher.DomainEventPublisher;
 import com.yichen.order.dto.CreateOrderRequest;
 import com.yichen.order.dto.OrderItemRequest;
 import com.yichen.order.dto.OrderItemResponse;
@@ -36,7 +31,6 @@ import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.entity.OrderItemEntity;
 import com.yichen.order.mapper.OrderMapper;
 import com.yichen.order.support.OrderCreateBudget;
-import com.yichen.order.support.OrderEventDispatcher;
 import com.yichen.order.support.OrderNoGenerator;
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -74,10 +68,8 @@ public class OrderService {
     private final InventoryClient inventoryClient;
     private final PaymentClient paymentClient;
     private final RefundClient refundClient;
-    private final DomainEventPublisher eventPublisher;
     private final RedisCacheHelper cacheHelper;
     private final OrderCreateBudget createBudget;
-    private final OrderEventDispatcher eventDispatcher;
 
     public OrderService(
             OrderMapper orderMapper,
@@ -87,10 +79,8 @@ public class OrderService {
             InventoryClient inventoryClient,
             PaymentClient paymentClient,
             RefundClient refundClient,
-            DomainEventPublisher eventPublisher,
             RedisCacheHelper cacheHelper,
-            OrderCreateBudget createBudget,
-            OrderEventDispatcher eventDispatcher) {
+            OrderCreateBudget createBudget) {
         this.orderMapper = orderMapper;
         this.persistService = persistService;
         this.stockReleaseService = stockReleaseService;
@@ -98,10 +88,8 @@ public class OrderService {
         this.inventoryClient = inventoryClient;
         this.paymentClient = paymentClient;
         this.refundClient = refundClient;
-        this.eventPublisher = eventPublisher;
         this.cacheHelper = cacheHelper;
         this.createBudget = createBudget;
-        this.eventDispatcher = eventDispatcher;
     }
 
     public OrderResponse create(CreateOrderRequest request, String idempotencyKey) {
@@ -155,7 +143,7 @@ public class OrderService {
                         ErrorCode.SERVICE_UNAVAILABLE);
                 persistService.attachPayment(orderNo, payment.paymentNo());
 
-                publishOrderCreated(orderNo, userId, totalAmount, items);
+                // 事件已随订单一起写进 outbox（同事务），这里不再碰 Kafka
                 log.info("下单成功 orderNo={} userId={} amount={}", orderNo, userId, totalAmount);
                 return new OrderResponse(
                         orderNo,
@@ -295,18 +283,6 @@ public class OrderService {
                 .map(order -> new StockReleaseStuckItem(
                         order.getOrderNo(), order.getReleaseAttempts(), order.getTotalAmount(), order.getCreateTime()))
                 .toList();
-    }
-
-    private void publishOrderCreated(String orderNo, Long userId, BigDecimal totalAmount, List<OrderItemEntity> items) {
-        List<OrderItemPayload> payloads = items.stream()
-                .map(item -> new OrderItemPayload(
-                        item.getProductId(), item.getProductName(), item.getQuantity(), item.getPrice()))
-                .toList();
-        OrderCreatedPayload payload = new OrderCreatedPayload(orderNo, userId, totalAmount, payloads);
-        EventEnvelope envelope = EventEnvelope.of("ORDER_CREATED", orderNo, payload);
-        // 必须异步：KafkaTemplate.send 在拿不到元数据时会按 max.block.ms 阻塞调用线程，
-        // 调大这个值原本是为了"别丢消息"，结果会把下单请求拖过网关超时（详见 OrderEventDispatcher）
-        eventDispatcher.dispatch(() -> eventPublisher.publish(KafkaTopics.ORDER_CREATED, envelope));
     }
 
     /**

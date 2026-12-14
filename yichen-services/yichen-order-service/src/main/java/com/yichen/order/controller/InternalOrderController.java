@@ -2,8 +2,10 @@ package com.yichen.order.controller;
 
 import com.yichen.api.dto.OrderStatusDTO;
 import com.yichen.common.core.api.Result;
+import com.yichen.order.dto.OrderEventOutboxItem;
 import com.yichen.order.dto.StockReleaseStuckItem;
 import com.yichen.order.job.OrderTimeoutCloseJob;
+import com.yichen.order.service.OrderEventOutboxService;
 import com.yichen.order.service.OrderService;
 import java.util.List;
 import org.slf4j.Logger;
@@ -32,10 +34,17 @@ public class InternalOrderController {
 
     private final Environment environment;
 
-    public InternalOrderController(OrderService orderService, OrderTimeoutCloseJob closeJob, Environment environment) {
+    private final OrderEventOutboxService outboxService;
+
+    public InternalOrderController(
+            OrderService orderService,
+            OrderTimeoutCloseJob closeJob,
+            Environment environment,
+            OrderEventOutboxService outboxService) {
         this.orderService = orderService;
         this.closeJob = closeJob;
         this.environment = environment;
+        this.outboxService = outboxService;
     }
 
     /** 库存对账用：这条 DEDUCT 流水对应的订单在不在 */
@@ -59,6 +68,38 @@ public class InternalOrderController {
         }
         return Result.ok(orderService.statusOf(orderNo));
     }
+
+    /**
+     * 重试用尽、只能人工处理的订单事件。
+     *
+     * <p>和库存回补毒单、退款 FAILED 是同一类缺口：自动重试放弃之后，如果连清单都没有，
+     * 这事就等于消失了——商品销量永远少算，还没人知道是哪几单。
+     */
+    @GetMapping("/events/dead")
+    public Result<List<OrderEventOutboxItem>> deadEvents(
+            @RequestParam(value = "limit", defaultValue = "100") int limit) {
+        return Result.ok(outboxService.findDeadViews(limit));
+    }
+
+    /** 把 DEAD 的事件重新打开，交给中继再投一次（次数归零、立刻可投） */
+    @PostMapping("/events/reopen")
+    public Result<Integer> reopenEvents(@RequestParam(value = "limit", defaultValue = "100") int limit) {
+        int reopened = outboxService.reopenDead(limit);
+        log.info("订单事件重新打开待投递 count={}", reopened);
+        return Result.ok(reopened);
+    }
+
+    /** 当前积压：pending 是"还会自己好"，dead 是"只能人工" */
+    @GetMapping("/events/summary")
+    public Result<OutboxSummary> outboxSummary() {
+        return Result.ok(new OutboxSummary(
+                outboxService.countByStatus(OrderEventOutboxService.STATUS_PENDING),
+                outboxService.countByStatus(OrderEventOutboxService.STATUS_DEAD),
+                outboxService.countByStatus(OrderEventOutboxService.STATUS_SENT)));
+    }
+
+    /** outbox 三个状态的数量 */
+    public record OutboxSummary(long pending, long dead, long sent) {}
 
     /**
      * 手动跑一轮库存回补。

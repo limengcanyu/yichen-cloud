@@ -2,8 +2,13 @@ package com.yichen.order.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.yichen.api.event.OrderCreatedPayload;
+import com.yichen.api.event.OrderItemPayload;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
+import com.yichen.common.mq.codec.EventEnvelopeCodec;
+import com.yichen.common.mq.event.EventEnvelope;
+import com.yichen.common.mq.event.KafkaTopics;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.entity.OrderItemEntity;
 import com.yichen.order.mapper.OrderItemMapper;
@@ -31,10 +36,18 @@ public class OrderPersistService {
 
     private final OrderMapper orderMapper;
     private final OrderItemMapper orderItemMapper;
+    private final OrderEventOutboxService outboxService;
+    private final EventEnvelopeCodec codec;
 
-    public OrderPersistService(OrderMapper orderMapper, OrderItemMapper orderItemMapper) {
+    public OrderPersistService(
+            OrderMapper orderMapper,
+            OrderItemMapper orderItemMapper,
+            OrderEventOutboxService outboxService,
+            EventEnvelopeCodec codec) {
         this.orderMapper = orderMapper;
         this.orderItemMapper = orderItemMapper;
+        this.outboxService = outboxService;
+        this.codec = codec;
     }
 
     @Transactional(rollbackFor = Exception.class)
@@ -50,7 +63,26 @@ public class OrderPersistService {
         order.setRemark(remark);
         orderMapper.insert(order);
         items.forEach(orderItemMapper::insert);
+        // 事件与订单同一个事务：提交了单就一定发得出去（可能晚几秒，由 OrderEventRelayJob 补）
+        enqueueOrderCreated(order, items);
         return order;
+    }
+
+    /**
+     * 把 {@code ORDER_CREATED} 事件写进本地消息表。信封在**写库这一刻**就定稿（eventId 固定），
+     * 之后无论重试多少次，消费端看到的都是同一个 eventId，幂等才有依据。
+     */
+    private void enqueueOrderCreated(OrderEntity order, List<OrderItemEntity> items) {
+        List<OrderItemPayload> payloads = items.stream()
+                .map(item -> new OrderItemPayload(
+                        item.getProductId(), item.getProductName(), item.getQuantity(), item.getPrice()))
+                .toList();
+        EventEnvelope envelope = EventEnvelope.of(
+                "ORDER_CREATED",
+                order.getOrderNo(),
+                new OrderCreatedPayload(order.getOrderNo(), order.getUserId(), order.getTotalAmount(), payloads));
+        outboxService.enqueue(
+                envelope.eventId(), KafkaTopics.ORDER_CREATED, order.getOrderNo(), codec.encode(envelope));
     }
 
     @Transactional(rollbackFor = Exception.class)

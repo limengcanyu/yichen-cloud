@@ -17,11 +17,9 @@ import com.yichen.common.core.context.LoginUser;
 import com.yichen.common.core.context.UserContext;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
-import com.yichen.common.mq.publisher.DomainEventPublisher;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.mapper.OrderMapper;
 import com.yichen.order.support.OrderCreateBudget;
-import com.yichen.order.support.OrderEventDispatcher;
 import java.math.BigDecimal;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
@@ -40,10 +38,8 @@ class OrderServiceCancelTest {
     private final InventoryClient inventoryClient = mock(InventoryClient.class);
     private final PaymentClient paymentClient = mock(PaymentClient.class);
     private final RefundClient refundClient = mock(RefundClient.class);
-    private final DomainEventPublisher eventPublisher = mock(DomainEventPublisher.class);
     private final RedisCacheHelper cacheHelper = mock(RedisCacheHelper.class);
     private final OrderCreateBudget createBudget = mock(OrderCreateBudget.class);
-    private final OrderEventDispatcher eventDispatcher = mock(OrderEventDispatcher.class);
     private final OrderService orderService = new OrderService(
             orderMapper,
             persistService,
@@ -52,10 +48,8 @@ class OrderServiceCancelTest {
             inventoryClient,
             paymentClient,
             refundClient,
-            eventPublisher,
             cacheHelper,
-            createBudget,
-            eventDispatcher);
+            createBudget);
 
     @BeforeEach
     void setUp() {

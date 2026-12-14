@@ -5,6 +5,9 @@ import com.yichen.common.mq.event.EventEnvelope;
 import com.yichen.common.mq.event.KafkaTopics;
 import jakarta.annotation.PreDestroy;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -113,6 +116,32 @@ public class DomainEventPublisher {
         Thread thread = warmUpThread;
         if (thread != null) {
             thread.interrupt();
+        }
+    }
+
+    /**
+     * 同步发送并等 broker 确认，给事务性 outbox 的中继用。
+     *
+     * <p>必须同步：中继要靠返回值决定"标记 SENT 还是记一次失败"，而
+     * {@link #publish(String, EventEnvelope)} 是 fire-and-forget，回调到达时
+     * 这一轮早就跑完了，标记就成了拍脑袋。
+     *
+     * <p>{@code timeoutMillis} 覆盖"send() 自己按 max.block.ms 阻塞"之后的等待，
+     * 两者叠加才是这条事件最坏占用的时间——中继是定时任务，卡住会耽误后面的事件。
+     *
+     * <p>失败只打日志、返回 false，不抛异常：调用方是批量中继，一条失败不能让整批停摆。
+     */
+    public boolean publishRaw(String topic, String bizKey, String message, long timeoutMillis) {
+        try {
+            kafkaTemplate.send(topic, bizKey, message).get(Math.max(timeoutMillis, 1), TimeUnit.MILLISECONDS);
+            return true;
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (ExecutionException | TimeoutException | RuntimeException ex) {
+            // 文案保持「事件发送失败」，脚本的反向证据一直认这个说法
+            log.warn("事件发送失败 topic={} bizKey={}（由 outbox 中继重试）", topic, bizKey, ex);
+            return false;
         }
     }
 

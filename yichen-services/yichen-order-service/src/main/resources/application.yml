@@ -114,6 +114,13 @@ yichen:
       enabled: true
       initial-delay: 45s
       interval: 60s
+    # 订单事件本地消息表（outbox）：落单与事件同事务，由中继补投，不再"发不出去就丢"
+    outbox:
+      enabled: true
+      relay-initial-delay: 20s
+      relay-interval: 2s
+      metrics-initial-delay: 20s
+      metrics-interval: 30s
   security:
     jwt:
       secret: ${JWT_SECRET:eWljaGVuLWNsb3VkLWxvY2FsLWRldi1zZWNyZXQtMDE=}

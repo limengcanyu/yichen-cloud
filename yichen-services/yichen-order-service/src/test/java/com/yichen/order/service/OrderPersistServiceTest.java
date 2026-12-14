@@ -3,6 +3,8 @@ package com.yichen.order.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -14,10 +16,13 @@ import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.yichen.common.core.enums.ErrorCode;
 import com.yichen.common.core.exception.BizException;
+import com.yichen.common.mq.codec.EventEnvelopeCodec;
+import com.yichen.common.mq.event.KafkaTopics;
 import com.yichen.order.entity.OrderEntity;
 import com.yichen.order.entity.OrderItemEntity;
 import com.yichen.order.mapper.OrderItemMapper;
 import com.yichen.order.mapper.OrderMapper;
+import java.math.BigDecimal;
 import java.util.List;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.BeforeAll;
@@ -31,7 +36,10 @@ class OrderPersistServiceTest {
 
     private final OrderMapper orderMapper = mock(OrderMapper.class);
     private final OrderItemMapper orderItemMapper = mock(OrderItemMapper.class);
-    private final OrderPersistService persistService = new OrderPersistService(orderMapper, orderItemMapper);
+    private final OrderEventOutboxService outboxService = mock(OrderEventOutboxService.class);
+    private final EventEnvelopeCodec codec = mock(EventEnvelopeCodec.class);
+    private final OrderPersistService persistService =
+            new OrderPersistService(orderMapper, orderItemMapper, outboxService, codec);
 
     @BeforeAll
     static void initTableInfo() {
@@ -119,5 +127,25 @@ class OrderPersistServiceTest {
         order.setOrderNo(orderNo);
         order.setStatus(status);
         return order;
+    }
+
+    @Test
+    void should_enqueue_order_created_event_in_the_same_transaction_as_the_order() {
+        when(codec.encode(any())).thenReturn("{\"eventId\":\"evt-1\"}");
+
+        OrderItemEntity item = new OrderItemEntity();
+        item.setProductId(1001L);
+        item.setProductName("机械键盘");
+        item.setPrice(new BigDecimal("399.00"));
+        item.setQuantity(2);
+
+        persistService.save("OD-OUTBOX-1", 100L, new BigDecimal("798.00"), "备注", List.of(item));
+
+        verify(orderMapper).insert(any(OrderEntity.class));
+        verify(orderItemMapper).insert(any(OrderItemEntity.class));
+        // 事件与订单在同一个事务里写：只要单落了，事件就一定在表里，等着中继发出去
+        ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
+        verify(outboxService).enqueue(anyString(), eq(KafkaTopics.ORDER_CREATED), eq("OD-OUTBOX-1"), payload.capture());
+        assertThat(payload.getValue()).isNotBlank();
     }
 }

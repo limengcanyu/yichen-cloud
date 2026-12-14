@@ -146,6 +146,31 @@ CREATE TABLE IF NOT EXISTS t_order_item
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COMMENT ='订单明细表';
 
+CREATE TABLE IF NOT EXISTS t_order_event_outbox
+(
+    id              BIGINT      NOT NULL COMMENT '主键',
+    event_id        VARCHAR(64) NOT NULL COMMENT '事件唯一 ID，消费端幂等键，重试时保持不变',
+    topic           VARCHAR(64) NOT NULL COMMENT '目标 topic',
+    biz_key         VARCHAR(64) NOT NULL COMMENT '分区键（order_no），同单事件落同一分区',
+    payload         TEXT        NOT NULL COMMENT '已编码的事件信封 JSON',
+    status          VARCHAR(16) NOT NULL COMMENT 'PENDING 待投递 / SENT 已投递 / DEAD 重试用尽',
+    attempts        INT         NOT NULL DEFAULT 0 COMMENT '投递失败次数',
+    next_retry_time DATETIME    NOT NULL COMMENT '下次可投递时间（指数退避）',
+    last_error      VARCHAR(500)         DEFAULT NULL COMMENT '最近一次失败原因，排查用',
+    create_time     DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time     DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    create_by       BIGINT               DEFAULT NULL,
+    update_by       BIGINT               DEFAULT NULL,
+    deleted         TINYINT     NOT NULL DEFAULT 0,
+    version         INT         NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    -- 一张单一条事件，天然唯一；重放/并发都不会插两条
+    UNIQUE KEY uk_event_id (event_id),
+    -- 中继只捞 status='PENDING' AND next_retry_time <= now() 的少量行
+    KEY idx_due (status, next_retry_time, id)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COMMENT ='订单事件本地消息表（事务性 outbox）';
+
 -- ---------------- 支付库 ----------------
 USE yichen_payment;
 
