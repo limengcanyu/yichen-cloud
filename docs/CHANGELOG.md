@@ -3,6 +3,65 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-14（第七十六轮）：订单事件事务性 outbox —— 发不出去不再丢，只是晚到
+
+第七十五轮把发事件挪出请求线程，解决了"Kafka 慢会拖垮下单"，但代价是投递队列有界（256），
+队列满就**丢事件**：商品销量少算，而且只能靠对账猜是哪几单。这轮换成"落单与事件同事务 + 中继补投"。
+
+**改了什么**
+
+- `deploy/sql/01-schema.sql`：新增 `t_order_event_outbox`（`uk_event_id` 唯一、
+  `idx_due(status, next_retry_time, id)` 撑住"只捞到点的一批"）；
+- 新增 `entity/OrderEventOutboxEntity`、`mapper/OrderEventOutboxMapper`、
+  `service/OrderEventOutboxService`、`job/OrderEventRelayJob`、`metrics/OrderEventOutboxMetrics`、
+  `dto/OrderEventOutboxItem`；
+- `OrderPersistService.save()`：落单、明细、事件行写在**同一个事务**里；信封（`eventId`）在写库这一刻定稿，
+  之后重试多少次都是同一个 ID，消费端幂等才有依据；
+- `OrderService`：删掉 `eventPublisher` / `eventDispatcher` 两个依赖和 `publishOrderCreated()`；
+- **删除** `support/OrderEventDispatcher.java` 及其 4 个单测；
+- `DomainEventPublisher`：新增 `publishRaw(topic, bizKey, message, timeoutMillis)`，同步等 broker ack；
+- `InternalOrderController`：新增 `GET /events/dead`、`POST /events/reopen`、`GET /events/summary`；
+- `application.yml`：`yichen.order.outbox.{enabled, relay-initial-delay, relay-interval,
+  metrics-initial-delay, metrics-interval}`；
+- `deploy/prometheus/rules.yml`：新增 `YichenOrderEventOutboxDead`（`dead > 0` 持续 5 分钟）。
+
+**为什么把异步投递器删掉**
+
+它是"两条路"的一半：请求线程异步发 + 中继补投，同一事件会被发两次（消费端幂等扛得住，但没必要），
+更要紧的是"队列满就丢"那条路还在——等于只解决了阻塞，没解决丢。只留中继之后，请求线程只写一行
+outbox（几十微秒，连队列都不碰），投递失败一律靠表里的 `attempts` 重来。
+
+**两个刻意的实现选择**
+
+1. **状态推进全是条件更新**（`WHERE status='PENDING'`）。中继可能多实例跑，也可能一轮没跑完下一轮就起来；
+   无条件 update 会把"已 SENT"覆盖成 DEAD，等于把发出去的事件再作废一次。`markSent` 返回 false
+   代表"别人先改了"，这是重复投递的正常现象，不计失败。
+2. **同步等 ack**（3 秒）。异步发没法判断该标 SENT 还是该记一次失败，标错哪个方向都是永久错：
+   标 SENT 的不再投（丢），标 PENDING 的会重复投。退避 2/4/8/16/32 秒、封顶 5 分钟，5 次用尽转 DEAD。
+
+**一个实测出来的边界：重试预算约 62 秒**
+
+本地停 Kafka → `docker compose start kafka`，broker 起来加 producer 换元数据要 10 秒以上；
+脚本跑完这一整段，`attempts` 常常已经到顶，事件转 DEAD。这不是缺陷，是预算边界：
+**短抖动自动恢复，长故障进 DEAD 等人工 reopen**（`GET /events/dead` 能看到、`POST /events/reopen` 能救）。
+所以验收脚本不钉"恢复后一定自动补投"，只钉"不许卡在 PENDING"，DEAD 那条路由重开兜住。
+
+**验证**
+
+`scripts/verify-order-outbox.py`（14 项）：A 下单后事件自己变 SENT ／ B `event_id` 唯一键真的拦得住重复插入 ／
+C 停 Kafka 连下 3 单：下单仍是快路径（最慢 74ms）、3 条全留在表里 PENDING 且 attempts 在涨 ／
+D 次数刷到上限 → 转 DEAD、清单与 summary 都能看到 ／ E 起 Kafka 后每条都出结果、不卡 PENDING ／
+F 重开后 `attempts` 归零并最终 SENT、已 SENT 的不被拉回队列、topic offset 按条数增长 ／
+G `pending` / `dead` / `sent_total` 三个指标可抓 ／ H 测试数据清干净。
+
+**负向**：把 3 单里任意一条 outbox 行手工 `DELETE`（模拟第七十五轮"发不出去就丢"的行为），
+C 的「事件一条不丢」立刻红，退出码 1——断言不是空的。
+
+单测 71 → **81**（order 模块）：`OrderEventRelayJobTest` 7、`OrderEventOutboxServiceTest` 6、
+`OrderPersistServiceTest` 同事务 +1、删除 `OrderEventDispatcherTest` 4。全仓合计 **268**
+（README 里原先写的 256 与实测差 12，本轮一并改正）。回归也跑了：
+`verify-mq-down.py`（p50 91ms、库存 57→52、恢复后 offset 增长）、`verify-sales.py` 全通过。
+
 ## 2026-12-14（第七十五轮补二）：Nacos 删配置不触发刷新，恢复时被"删"成了 503
 
 第七十五轮的 CI（run 49263885832）第 48 步新加的 `verify-order-budget.py` 红，

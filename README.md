@@ -93,6 +93,7 @@ yichen-cloud
 │   ├── verify-backlog-metrics.py # 积压指标与告警规则：毒单/悬单能被抓取和告警（8 项）
 │   ├── verify-query-job-gate-metrics.py # 暂停能被看见：paused/时长指标 + 两层告警（10 项）
 │   ├── verify-order-budget.py     # 下单响应预算：预算不足时主动 503，不落单不扣库存（7 项）
+│   ├── verify-order-outbox.py     # 订单事件 outbox：停 Kafka 不丢、恢复补投、DEAD 可重开（14 项）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -111,7 +112,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 256 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 268 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -311,6 +312,7 @@ python3 scripts/verify-grafana.py                            # Grafana 看板：
 python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性 + 自清理（50 秒）
 python3 scripts/verify-close-throughput.py                   # 关单吞吐：200 单积压必须一轮清完（90 秒）
 python3 scripts/verify-order-budget.py                       # 下单响应预算：预算不足 503、不落单不扣库存（60 秒，会改 Nacos）
+python3 scripts/verify-order-outbox.py                       # 订单事件 outbox：停 Kafka 3 单不丢、恢复补投、DEAD 重开（45 秒，会停 kafka）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）
