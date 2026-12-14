@@ -127,6 +127,22 @@ public class OrderEventOutboxService {
                 .toList();
     }
 
+    /**
+     * 删掉已经投递成功、且超过保留期的旧事件。
+     *
+     * <p>outbox 是"发件箱"，不是账本：SENT 的行留着只是为了排查和重放，超过保留期就没有价值了。
+     * 不清理的话一单一行，一年就是几百万行——表本身还查得动（`idx_due` 只碰 PENDING），
+     * 但备份、迁移、DDL 都会跟着变慢。
+     *
+     * <p>**只删 SENT**：PENDING 是还没发出去，DEAD 是等人工重开，这两类删掉就是真丢事件。
+     *
+     * <p>走 mapper 上的原生 {@code DELETE}（见 {@code purgeSentBefore}）：{@code BaseMapper#delete}
+     * 会被 {@code @TableLogic} 改写成打标记，行留在表里，清理等于没做。
+     */
+    public int deleteSentBefore(LocalDateTime cutoff, int limit) {
+        return outboxMapper.purgeSentBefore(cutoff, limit);
+    }
+
     public long countByStatus(String status) {
         return outboxMapper.selectCount(
                 new LambdaQueryWrapper<OrderEventOutboxEntity>().eq(OrderEventOutboxEntity::getStatus, status));

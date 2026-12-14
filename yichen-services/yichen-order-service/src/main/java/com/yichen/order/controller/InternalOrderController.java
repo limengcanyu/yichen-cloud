@@ -4,6 +4,7 @@ import com.yichen.api.dto.OrderStatusDTO;
 import com.yichen.common.core.api.Result;
 import com.yichen.order.dto.OrderEventOutboxItem;
 import com.yichen.order.dto.StockReleaseStuckItem;
+import com.yichen.order.job.OrderEventOutboxCleanupJob;
 import com.yichen.order.job.OrderTimeoutCloseJob;
 import com.yichen.order.service.OrderEventOutboxService;
 import com.yichen.order.service.OrderService;
@@ -35,16 +36,19 @@ public class InternalOrderController {
     private final Environment environment;
 
     private final OrderEventOutboxService outboxService;
+    private final OrderEventOutboxCleanupJob outboxCleanupJob;
 
     public InternalOrderController(
             OrderService orderService,
             OrderTimeoutCloseJob closeJob,
             Environment environment,
-            OrderEventOutboxService outboxService) {
+            OrderEventOutboxService outboxService,
+            OrderEventOutboxCleanupJob outboxCleanupJob) {
         this.orderService = orderService;
         this.closeJob = closeJob;
         this.environment = environment;
         this.outboxService = outboxService;
+        this.outboxCleanupJob = outboxCleanupJob;
     }
 
     /** 库存对账用：这条 DEDUCT 流水对应的订单在不在 */
@@ -87,6 +91,18 @@ public class InternalOrderController {
         int reopened = outboxService.reopenDead(limit);
         log.info("订单事件重新打开待投递 count={}", reopened);
         return Result.ok(reopened);
+    }
+
+    /**
+     * 手动跑一轮 outbox 清理（定时任务 10 分钟一轮，验证脚本等不起）。
+     *
+     * <p>只删超过保留期、且已投递成功的行；PENDING / DEAD 一律不动。
+     */
+    @PostMapping("/events/cleanup")
+    public Result<Integer> cleanupEvents(@RequestParam(value = "batches", defaultValue = "5") int batches) {
+        int deleted = outboxCleanupJob.cleanupNow(batches);
+        log.info("手动触发 outbox 清理 删除={}", deleted);
+        return Result.ok(deleted);
     }
 
     /** 当前积压：pending 是"还会自己好"，dead 是"只能人工" */
