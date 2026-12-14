@@ -274,36 +274,35 @@ def main():
             "E 预算耗尽计数增长", "{}, 等了 {:.0f} 秒".format(metric_detail, cost)
         )
     finally:
-        if original is None:
-            # 原来没有这份配置：删掉，别给后续步骤留一个 1ms 的预算
-            q = urllib.parse.urlencode({"dataId": DATA_ID, "group": GROUP, "tenant": TENANT})
-            try:
-                urllib.request.urlopen(
-                    urllib.request.Request("{}/nacos/v1/cs/configs?{}".format(NACOS, q), method="DELETE"), timeout=30
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        else:
-            publish_nacos_config(original)
-        print("已恢复 Nacos 配置")
+        # 恢复时一律重新发布一份**不含 create-budget** 的内容，而不是删掉整个 dataId：
+        # 客户端对"配置被删除"不一定触发刷新，Environment 里会留着 1ms，
+        # 于是恢复之后下单还是 503（CI 上就这么红的，本地因为 original 非空所以没暴露）。
+        restore = original if original is not None else "yichen:\n  order:\n    timeout-minutes: 15\n"
+        publish_nacos_config(restore)
+        print("已恢复 Nacos 配置（不含 create-budget）")
 
     # F/G 恢复后要能正常下单，且还是快的——证明预算只是把慢请求拦在安全点，没把链路改坏
     recovered = False
     detail = ""
-    for i in range(10):
+    # 配置推送有延迟，给 30 秒；还是不行就把 Nacos 现状打出来
+    for i in range(20):
         st, body, cost = place_order(token, unique_key("budget-restore"))
+        if st != 200:
+            detail = "status={} {}".format(st, body.get("message", ""))
         if st == 200:
             recovered = True
             detail = "status=200 {:.0f}ms".format(cost)
             cancel(token, body["data"]["orderNo"])
             break
-        detail = "status={} {}".format(st, body.get("message", ""))
-        time.sleep(1)
+        time.sleep(1.5)
     if recovered:
         ok("F 配置恢复后下单正常", detail)
         (ok if cost < 3000 else bad)("G 恢复后耗时正常", "{:.0f}ms".format(cost))
     else:
-        bad("F 配置恢复后下单正常", detail)
+        bad(
+            "F 配置恢复后下单正常",
+            "{}；当前 Nacos：{}".format(detail or "20 次都没成功", (read_nacos_config() or "（空）").replace("\n", " | ")),
+        )
         bad("G 恢复后耗时正常", "F 未通过，跳过")
 
     return finish()
