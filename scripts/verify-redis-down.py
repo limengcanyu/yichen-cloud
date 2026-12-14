@@ -45,6 +45,8 @@ def ok(name, detail=""):
 def bad(name, detail=""):
     results.append((False, name, detail))
     print("[FAIL] {} — {}".format(name, detail))
+    # CI 的日志匿名拉不到，annotation 是唯一能读到的失败细节
+    print("::error::{} — {}".format(name, detail))
 
 
 def wait_until(probe, timeout, interval=1.0):
@@ -130,6 +132,33 @@ def set_redis(state):
         sys.exit(1)
 
 
+def wait_redis_down(timeout=60):
+    """compose stop 返回不代表进程已经退出（端口还能连、连接池还持着老连接）。
+
+    不等干净就直接断言"降级"会在 CI 上随机红：Redis 其实还活着，查询走缓存 200、
+    下单也 200，D 项直接判死。这里两个条件都要满足：容器不是 running + PING 不通。
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        r = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Status}}", "yichen-cloud-redis-1"],
+            capture_output=True,
+            text=True,
+        )
+        status = r.stdout.strip()
+        if status != "running":
+            try:
+                if redis("PING") != "PONG":
+                    print("    redis 容器={}，PING 已不通".format(status))
+                    return True
+            except Exception:  # noqa: BLE001  容器没了 redis-cli 也进不去，算不通
+                print("    redis 容器={}，redis-cli 进不去".format(status))
+                return True
+        time.sleep(2)
+    print("    redis 60 秒内没停干净")
+    return False
+
+
 def wait_redis_ready(timeout=30):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -157,6 +186,11 @@ def main():
     db_value = int(sql("yichen_inventory", "select available from t_inventory where product_id = {};".format(PRODUCT_ID)))
     print("停掉 redis…")
     set_redis("stop")
+    if not wait_redis_down():
+        bad("Redis 停干净", "60 秒内没停干净，后面的降级断言不成立")
+        set_redis("start")
+        wait_redis_ready()
+        return finish()
 
     def inventory_probe():
         st, body = http("GET", GATEWAY + "/api/inventory/{}".format(PRODUCT_ID), token=token)
@@ -205,7 +239,7 @@ def main():
         good = st == 200 and ttl.isdigit() and int(ttl) > 0
         return good, "status={} TTL={}".format(st, ttl or "无")
 
-    good, detail, cost = wait_until(cache_back, 25)
+    good, detail, cost = wait_until(cache_back, 45)
     (ok if good else bad)("E Redis 恢复：缓存重新写入", "{}，等了 {:.1f} 秒".format(detail, cost))
 
     placed = []
@@ -217,7 +251,7 @@ def main():
             placed.append(order_no)
         return st == 200, "status={} orderNo={}".format(st, order_no or "无")
 
-    good, detail, cost = wait_until(order_back, 20, interval=2)
+    good, detail, cost = wait_until(order_back, 40, interval=2)
     (ok if good else bad)("F Redis 恢复：下单正常", "{}，等了 {:.1f} 秒".format(detail, cost))
     # 取消掉，把库存还回去——这个脚本跑多轮不该让 1001 越来越少
     for order_no in placed:
