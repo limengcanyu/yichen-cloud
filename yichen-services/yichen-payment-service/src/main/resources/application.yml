@@ -53,7 +53,9 @@ spring:
         # Spring Boot 默认只有 1 个线程，三个 @Scheduled（主动查单 / 退款重试 / 僵尸清理）
         # 抢同一个线程。清理任务一旦卡在下游超时上，退款重试就跟着停——用户退不到钱。
         # 3 个任务各占一条，谁也不等谁。
-        size: 3
+        size: ${SCHEDULING_POOL_SIZE:3}
+      # 日志里一眼区分定时任务和 HTTP 请求线程
+      thread-name-prefix: sched-payment-
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:127.0.0.1:29092}
     producer:

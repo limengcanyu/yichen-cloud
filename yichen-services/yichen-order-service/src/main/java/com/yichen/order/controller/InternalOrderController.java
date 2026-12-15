@@ -12,6 +12,8 @@ import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.env.Environment;
+import org.springframework.scheduling.TaskScheduler;
+import org.springframework.scheduling.concurrent.ThreadPoolTaskScheduler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -37,18 +39,21 @@ public class InternalOrderController {
 
     private final OrderEventOutboxService outboxService;
     private final OrderEventOutboxCleanupJob outboxCleanupJob;
+    private final TaskScheduler taskScheduler;
 
     public InternalOrderController(
             OrderService orderService,
             OrderTimeoutCloseJob closeJob,
             Environment environment,
             OrderEventOutboxService outboxService,
-            OrderEventOutboxCleanupJob outboxCleanupJob) {
+            OrderEventOutboxCleanupJob outboxCleanupJob,
+            TaskScheduler taskScheduler) {
         this.orderService = orderService;
         this.closeJob = closeJob;
         this.environment = environment;
         this.outboxService = outboxService;
         this.outboxCleanupJob = outboxCleanupJob;
+        this.taskScheduler = taskScheduler;
     }
 
     /** 库存对账用：这条 DEDUCT 流水对应的订单在不在 */
@@ -116,6 +121,25 @@ public class InternalOrderController {
 
     /** outbox 三个状态的数量 */
     public record OutboxSummary(long pending, long dead, long sent) {}
+
+    /**
+     * 调度线程池的实测状态。
+     *
+     * <p>为什么要有这个接口：{@code pool-size} 写在 yml 里、"看起来配了"不等于真生效——
+     * 换了个 {@link TaskScheduler} 实现、或者有人又注册了一个同类型 bean，
+     * 都会让它悄悄退回单线程，而单线程的症状（关单晚几分钟）只在故障时才显现。
+     * 验证脚本直接读这里，比查配置文件可靠。
+     */
+    @GetMapping("/scheduler")
+    public Result<SchedulerView> scheduler() {
+        if (taskScheduler instanceof ThreadPoolTaskScheduler pool) {
+            return Result.ok(new SchedulerView(pool.getPoolSize(), pool.getThreadNamePrefix(), pool.getActiveCount()));
+        }
+        return Result.ok(new SchedulerView(-1, taskScheduler.getClass().getSimpleName(), -1));
+    }
+
+    /** 调度线程池：池大小 / 线程名前缀 / 当前在跑的任务数 */
+    public record SchedulerView(int poolSize, String threadNamePrefix, int activeCount) {}
 
     /**
      * 手动跑一轮库存回补。

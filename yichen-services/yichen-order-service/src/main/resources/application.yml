@@ -37,6 +37,16 @@ spring:
       maximum-pool-size: 20
       minimum-idle: 5
       connection-timeout: 3000
+  task:
+    scheduling:
+      pool:
+        # Spring Boot 默认只有 1 条线程，7 个 @Scheduled 全排在同一条上。
+        # OrderEventRelayJob 在 Kafka 不可达时每条事件要等 max.block.ms（500ms），
+        # 一轮一百条就是几十秒——这段时间关单、对账、刷新指标都排不上。
+        # 4 条：一条给中继这种"会被网络拖住"的任务，其余留给准点的业务任务。
+        size: ${SCHEDULING_POOL_SIZE:4}
+      # 日志里一眼区分定时任务和 HTTP 请求线程
+      thread-name-prefix: sched-order-
   data:
     redis:
       host: ${REDIS_HOST:127.0.0.1}
