@@ -101,6 +101,11 @@ services:
     image: openzipkin/zipkin:3
     ports:
       - "9411:9411"
+    # 唯一一个没设上限的容器：容器没有 cgroup 限制时，JVM 默认按宿主机的 1/4 算堆，
+    # runner 上就是 1.7G。它自己涨、别人还等着内存，最先被内核挑走——CI 里它 Exited(3)。
+    mem_limit: 384m
+    environment:
+      JAVA_OPTS: -Xms64m -Xmx256m -XX:+ExitOnOutOfMemoryError
 
   prometheus:
     image: prom/prometheus:v3.5.0
