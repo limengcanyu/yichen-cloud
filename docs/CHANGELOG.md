@@ -3,6 +3,45 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-15（第七十八轮）：七个定时任务挤一条线程 —— 中继卡住，关单跟着停
+
+order 服务有 7 个 `@Scheduled`：超时关单（两个方法）、库存回补重试、outbox 中继、outbox 清理、
+支付对账、两个指标刷新。Spring Boot 的 `@EnableScheduling` **只给一条线程**
+（`spring.task.scheduling.pool.size` 默认 1），这些任务全排在同一条线上。
+
+平时看不出问题——每个任务都是毫秒级。一旦 Kafka 不可达，`OrderEventRelayJob` 每条事件要等
+`max.block.ms`（500ms），一轮最多 100 条、20 秒预算，接下来每 2 秒又是一轮：调度线程被整段占住，
+`OrderTimeoutCloseJob` 一次都轮不上。用户看到的是"到点了单还挂着、库存也没还"。
+
+**改了什么**
+
+- `yichen-order-service/application.yml`：`spring.task.scheduling.pool.size: 4`、
+  `thread-name-prefix: sched-order-`（原来日志里是 `scheduling-1`，分不清是定时任务还是别的）；
+- `yichen-payment-service/application.yml`：池大小原本就是 3（三个任务各一条），这轮补上
+  `thread-name-prefix: sched-payment-`，并把 3 提成 `${SCHEDULING_POOL_SIZE:3}`；
+- `InternalOrderController`：新增 `GET /internal/orders/scheduler`，返回实测的
+  `poolSize / threadNamePrefix / activeCount`——"yml 里配了"不等于"真生效"，脚本读这里；
+- 新增 `scripts/verify-scheduler-isolation.py`（6 项）与 CI 第 51 步（`timeout-minutes: 6`）。
+
+**为什么不是单测**：这件事的行为在容器里——线程池是 Boot 自动配置出来的，单测里手搓一个
+`ThreadPoolTaskScheduler` 只能证明"我会 setPoolSize"。所以钉在实跑上，并且用两个互相独立的证据：
+
+1. `/internal/orders/scheduler` 的 **activeCount 峰值**：4 条线程时中继与关单会同时在跑（峰值 2）；
+   单线程时这个值的上限就是 1——负向不可能蒙过去；
+2. 日志里的**调度线程名**：两条线程名同时出现，说明池子里真的有多条在干活。
+
+**验收（本地实跑）**
+
+- 正向两遍 6/6：停 Kafka → 灌 1200 条 PENDING 积压（每轮 100 条 × 500ms，够连跑十几轮）→
+  下 50 单把 `create_time` 挪到 60 分钟前 → 50 单在 **34s / 37s** 内全部 `CANCELLED`（阈值 90s），
+  `activeCount` 峰值 **2**，日志出现 `sched-order-1` 与 `sched-order-3`。
+- 负向：`SCHEDULING_POOL_SIZE=1` 重建 order → 6 项里 **4 项红**：
+  `91s 内只关了 0/50 单`、`峰值 activeCount=1`、`日志里只有 ['sched-order-1']`。
+  这才是"中继把调度线程占死"的真实后果，不是理论担心。
+
+**回归**：`smoke.py` 26/26、`verify-refund-retry-fairness.py` 7/7（payment 重建后三条线程名
+`sched-payment-1/2/3` 都出现过）。
+
 ## 2026-12-14（第七十七轮补）：outbox 之后，`verify-mq-down.py` 的 offset 断言必然抖（CI run 49291094883）
 
 第 45 步红，annotation 一行：
