@@ -9,7 +9,9 @@
 这个脚本钉五件事：
 
     A 调度线程真的存在（容器内核线程名里有 sched-inventory-*）
-    B 指标 yichen_inventory_reconcile_runs_total >= 1：每轮都计数，空轮也算
+    B **观察窗口内 runs_total 必须再涨一次**——只看到"已经跑过 N 轮"是不够的：
+      N 可能是半小时前攒下的，任务现在停了照样是 N。第八十二轮的 CI 上这一步 0 秒就通过，
+      因为历史计数早就 ≥1，等于什么都没验
     C 日志里出现"库存对账完成"，且每轮一条
     D 对账水位写进了 Redis 并往前推了（证明真的在扫流水，不是空转）
     E 当前进程的日志轮数与指标轮数对得上（防止"计数器涨了但任务没干活"）
@@ -20,7 +22,9 @@
 用法：
     python3 scripts/verify-reconcile-schedule.py
 
-前置：inventory 容器已启动。首轮在启动后 initial-delay（本地 60 秒、CI 20 分钟），脚本最多等 300 秒。
+前置：inventory 容器已启动。等待窗口由容器里的 `RECONCILE_INTERVAL` 推算（interval + 60 秒，
+最多 300 秒），所以脚本会真的等一个调度周期过去。长期挂着跑的栈也能跑——它比的是
+"进入脚本时的计数"和"窗口结束时的计数"，与历史累计无关。
 """
 
 import json
@@ -36,7 +40,10 @@ INVENTORY = os.environ.get("INVENTORY_URL", "http://127.0.0.1:8203")
 CONTAINER = os.environ.get("INVENTORY_CONTAINER", "yichen-cloud-inventory-service-1")
 REDIS_CONTAINER = os.environ.get("REDIS_CONTAINER", "yichen-cloud-redis-1")
 CURSOR_KEY = "yichen:inventory:reconcile:cursor"
-WAIT_RUN_SECONDS = 300
+WAIT_RUN_SECONDS = 300  # 只在读不到容器声明的间隔时兜底
+# 窗口要能盖住"一个完整调度周期"：本地默认 600s 间隔时窗口 660s，
+# 设成固定的 300s 就会在默认配置下误报（间隔比窗口还长，永远等不到）
+MAX_GROWTH_WINDOW = 660
 
 results = []
 
@@ -128,13 +135,40 @@ def redis_cursor():
     return int(value) if value.isdigit() else None
 
 
-def wait_runs_at_least(target, timeout=WAIT_RUN_SECONDS, interval=5.0):
-    deadline = time.time() + timeout
+def declared_interval_seconds():
+    """容器里声明的对账间隔（RECONCILE_INTERVAL=120s / 10m），读不到返回 None。"""
+    env_text = sh("docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", CONTAINER, timeout=30)[1]
+    for line in env_text.splitlines():
+        key, _, value = line.partition("=")
+        if key != "RECONCILE_INTERVAL":
+            continue
+        match = re.match(r"^(\d+)([smh]?)$", value.strip())
+        if not match:
+            return None
+        number, unit = int(match.group(1)), match.group(2) or "s"
+        return number * {"s": 1, "m": 60, "h": 3600}[unit]
+    return None
+
+
+def growth_window_seconds():
+    """窗口取"一个调度周期 + 60 秒余量"。间隔越长等得越久，这是物理下限，不是可以调参绕过的。"""
+    declared = declared_interval_seconds()
+    if declared is None:
+        return WAIT_RUN_SECONDS, "读不到 RECONCILE_INTERVAL，按默认 {} 秒".format(WAIT_RUN_SECONDS)
+    window = min(declared + 60, MAX_GROWTH_WINDOW)
+    return window, "间隔 {} 秒，窗口 {} 秒".format(declared, window)
+
+
+def wait_runs_grow(baseline, timeout, interval=5.0):
+    """等到 runs_total > baseline；返回 (最新值, 实际等待秒数)。"""
+    started = time.time()
     value = metric("yichen_inventory_reconcile_runs_total")
-    while time.time() < deadline and (value is None or value < target):
+    while time.time() - started < timeout:
+        if value is not None and value > baseline:
+            return value, round(time.time() - started, 1)
         time.sleep(interval)
         value = metric("yichen_inventory_reconcile_runs_total")
-    return value
+    return value, round(time.time() - started, 1)
 
 
 def run():
@@ -148,14 +182,24 @@ def run():
             "容器里没有任何 sched-* 线程：@EnableScheduling 没生效，@Scheduled 只是一段没人调用的代码",
         )
 
-    # ---------- B 指标：每轮都计数 ----------
-    runs = wait_runs_at_least(1)
-    if runs is not None and runs >= 1:
-        ok("B 对账至少执行过一轮", "yichen_inventory_reconcile_runs_total={}".format(runs))
+    # ---------- B 观察窗口内必须再涨一次 ----------
+    window, window_note = growth_window_seconds()
+    print("[INFO] 对账观察窗口 {}（{}）".format(window, window_note))
+    baseline = metric("yichen_inventory_reconcile_runs_total")
+    if baseline is None:
+        bad("B 观察窗口内又跑了一轮", "读不到 runs_total，/actuator/prometheus 没起来或指标名改了")
+        return
+    runs, waited = wait_runs_grow(baseline, window)
+    if runs is not None and runs > baseline:
+        ok(
+            "B 观察窗口内又跑了一轮",
+            "runs_total {} → {}，等了 {} 秒（{}）".format(int(baseline), int(runs), waited, window_note),
+        )
     else:
         bad(
-            "B 对账至少执行过一轮",
-            "{} 秒内 runs_total 仍是 {}：任务没被调度".format(WAIT_RUN_SECONDS, runs),
+            "B 观察窗口内又跑了一轮",
+            "{} 秒内 runs_total 一直停在 {}（{}）：任务已经不再执行，"
+            "而「计数 ≥1」只能说明它过去跑过".format(window, int(baseline), window_note),
         )
         return
 
