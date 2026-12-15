@@ -369,6 +369,14 @@ jobs:
         timeout-minutes: 3
         run: python3 scripts/verify-container-health.py
 
+      # promtool 只能证明"规则表达式算得对"，证明不了 Prometheus 真的评估了、
+      # Alertmanager 真的分组了、receiver 真的收到了。这一步停掉 inventory 走完整链路：
+      # 触发（scrape 15s + for 1m + group_wait 10s）→ AM → webhook 落盘 → 恢复后自动解除。
+      # 实测本地 90 秒触发、36 秒解除；CI 上给 8 分钟余量
+      - name: 告警真的推到了接收端（触发 · 分组 · 解除）
+        timeout-minutes: 8
+        run: python3 scripts/verify-alert-delivery.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

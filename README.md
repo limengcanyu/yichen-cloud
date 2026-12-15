@@ -98,6 +98,7 @@ yichen-cloud
 │   ├── verify-scheduler-isolation.py # 调度线程池隔离：中继卡住时关单仍准点（6 项）
 │   ├── verify-reconcile-schedule.py # 库存对账真的在跑：线程 / 窗口内计数必须再涨 / 每轮日志 / Redis 水位（5 项）
 │   ├── verify-container-health.py # 容器体检：退出 / OOM / 自动重启 / 堆参数写反（5 项）
+│   ├── verify-alert-delivery.py   # 告警链路：触发 → AM 分组 → webhook 收到 → 恢复后解除（5 项）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -321,6 +322,7 @@ python3 scripts/verify-outbox-retention.py                    # outbox 保留期
 python3 scripts/verify-scheduler-isolation.py                 # 调度线程隔离：中继卡住关单仍准点（3 分钟，会停 kafka）
 python3 scripts/verify-reconcile-schedule.py                  # 对账任务真在跑：窗口 = 间隔+60 秒（默认 660 秒，CI 180 秒）（5 项）
 python3 scripts/verify-container-health.py                    # 容器体检：退出 / OOM / 自动重启 / 堆参数 + 内存水位（10 秒）
+python3 scripts/verify-alert-delivery.py                     # 告警链路真推送到接收端：触发 ~90 秒 + 解除 ~35 秒（5 项，会停 inventory）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）

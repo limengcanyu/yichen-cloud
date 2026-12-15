@@ -3,6 +3,45 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-15（第八十四轮）：告警链路只在"规则算得对"这一层被验过
+
+上一轮记下了一条经验：**0 秒通过的校验等于没校验**。这一轮先按耗时把 CI 的 60 步排了一遍，
+最短的两步是「并发抢购（20 并发抢 5）」和「退款 FAILED 能被重开」，都显示 0 秒。
+查下来是虚警：前者 20 个请求并行发出、总耗时不足一秒；后者本地跑 4 秒，CI 的 Linux 原生
+Docker 网络上更短——0 秒是取整，不是逻辑短路（脚本里没有任何"看到历史数据就直接通过"的分支）。
+`verify-reconcile-schedule.py` 那种 0 秒才是真问题，因为它里面明确有等待逻辑。
+
+**换个角度审计才有收获：问"这条断言在功能坏掉时会红吗"，而不是看它跑了多久。**
+告警这块立刻暴露一个空洞：CI 里关于告警只有 `promtool test rules`，它验证的是**规则表达式
+算得对**；而"Prometheus 真的评估了 → Alertmanager 真的分组了 → receiver 真的收到了 →
+服务恢复后真的发 resolved"这四段，一段都没验。中间任何一段断掉（`alerting` 段写错、
+receiver 地址不通、容器解析不到宿主），`promtool` 都照样是绿的。
+
+仓库里其实有 `scripts/verify-alert.sh` 做这件事，但它假设服务由 `scripts/start-all.sh`
+在本机以 jar 方式起（Prometheus 抓 `host.docker.internal:8203`、用 `stop-all.sh` 制造故障），
+进了容器就抓不到 target，所以从来没进过 CI。
+
+**新增 `scripts/verify-alert-delivery.py`**（容器版，5 项）：
+
+- A 基线：Prometheus 里 inventory 的 `up=1`；
+- B 停掉 `inventory-service`，接收端在 210 秒内必须收到 firing 的 `YichenServiceDown`；
+- C Alertmanager 的 `/api/v2/alerts` 里也要有——用来区分"规则没命中"和"投递断了"；
+- D 拉回服务并等 healthy，接收端在 150 秒内必须收到 `resolved`（验 `send_resolved`）；
+- E 落盘内容抽查：`alertname` / `instance` / `severity` 都在，且 `instance` 指向 inventory。
+
+**实测**：`B 87.1 秒`后收到 firing、`D 33.1 秒`后收到 resolved，5/5。
+第一次跑 E 是红的：`缺 label: ['instance']（现有 ['alertname','application','severity']）`
+——因为本地还有一条 `YichenRefundUnsettled` 在 firing，它先被投递、label 里没有 instance，
+而 E 取的是"第一条告警"。这是脚本自己的 bug，改成按 `alertname` 过滤后正常。
+
+**负向**：把 `deploy/alertmanager/alertmanager.yml` 的 receiver 端口从 9099 改成 9098 再重启
+Alertmanager，结果 A、C 通过而 B、D、E 全红——`C 通过`正好说明链路断在"Alertmanager → 接收端"
+这一段，而不是规则或 Prometheus 的问题。这种"红在哪一段"的定位能力，是拆成 5 项断言而不是
+一个"端到端通不通"的原因。
+
+`.github/workflows/build.yml` 在容器体检之后加了一步（8 分钟上限），CI 变成 61 步。
+按本地实测（触发 87~90 秒 + 恢复 26~50 秒 + 解除 27~36 秒）预计总时长 23 → 26 分钟左右。
+
 ## 2026-12-15（第八十三轮）：0 秒通过的校验等于没校验
 
 上一轮的 CI 全绿，但第 50 步「库存对账的定时任务真的在跑」**只用了 0 秒**。原因在脚本自己身上：
