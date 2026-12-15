@@ -3,6 +3,52 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-15（第八十二轮）：把堆大小交给环境变量，让 CI 用更小的堆换内存余量
+
+CI runner 只有 7G，本地 15 个容器的上限合计约 9G。上限本身不预留，但**实际占用**（堆 + 非堆 + 线程栈）
+是照实吃掉的，所以真正能腾出余量的办法只有一个：让堆可在部署时下发。本地要留 320m 方便调，
+CI 那边用 256m 换"机器慢一点也不随机 OOM"。
+
+**改动三个文件**：
+
+1. `deploy/docker-compose.yml` 三处参数化，默认值不变（`docker compose config` 逐项核对过）：
+   - `x-java-env.JAVA_OPTS: ${JAVA_OPTS:--Xms128m -Xmx320m -Duser.timezone=Asia/Shanghai}`
+   - nacos `JVM_XMS/JVM_XMX/JVM_XMN` 三个都改成 `${NACOS_JVM_XMS:-512m}` 这种带默认值的写法，
+     并且 **`JVM_XMX` 默认引用 `NACOS_JVM_XMS`**：`${NACOS_JVM_XMX:-${NACOS_JVM_XMS:-512m}}`
+   - kafka `KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx384m}`
+2. `.github/workflows/build.yml` 集成 job 的 `env:` 注入 `JAVA_OPTS=-Xms96m -Xmx256m`、
+   `NACOS_JVM_XMS=256m / XMX=384m / XMN=128m`、`KAFKA_HEAP_OPTS=-Xms192m -Xmx256m`。
+   脚本里的 `$COMPOSE` 和硬编码路径都指向同一个文件、都继承 job env，所以
+   `verify-warmup.py` 重建 payment 时用的也是小堆，不会出现"半个栈两套参数"。
+3. `scripts/verify-container-health.py` 新增第 5 项 E。
+
+**三个坑，都是实测踩出来的**：
+
+- **只降 `-Xmx` 不降 `-Xms`，JVM 连端口都不监听**。第一次按 CI 值重建，nacos 直接
+  `exited (1)`，日志最后一句是 `Initial heap size set to a larger value than the maximum heap size`
+  ——`-Xms512m -Xmx384m`。`-Xms` 是预留、`-Xmx` 是上限，降上限不同时降预留，VM 初始化就退出。
+  所以 nacos 三个变量必须一起给，yml 里也让 XMX 默认跟随 XMS（只覆盖 XMS 也不会炸）。
+- **zipkin 是 Java 堆 OOM，不是 cgroup OOM**。本地跑了一小时零七分后 `Exited (3)`，
+  日志是 `Terminating due to java.lang.OutOfMemoryError: Java heap space`，
+  而 `OOMKilled=false`——内存存储默认保留 **50 万 span**，无界累积把 256m 堆吃干。
+  修：`MEM_MAX_SPANS: ${MEM_MAX_SPANS:-50000}`。
+- **属性名写错不会报错，只会安静地不生效**。我先写成 `-Dzipkin.storage.in-memory.max-spans=50000`，
+  看起来完全合理，灌 322 个 span 后旧 trace 一个没少、也没报任何警告。翻镜像里的
+  `zipkin-server-shared.yml` 才看到真名是 `zipkin.storage.mem.max-spans`（环境变量 `MEM_MAX_SPANS`），
+  注释还写明"超过上限就淘汰最旧的 trace 及其 span"。改成 `MEM_MAX_SPANS=10` 重测：
+  先灌 2 个 span 的 trace A 能查到，再灌 20 个后 A 立刻 404——属性确实生效了。
+
+**体检第 5 项 E**（`-Xms` 不得大于 `-Xmx`）：读的是容器**声明的环境变量**
+（`JAVA_OPTS` / `JVM_XMS,XMX` / `KAFKA_HEAP_OPTS`），不是运行中进程的参数——因为写反时容器
+根本起不来，进程参数无处可读，只有声明值能说明它为什么退；容器在跑时再退回读 `/proc/1/cmdline`。
+负向实测：`NACOS_JVM_XMS=512m NACOS_JVM_XMX=384m` 重建，体检 A、E 同时红，
+E 的文案直接是 `yichen-cloud-nacos-1 -Xms512m > -Xmx384m`。这比只看 `Exited (1)` 再去翻日志快一个数量级。
+
+**实测（本地按 CI 的小堆重建 9 个容器）**：`verify-container-health.py` 5/5（最高水位从
+nacos 98% 降到 69%）、`smoke.py` 26/26、`verify-close-throughput.py` 3/3（200 单 27 秒）、
+`verify-oversell.py` 5/5、`verify-order-list-nplus1.py` 5/5、`verify-trace.py` 8/8（36 span、五方同 trace）。
+测完把本地恢复成默认 320m，`ps` 核对 order 的 `-Xms128m -Xmx320m`。
+
 ## 2026-12-15（第八十一轮）：内存上限是"随手写的数字"，而它决定了谁先死
 
 上一轮体检暴露了一串水位：nacos `752/768MB（98%）`、mysql `500/512MB（98%）`、

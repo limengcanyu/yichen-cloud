@@ -15,6 +15,9 @@
     B 有健康检查的容器都 healthy —— running 不代表能用
     C 没有被 OOM 杀死过的容器（`State.OOMKilled`）
     D 没有容器被自动重启过（`RestartCount == 0`）
+    E 每个 JVM 容器的 `-Xms` 不大于 `-Xmx` —— 写反了 JVM 在初始化阶段就退出，
+      连端口都不监听，日志里只有一句 `Initial heap size set to a larger value
+      than the maximum heap size`（第八十二轮把 nacos XMX 单独降到 384m 时踩到）
 
 另外打印（不判失败，但值得看）：
 
@@ -135,6 +138,65 @@ def java_started_count(name):
     return count
 
 
+def declared_heap(name):
+    """从容器声明的环境变量里读 (-Xms, -Xmx)；容器已退出也能读，这一点很关键。
+
+    nacos 只认 JVM_XMS/JVM_XMX（容器启动脚本拼成 -Xms/-Xmx），Java 服务读 JAVA_OPTS，
+    kafka 读 KAFKA_HEAP_OPTS。写反时容器根本起不来，进程参数无处可读，只能靠这里。
+    """
+    env_text = inspect(name, "{{range .Config.Env}}{{println .}}{{end}}")
+    xms = xmx = None
+    for line in env_text.splitlines():
+        key, _, value = line.partition("=")
+        if key == "JVM_XMS":
+            xms = to_mb(value)
+        elif key == "JVM_XMX":
+            xmx = to_mb(value)
+        elif key in ("JAVA_OPTS", "KAFKA_HEAP_OPTS"):
+            found = parse_flags(value)
+            xms = found[0] if found[0] is not None else xms
+            xmx = found[1] if found[1] is not None else xmx
+    if xms is None or xmx is None:
+        return None
+    return xms, xmx
+
+
+def parse_flags(text):
+    xms = xmx = None
+    for token in text.replace("\\n", " ").split():
+        if token.startswith("-Xms"):
+            xms = to_mb(token[4:])
+        elif token.startswith("-Xmx"):
+            xmx = to_mb(token[4:])
+    return xms, xmx
+
+
+def heap_args(name):
+    """返回容器里 JVM 进程的 (-Xms, -Xmx)，单位统一换算成 MB；拿不到返回 None。"""
+    raw = sh("docker", "exec", name, "sh", "-c", "cat /proc/1/cmdline 2>/dev/null | tr '\\0' '\n'")[1]
+    if not raw.strip():
+        # kafka 是 shell 启动脚本再 exec java，pid 1 不一定是 java：退回 ps 全表找 -Xmx
+        raw = sh("docker", "exec", name, "sh", "-c", "ps -eo args 2>/dev/null | tr ' ' '\n' | grep -E '^-Xm'")[1]
+    xms, xmx = parse_flags(raw)
+    if xms is None or xmx is None:
+        return None
+    return xms, xmx
+
+
+def to_mb(text):
+    text = text.strip().lower()
+    try:
+        if text.endswith("g"):
+            return int(float(text[:-1]) * 1024)
+        if text.endswith("m"):
+            return int(float(text[:-1]))
+        if text.endswith("k"):
+            return int(float(text[:-1]) / 1024)
+        return int(int(text) / 1024 / 1024)  # 纯字节
+    except ValueError:
+        return None
+
+
 def run():
     all_items = containers()
     if not all_items:
@@ -188,6 +250,37 @@ def run():
         bad("D 没有容器被自动重启", "RestartCount>0：{}".format(", ".join(restarted)))
     else:
         ok("D 没有容器被自动重启", "全部 RestartCount=0")
+
+    # ---------- E 堆参数没写反 ----------
+    jvm_containers = ["{}-{}-1".format(PROJECT, s) for s in JAVA_SERIES] + [
+        "{}-nacos-1".format(PROJECT),
+        "{}-kafka-1".format(PROJECT),
+    ]
+    inverted = []
+    unreadable = []
+    seen = []
+    for name in jvm_containers:
+        if not any(i["name"] == name for i in all_items):
+            continue
+        running = any(i["name"] == name and i["state"] == "running" for i in all_items)
+        # 声明值优先（已退出的容器只有它能说明为什么退），进程参数作为兜底
+        pair = declared_heap(name) or (heap_args(name) if running else None)
+        if pair is None:
+            unreadable.append(name)
+            continue
+        xms, xmx = pair
+        if xms is None or xmx is None:
+            unreadable.append(name)
+            continue
+        seen.append("{}=-Xms{}m/-Xmx{}m".format(name.replace(PROJECT + "-", ""), xms, xmx))
+        if xms > xmx:
+            inverted.append("{} -Xms{}m > -Xmx{}m".format(name, xms, xmx))
+    if inverted:
+        bad("E 堆参数没有写反", "XMS 大于 XMX，JVM 会初始化失败：{}".format("，".join(inverted)))
+    else:
+        ok("E 堆参数没有写反", "{} 个 JVM 容器 -Xms <= -Xmx（{}）".format(len(seen), "，".join(seen)))
+        if unreadable:
+            print("[WARN] 读不到堆参数：{}".format(", ".join(unreadable)))
 
     # ---------- 信息：内存最紧张的三个 ----------
     usage = memory_usage()

@@ -3426,3 +3426,28 @@ CI 第 51 步红：`yichen-cloud-zipkin-1(Exited (3) 2 minutes ago)`。zipkin �
 
 负向不用猜：把这个进程的上限压到低于工作集（alertmanager 从 128m → 8m），
 立刻得到 `OOMKilled=true`、`Exited (137)`，体检的 A/C 两条同时红。
+
+## 配错了不会报警，只会"看起来没生效"或"根本起不来"
+
+这一轮给堆大小做参数化时，连着踩了两种完全不同、但都不显眼的失败：
+
+**一种是安静的**：给 zipkin 写 `-Dzipkin.storage.in-memory.max-spans=50000`，语法没问题、
+启动没有警告、服务照常收 span，唯一异常是"上限好像不存在"——灌 322 个 span 后旧 trace 一个没少。
+去镜像里看 `BOOT-INF/classes/zipkin-server-shared.yml` 才知道真名是 `zipkin.storage.mem.max-spans`
+（多写了一层 `in-memory`）。**Spring 的属性绑定对未知键不报错**，这类错只能靠"改一个极端值看行为变不变"
+来验：把上限设成 10，先灌 trace A 能查到，再灌 20 个后 A 变 404，才算证明它生效。
+
+**一种是响亮的但信息很少的**：`-Xms512m` 配 `-Xmx384m`，容器 `exited (1)`，日志几十行脚本回显之后
+只有一句 `Initial heap size set to a larger value than the maximum heap size`。
+只看 `Exited (1)` 会以为镜像坏了。所以体检加了第 5 项：从容器**声明的环境变量**里
+（不是运行中进程，写反时根本没有进程）取 `-Xms/-Xmx` 比较，红的时候直接把
+`-Xms512m > -Xmx384m` 打出来。
+
+两条经验：
+
+1. **任何"上限/阈值"类配置，都要用一个极端值证明它会变**。默认值下"看起来对"不算验证。
+2. **配置写反时优先信任声明值**。进程参数只能证明"现在跑的"，声明值才能解释"为什么没跑起来"。
+
+另外，这一轮的降堆实测顺带确认了功能不受影响：小堆（256m）下 `smoke.py` 26/26、
+`verify-close-throughput.py` 3/3（200 单 27 秒）、`verify-oversell.py` 5/5、
+`verify-order-list-nplus1.py` 5/5、`verify-trace.py` 8/8。
