@@ -45,8 +45,10 @@ jobs:
   integration:
     name: 集成验证（真起全栈）
     runs-on: ubuntu-latest
+    # 全绿时一轮要跑满 53 步、约 24 分钟；原来 25 分钟的上限没有余量，
+    # 尾段任何一步慢一点就整轮 cancelled（第七十九轮补踩到）
+    timeout-minutes: 35
     needs: verify
-    timeout-minutes: 25
     env:
       COMPOSE: docker compose -f deploy/docker-compose.yml
       # runner 上 3306 空闲，用默认端口；脚本读同一个变量，栈与脚本不会错位
@@ -74,10 +76,6 @@ jobs:
       # zipkin / grafana 显式列出：之前只是靠 prometheus 的 depends_on 顺带拉起，
       # 依赖关系一变（比如删掉 prometheus→zipkin），链路和面板验证就会静默失去对象
       - name: 启动全栈
-        # 库存对账首轮推到 20 分钟后：它会真跑（校验步骤在最末），但不和依赖"库存精确差值"的
-        # 断言挤在同一个窗口里——否则同一份代码会因为机器快慢随机变红
-        env:
-          RECONCILE_INITIAL_DELAY: 20m
         run: |
           $COMPOSE up -d mysql redis nacos kafka zipkin \
             gateway auth user-service product-service inventory-service order-service payment-service \
@@ -346,6 +344,13 @@ jobs:
         timeout-minutes: 9
         run: python3 scripts/verify-order-outbox.py
 
+      # inventory 少了 @EnableScheduling 时，@Scheduled 只是一段没人调用的代码。脚本查
+      # 内核线程名 + runs 指标 + 每轮日志 + Redis 水位，四者互为旁证。
+      - name: 库存对账的定时任务真的在跑（线程 / 指标 / 每轮日志 / 水位）
+        # 首轮在启动后 60 秒，此处早已跑过；等不到时才轮询，最多 300 秒
+        timeout-minutes: 6
+        run: python3 scripts/verify-reconcile-schedule.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）
@@ -367,14 +372,6 @@ jobs:
         # 最坏链路：等 Redis 真停 60s + B/C 各 45s + D 30s + E 45s + F 40s，给到 6 分钟
         timeout-minutes: 6
         run: python3 scripts/verify-redis-down.py
-
-      # 放最后：对账首轮在 CI 里被推到 20 分钟后，校验必须排在它后面，否则等到也是白等。
-      # inventory 少了 @EnableScheduling 时 @Scheduled 只是一段没人调用的代码，脚本查
-      # 内核线程名 + runs 指标 + 每轮日志 + Redis 水位，四者互为旁证。
-      - name: 库存对账的定时任务真的在跑（线程 / 指标 / 每轮日志 / 水位）
-        # 首轮 20 分钟后；容器此时已跑二十多分钟，正常一次就中，等不到时轮询 300 秒
-        timeout-minutes: 7
-        run: python3 scripts/verify-reconcile-schedule.py
 
       - name: 失败时导出容器日志
         if: failure()
