@@ -342,6 +342,13 @@ jobs:
         timeout-minutes: 9
         run: python3 scripts/verify-order-outbox.py
 
+      # 库存对账的定时任务必须真的在跑：inventory 少了 @EnableScheduling 时，
+      # @Scheduled 只是一段没人调用的代码。脚本查内核线程名 + runs 指标 + 每轮日志 + Redis 水位。
+      - name: 库存对账的定时任务真的在跑（线程 / 指标 / 每轮日志 / 水位）
+        # 启动 60 秒后首轮；容器通常已跑几分钟，等不到时才需要轮询，给到 4 分钟
+        timeout-minutes: 4
+        run: python3 scripts/verify-reconcile-schedule.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）
