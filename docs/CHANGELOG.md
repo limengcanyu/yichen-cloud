@@ -3,6 +3,30 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-15（第七十八轮补）：改了线程名前缀，把别人写的断言打红了（CI run 49436577334 第 26 步）
+
+第 26 步红，annotation：
+
+```
+G 调度线程池分开了 — 只看到 [] —— 池大小 1 时清理卡住会连带停掉退款重试
+```
+
+**根因**：这条断言在 `verify-payment-feign-timeout.py` 里，从 `actuator/threaddump` 里筛
+`threadName.startswith("scheduling-")`。本轮给 payment 加了 `thread-name-prefix: sched-payment-`，
+线程名从 Boot 默认的 `scheduling-1/2/3` 变成 `sched-payment-1/2/3`，筛选结果为**空**。
+
+断言本身没错（它就是该证明"三个定时任务各占一条线程"），错在把**框架的默认命名**当成了契约。
+命名是我们自己会改的东西，断言应该认"配置后的样子"，并且对新旧两种前缀都宽容。
+
+**修法**：`startswith("sched-payment-") or startswith("scheduling-")`。
+
+**实测**：本地 `verify-payment-feign-timeout.py` 8/8，G 项输出
+`sched-payment-1, sched-payment-2, sched-payment-3`。
+
+**教训**：改一个"看起来只是日志美观"的配置（线程名前缀），也会打红靠字符串匹配写的断言。
+凡是断言里出现框架默认值（线程名、默认表名、默认端口、默认日志文案），都要先想一句
+"这东西是契约，还是我们随时会改的默认值"。
+
 ## 2026-12-15（第七十八轮）：七个定时任务挤一条线程 —— 中继卡住，关单跟着停
 
 order 服务有 7 个 `@Scheduled`：超时关单（两个方法）、库存回补重试、outbox 中继、outbox 清理、

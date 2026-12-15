@@ -244,7 +244,11 @@ def main():
         # actuator 也被 JWT 过滤器挡着，带 token 才读得到
         st, dump = http("GET", PAYMENT + "/actuator/threaddump", token=token, timeout=60)
         names = [t.get("threadName", "") for t in (dump.get("threads") or [])] if st == 200 else []
-        found = sorted({n for n in names if n.startswith("scheduling-")})
+        # 前缀在第七十八轮从 Boot 默认的 scheduling- 改成了 sched-payment-：
+        # 两种都认，否则改一次命名就把这条断言打红（CI run 49436577334 第 26 步）
+        found = sorted(
+            n for n in names if n.startswith("sched-payment-") or n.startswith("scheduling-")
+        )
         if len(found) >= 3:
             ok("G 调度线程池分开了", "{}".format(", ".join(found)))
         else:
