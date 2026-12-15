@@ -3,6 +3,50 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-15（第七十九轮）：库存对账有 `@Scheduled`，却一次都没执行过
+
+`InventoryReconcileJob` 写得很完整：分批扫孤儿扣减流水（BATCH 50、单轮最多 400 批、20 秒预算）、
+跳过 5 分钟内的新流水、6 小时以上的放弃、水位存 Redis 续扫。但它挂在 inventory 服务里，
+而 `InventoryServiceApplication` **没有 `@EnableScheduling`**。
+
+Boot 里 `@Scheduled` 只是一段被调度器扫描的元数据；**没有 `@EnableScheduling` 就不会注册
+`ScheduledAnnotationBeanPostProcessor`，连调度线程池都不会创建**，注解等于注释。
+
+**取证**（不是"看代码觉得应该有"，是查运行时）：
+
+1. inventory 容器 `Up 56 minutes`，`docker logs | grep -c 库存对账` = **0**；
+2. `for f in /proc/1/task/*/comm; do cat $f; done` 里没有任何调度线程——对照 payment 有
+   `sched-payment-1/2/3`，同一个 compose 文件里两个服务的差别就是启动类那一行注解；
+3. `/actuator/threaddump` 在 inventory 没暴露（401/404），所以只能看内核线程名。
+
+也就是说：这段时间里所有"扣了库存但订单最终没成交"的孤儿流水，一条都没被回补过。
+
+**修法**：
+
+- `InventoryServiceApplication` 加 `@EnableScheduling`，并在注释里写清这一轮为什么加；
+- `application.yml` 补 `spring.task.scheduling`：`size: ${SCHEDULING_POOL_SIZE:2}`、
+  `thread-name-prefix: sched-inventory-`——线程名带服务前缀，才可能在日志和 `/proc` 里认出是谁的；
+- `yichen.inventory.reconcile.initial-delay` 从代码里的 600s 提到 60s（配置化）：刚发布的十分钟
+  正是孤儿最多的时候，没必要空窗十分钟。
+
+**顺手补的第二个缺口**：可观测性。原代码只在 `reconciled > 0 || skipped > 0 || abandoned > 0`
+时才打日志，于是"任务在跑但没有孤儿"和"任务根本没跑"在日志里**都是安静的**——这次能发现问题
+纯属运气（对比另一份代码才发现少了注解）。改成：
+
+- 每轮无条件一条 `库存对账完成 水位 {}->{} 扫描={} 回补={} 跳过={} 放弃={}`；
+- 三个 Counter：`yichen_inventory_reconcile_runs_total`（每轮都加，空轮也算）、
+  `_scanned_total`、`_reconciled_total`。
+
+`runs_total` 是关键：它是唯一能区分"在跑"和"没跑"的指标，且**不依赖有没有活干**。
+
+**实测**：重建部署后 75 秒，`/proc` 里出现 `sched-inventory`（Linux `comm` 截断到 15 字符），
+日志 `库存对账完成 水位 0->2132413504601464833 扫描=3050 回补=1 跳过=0 放弃=0`，
+指标 `yichen_inventory_reconcile_runs_total{application="yichen-inventory-service"} 1.0`。
+
+注意那个 `回补=1`：首轮就扫出 **1 条躺了很久的孤儿**，说明这个任务此前确实欠着账。
+
+**验收**：新增 `scripts/verify-reconcile-schedule.py`（5 项），CI 新增一步（4 分钟）。
+
 ## 2026-12-15（第七十八轮补）：改了线程名前缀，把别人写的断言打红了（CI run 49436577334 第 26 步）
 
 第 26 步红，annotation：
