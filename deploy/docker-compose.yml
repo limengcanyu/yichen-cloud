@@ -10,7 +10,9 @@ x-java-env: &java-env
   REDIS_PORT: "6379"
   KAFKA_BOOTSTRAP_SERVERS: kafka:9092
   ZIPKIN_ENDPOINT: http://zipkin:9411/api/v2/spans
-  JAVA_OPTS: "-Xms128m -Xmx320m -Duser.timezone=Asia/Shanghai"
+  # 堆大小可由环境变量覆盖：CI runner 只有 7G 内存，要起 15 个容器，
+  # 那边用 -Xmx256m 换余量；本地默认仍是 320m
+  JAVA_OPTS: ${JAVA_OPTS:--Xms128m -Xmx320m -Duser.timezone=Asia/Shanghai}
   TZ: Asia/Shanghai
 
 services:
@@ -59,9 +61,12 @@ services:
       NACOS_AUTH_TOKEN: "WWljaGVuQ2xvdWROYWNvc1NlY3JldEtleUZvckRldk9ubHkxMjM0NTY="
       NACOS_AUTH_IDENTITY_KEY: "yichen-cloud"
       NACOS_AUTH_IDENTITY_VALUE: "yichen-cloud"
-      JVM_XMS: 512m
-      JVM_XMX: 512m
-      JVM_XMN: 256m
+      # XMS 必须 ≤ XMX，否则 JVM 在初始化阶段就退出（Initial heap size set to a
+      # larger value than the maximum heap size），连端口都不监听。XMX 默认跟着 XMS 走，
+      # 这样只覆盖 XMS 也不会把容器弄成起不来。XMN 同理必须小于 XMS，覆盖时要三个一起给
+      JVM_XMS: ${NACOS_JVM_XMS:-512m}
+      JVM_XMX: ${NACOS_JVM_XMX:-${NACOS_JVM_XMS:-512m}}
+      JVM_XMN: ${NACOS_JVM_XMN:-256m}
     ports:
       - "${NACOS_PORT:-8848}:8848"
       - "9848:9848"
@@ -87,7 +92,7 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_LOG_RETENTION_HOURS: 72
-      KAFKA_HEAP_OPTS: "-Xms256m -Xmx384m"
+      KAFKA_HEAP_OPTS: ${KAFKA_HEAP_OPTS:--Xms256m -Xmx384m}
     ports:
       - "${KAFKA_PORT:-29092}:29092"
     # 镜像默认堆按宿主机算，640m 的上限只是"被压着"，高峰就是 137
@@ -111,6 +116,11 @@ services:
     mem_limit: 384m
     environment:
       JAVA_OPTS: -Xms64m -Xmx256m -XX:+ExitOnOutOfMemoryError
+      # 内存存储默认保留 50 万 span，本地长跑一小时就把 256m 堆吃干（Java heap OOM，
+      # 不是 cgroup OOM，所以 OOMKilled=false、exit 3）。属性名是 zipkin.storage.mem.max-spans
+      # （镜像里 zipkin-server-shared.yml 写明：超过就淘汰最旧的 trace 及其 span），
+      # 写成 in-memory.max-spans 会被静默忽略——已实测
+      MEM_MAX_SPANS: ${MEM_MAX_SPANS:-50000}
 
   prometheus:
     image: prom/prometheus:v3.5.0

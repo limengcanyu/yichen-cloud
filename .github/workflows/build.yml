@@ -53,6 +53,15 @@ jobs:
       COMPOSE: docker compose -f deploy/docker-compose.yml
       # runner 上 3306 空闲，用默认端口；脚本读同一个变量，栈与脚本不会错位
       MYSQL_PORT: '3306'
+      # runner 只有 7G 内存，本地 15 个容器的上限合计约 9G。堆大小按环境变量下发，
+      # 这里比本地默认（320m）再小一档，用余量换「机器慢一点也不随机 OOM」
+      JAVA_OPTS: '-Xms96m -Xmx256m -Duser.timezone=Asia/Shanghai'
+      # nacos 三个必须一起给：XMS 大于 XMX 时 JVM 在初始化阶段就退出
+      # （Initial heap size set to a larger value than the maximum heap size）
+      NACOS_JVM_XMS: 256m
+      NACOS_JVM_XMX: 384m
+      NACOS_JVM_XMN: 128m
+      KAFKA_HEAP_OPTS: '-Xms192m -Xmx256m'
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
