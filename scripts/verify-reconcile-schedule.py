@@ -12,7 +12,10 @@
     B 指标 yichen_inventory_reconcile_runs_total >= 1：每轮都计数，空轮也算
     C 日志里出现"库存对账完成"，且每轮一条
     D 对账水位写进了 Redis 并往前推了（证明真的在扫流水，不是空转）
-    E 日志轮数与指标轮数对得上（防止"计数器涨了但任务没干活"）
+    E 当前进程的日志轮数与指标轮数对得上（防止"计数器涨了但任务没干活"）
+
+另外会打印容器重启次数：`docker logs` 是跨进程累积的，容器重启过就必然"日志 5 轮、指标 1.0"，
+那是重启不是计数错（CI 上真踩到过一次）。
 
 用法：
     python3 scripts/verify-reconcile-schedule.py
@@ -68,9 +71,36 @@ def metric(name):
     return None
 
 
-def reconcile_logs():
-    """容器日志里每一轮"库存对账完成"的行。"""
+def current_process_logs():
+    """只取最后一次启动之后的日志。
+
+    `docker logs` 跨进程累积，而 Micrometer 的计数器只活在当前进程里：容器重启一次，
+    日志就多一份、指标却从 0 重来。按"Started InventoryServiceApplication"切段，
+    两边才是同一个口径（CI 上确实见过日志 5 轮 / 指标 1.0）。
+    """
     code, text = sh("docker", "logs", CONTAINER, timeout=60)
+    if code != 0:
+        return text
+    marker = "Started InventoryServiceApplication"
+    index = text.rfind(marker)
+    return text if index < 0 else text[index:]
+
+
+def process_starts():
+    """日志里出现过几次"启动完成"：>1 就说明这个进程重启过（手动 restart 也数得上）。"""
+    code, text = sh("docker", "logs", CONTAINER, timeout=60)
+    return text.count("Started InventoryServiceApplication") if code == 0 else -1
+
+
+def container_restarts():
+    code, text = sh("docker", "inspect", "-f", "{{.RestartCount}}", CONTAINER, timeout=30)
+    value = text.strip()
+    return int(value) if code == 0 and value.isdigit() else -1
+
+
+def reconcile_logs():
+    """当前进程里每一轮"库存对账完成"的行。"""
+    text = current_process_logs()
     lines = [line for line in text.splitlines() if "库存对账完成" in line]
     runs = []
     for line in lines:
@@ -143,11 +173,19 @@ def run():
     else:
         bad("D 对账水位已推进", "Redis 里 {}={}：一轮都没扫到流水".format(CURSOR_KEY, cursor))
 
-    # ---------- E 日志轮数与指标轮数一致 ----------
+    # ---------- E 当前进程的日志轮数与指标轮数一致 ----------
     if runs is not None and abs(float(len(logs)) - runs) <= 1:
-        ok("E 轮数与指标一致", "日志 {} 轮 / 指标 {}（允许差 1：采样瞬间新增一轮）".format(len(logs), runs))
+        ok("E 轮数与指标一致", "当前进程日志 {} 轮 / 指标 {}（允许差 1：采样瞬间新增一轮）".format(len(logs), runs))
     else:
-        bad("E 轮数与指标一致", "日志 {} 轮，指标 {}：计数器和实际执行不同步".format(len(logs), runs))
+        bad("E 轮数与指标一致", "当前进程日志 {} 轮，指标 {}：计数器和实际执行不同步".format(len(logs), runs))
+
+    # ---------- F 诊断：进程重启迹象 ----------
+    starts = process_starts()
+    restarts = container_restarts()
+    print(
+        "[INFO] 日志里的启动段数 {}，容器 RestartCount {}"
+        "（>1 段说明进程重启过：日志跨进程累积，指标只算当前进程，这是 E 项要按段切的原因）".format(starts, restarts)
+    )
 
 
 def main():
