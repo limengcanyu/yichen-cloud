@@ -17,7 +17,7 @@
 用法：
     python3 scripts/verify-reconcile-schedule.py
 
-前置：inventory 容器已启动。首轮在启动后 60 秒（initial-delay），脚本最多等 150 秒。
+前置：inventory 容器已启动。首轮在启动后 initial-delay（本地 60 秒、CI 20 分钟），脚本最多等 300 秒。
 """
 
 import json
@@ -33,7 +33,7 @@ INVENTORY = os.environ.get("INVENTORY_URL", "http://127.0.0.1:8203")
 CONTAINER = os.environ.get("INVENTORY_CONTAINER", "yichen-cloud-inventory-service-1")
 REDIS_CONTAINER = os.environ.get("REDIS_CONTAINER", "yichen-cloud-redis-1")
 CURSOR_KEY = "yichen:inventory:reconcile:cursor"
-WAIT_RUN_SECONDS = 150
+WAIT_RUN_SECONDS = 300
 
 results = []
 

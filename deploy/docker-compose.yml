@@ -242,6 +242,10 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
+      # 库存对账的首轮延时与间隔。CI 里会把首轮推到 20 分钟后：前面几十个断言依赖
+      # "库存精确差值"，后台一并发回补就随机器快慢变红。默认值保持不变，本地照常 60 秒。
+      RECONCILE_INITIAL_DELAY: ${RECONCILE_INITIAL_DELAY:-60s}
+      RECONCILE_INTERVAL: ${RECONCILE_INTERVAL:-600s}
     mem_limit: 576m
     ports:
       - "8203:8203"

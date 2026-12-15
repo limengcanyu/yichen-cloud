@@ -44,6 +44,8 @@ def ok(name, detail=""):
 def bad(name, detail=""):
     results.append((False, name, detail))
     print("[FAIL] {} — {}".format(name, detail))
+    # 没有这一行，CI 的 annotation 只有一句 "exit code 1"，看不出是哪个断言红的
+    print("::error::{} — {}".format(name, detail))
 
 
 def sql(statement, schema=ORDER_SCHEMA):

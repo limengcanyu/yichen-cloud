@@ -318,7 +318,7 @@ python3 scripts/verify-order-budget.py                       # 下单响应预�
 python3 scripts/verify-order-outbox.py                       # 订单事件 outbox：停 Kafka 3 单不丢、恢复补投、DEAD 重开（45 秒，会停 kafka）
 python3 scripts/verify-outbox-retention.py                    # outbox 保留期清理：过期 SENT 真删、未发出的一条不动（20 秒）
 python3 scripts/verify-scheduler-isolation.py                 # 调度线程隔离：中继卡住关单仍准点（3 分钟，会停 kafka）
-python3 scripts/verify-reconcile-schedule.py                  # 对账任务真在跑：首轮 60 秒后，脚本最多等 150 秒（5 项）
+python3 scripts/verify-reconcile-schedule.py                  # 对账任务真在跑：首轮 60 秒后（CI 里 20 分钟），最多等 300 秒（5 项）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）
