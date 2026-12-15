@@ -3,6 +3,37 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-15（第八十轮）：容器悄悄死了，没有任何东西会说话
+
+起因是上一轮的一个误判。对账校验在 CI 上红成"日志 5 轮，指标 1.0"，我第一反应是容器被
+OOM 重启了，甚至准备去调 `mem_limit`。查下去才发现是 `verify-degrade.py` 自己
+`compose stop inventory-service` 又 `start`——**被测试停过**，和"自己死了"完全不同，修法也完全不同。
+
+顺着这个思路查本地，发现更离谱的一件：**`zipkin` 容器已经 `Exited (3)` 五个小时**。
+没有任何脚本因此变红——链路追踪测试只在 CI 跑，本地这份坏掉半天没人知道。
+"容器在跑"这件事，整套验证里居然没有任何一条断言在管。
+
+**新增 `scripts/verify-container-health.py`（4 项）**，只看 `com.docker.compose.project=yichen-cloud`
+标签的容器（不碰别人的 `yc-*`、`asura-*`）：
+
+- A 每个容器都在 running —— 退出的容器等于这个能力已经没了
+- B 有 healthcheck 的都 healthy —— running 不代表能用（`starting` 只告警不判负，那是瞬态）
+- C `State.OOMKilled` 全为 false
+- D `RestartCount` 全为 0
+
+另外打印两条"值得看但不必判负"的信息：内存占用最高的三个容器（含上限百分比）、
+每个 Java 服务的**启动段数**。后者正是上一轮那个红的解释：`docker logs` 跨进程累积，
+Micrometer 不跨，段数 > 1 就必然"日志比指标多"。
+
+**实测**：改动前跑，A 红——`yichen-cloud-zipkin-1(Exited (3) 5 hours ago)`，用的就是本地这个
+真实坏掉的容器，不是造出来的；`docker compose up -d zipkin` 恢复后 4/4 绿。
+
+**顺带暴露的内存水位（还没处理，下轮的活）**：nacos 752/768MB（98%）、mysql 500/512MB（98%）、
+payment 558/576MB（97%）、order 也 >= 95%。`mem_limit` 是硬上限，撞上就 OOM——
+历史上那批 `Exited (137)` 应该就是这里来的。
+
+**CI**：新增一步（3 分钟），排在对账校验之后、outbox 保留期之前。
+
 ## 2026-12-15（第七十九轮补二）：`docker logs` 是跨进程的，Micrometer 计数不是（CI run 49453084305 第 50 步）
 
 第 50 步（本轮新增的对账校验）红，annotation 这次一句话说清了：
