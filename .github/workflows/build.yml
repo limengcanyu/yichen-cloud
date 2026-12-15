@@ -62,6 +62,9 @@ jobs:
       NACOS_JVM_XMX: 384m
       NACOS_JVM_XMN: 128m
       KAFKA_HEAP_OPTS: '-Xms192m -Xmx256m'
+      # 对账间隔压到 2 分钟：验证脚本要等"计数再涨一次"，默认 600s 得等十分钟。
+      # 脚本从容器里读这个值来定窗口，所以 CI 与本地行为一致，只是窗口长短不同
+      RECONCILE_INTERVAL: 120s
     steps:
       - name: 检出代码
         uses: actions/checkout@v4

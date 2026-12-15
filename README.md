@@ -96,7 +96,7 @@ yichen-cloud
 │   ├── verify-order-outbox.py     # 订单事件 outbox：停 Kafka 不丢、恢复补投、DEAD 可重开（14 项）
 │   ├── verify-outbox-retention.py # outbox 保留期清理：过期 SENT 物理删除、PENDING/DEAD 不碰（8 项）
 │   ├── verify-scheduler-isolation.py # 调度线程池隔离：中继卡住时关单仍准点（6 项）
-│   ├── verify-reconcile-schedule.py # 库存对账定时任务真的在跑：线程名 / runs 指标 / 每轮日志 / Redis 水位（5 项）
+│   ├── verify-reconcile-schedule.py # 库存对账真的在跑：线程 / 窗口内计数必须再涨 / 每轮日志 / Redis 水位（5 项）
 │   ├── verify-container-health.py # 容器体检：退出 / OOM / 自动重启 / 堆参数写反（5 项）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
@@ -319,7 +319,7 @@ python3 scripts/verify-order-budget.py                       # 下单响应预�
 python3 scripts/verify-order-outbox.py                       # 订单事件 outbox：停 Kafka 3 单不丢、恢复补投、DEAD 重开（45 秒，会停 kafka）
 python3 scripts/verify-outbox-retention.py                    # outbox 保留期清理：过期 SENT 真删、未发出的一条不动（20 秒）
 python3 scripts/verify-scheduler-isolation.py                 # 调度线程隔离：中继卡住关单仍准点（3 分钟，会停 kafka）
-python3 scripts/verify-reconcile-schedule.py                  # 对账任务真在跑：首轮 60 秒后，最多等 300 秒（5 项）
+python3 scripts/verify-reconcile-schedule.py                  # 对账任务真在跑：窗口 = 间隔+60 秒（默认 660 秒，CI 180 秒）（5 项）
 python3 scripts/verify-container-health.py                    # 容器体检：退出 / OOM / 自动重启 / 堆参数 + 内存水位（10 秒）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
