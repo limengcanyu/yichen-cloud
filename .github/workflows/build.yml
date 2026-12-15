@@ -351,6 +351,12 @@ jobs:
         timeout-minutes: 6
         run: python3 scripts/verify-reconcile-schedule.py
 
+      # 有容器悄悄退出、被 OOM 杀、被反复重启，这一整套验证都在"看起来没问题"。
+      # 本地就有一个实例：zipkin 退出五小时，没有任何脚本因此变红。
+      - name: 容器体检（有没有谁悄悄死了 / OOM / 自动重启）
+        timeout-minutes: 3
+        run: python3 scripts/verify-container-health.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）
