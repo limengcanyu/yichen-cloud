@@ -16,7 +16,8 @@ x-java-env: &java-env
 services:
   mysql:
     image: mysql:8.4
-    mem_limit: 512m
+    # 512m 时实测稳定占 508m（99%）：再涨一点就是 OOM，而库被杀比应用被杀严重得多
+    mem_limit: 768m
     environment:
       MYSQL_ROOT_PASSWORD: yichen123456
       TZ: Asia/Shanghai
@@ -35,7 +36,8 @@ services:
 
   redis:
     image: redis:7.4-alpine
-    mem_limit: 192m
+    # 实测稳定 40m，192m 是白占的
+    mem_limit: 128m
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "${REDIS_PORT:-6379}:6379"
@@ -47,7 +49,8 @@ services:
 
   nacos:
     image: nacos/nacos-server:v3.1.1
-    mem_limit: 768m
+    # JVM_XMX 已是 512m，加非堆稳定占 758m：768 的上限只剩 10m 余量
+    mem_limit: 1024m
     environment:
       MODE: standalone
       # 本地开发关闭鉴权；生产环境务必打开并配置用户名密码与鉴权密钥
@@ -84,9 +87,11 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_LOG_RETENTION_HOURS: 72
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx384m"
     ports:
       - "${KAFKA_PORT:-29092}:29092"
-    mem_limit: 640m
+    # 镜像默认堆按宿主机算，640m 的上限只是"被压着"，高峰就是 137
+    mem_limit: 768m
     # 之前没有 healthcheck，depends_on 只能写 service_started，业务服务起来时 broker 可能还没好。
     # 用 broker 的 API 版本查询判就绪：端口通了不代表 broker 能接请求，这一条能。
     healthcheck:
@@ -109,6 +114,8 @@ services:
 
   prometheus:
     image: prom/prometheus:v3.5.0
+    # 之前没有上限：无 cgroup 限制的进程按宿主机算堆，压力下最先被内核挑走
+    mem_limit: 448m
     depends_on:
       - zipkin
     ports:
@@ -122,6 +129,7 @@ services:
 
   alertmanager:
     image: prom/alertmanager:v0.28.1
+    mem_limit: 128m
     ports:
       - "9093:9093"
     volumes:
@@ -131,6 +139,7 @@ services:
 
   grafana:
     image: grafana/grafana:11.6.0
+    mem_limit: 512m
     depends_on:
       - prometheus
     environment:
@@ -155,7 +164,7 @@ services:
     environment:
       <<: *java-env
       SERVER_PORT: "8088"
-    mem_limit: 576m
+    mem_limit: 704m
     ports:
       - "8088:8088"
     depends_on:
@@ -177,7 +186,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
-    mem_limit: 576m
+    mem_limit: 704m
     ports:
       - "8200:8200"
     depends_on:
@@ -199,7 +208,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
-    mem_limit: 576m
+    mem_limit: 704m
     ports:
       - "8201:8201"
     depends_on:
@@ -223,7 +232,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
-    mem_limit: 576m
+    mem_limit: 704m
     ports:
       - "8202:8202"
     depends_on:
@@ -251,7 +260,7 @@ services:
       # "库存精确差值"，后台一并发回补就随机器快慢变红。默认值保持不变，本地照常 60 秒。
       RECONCILE_INITIAL_DELAY: ${RECONCILE_INITIAL_DELAY:-60s}
       RECONCILE_INTERVAL: ${RECONCILE_INTERVAL:-600s}
-    mem_limit: 576m
+    mem_limit: 704m
     ports:
       - "8203:8203"
     depends_on:
@@ -275,7 +284,7 @@ services:
       dockerfile: ../../deploy/Dockerfile
     environment:
       <<: *java-env
-    mem_limit: 576m
+    mem_limit: 704m
     ports:
       - "8204:8204"
     depends_on:
@@ -304,7 +313,7 @@ services:
       # 验退款失败重试链用：前 N 次渠道调用失败，间隔多久重试
       YICHEN_REFUND_MOCK_FAIL_TIMES: ${YICHEN_REFUND_MOCK_FAIL_TIMES:-0}
       YICHEN_REFUND_RETRY_INTERVAL: ${YICHEN_REFUND_RETRY_INTERVAL:-60s}
-    mem_limit: 576m
+    mem_limit: 704m
     ports:
       - "8205:8205"
     depends_on:

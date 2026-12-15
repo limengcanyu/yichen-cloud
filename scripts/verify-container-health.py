@@ -43,7 +43,7 @@ JAVA_SERIES = [
     "order-service",
     "payment-service",
 ]
-MEMORY_WARN_PERCENT = 95.0
+MEMORY_WARN_PERCENT = 90.0
 
 results = []
 
@@ -196,7 +196,7 @@ def run():
         print("[INFO] 内存占用前三：{}".format("，".join("{} {} ({:.0f}%)".format(n, u, p) for n, (u, p) in top)))
         tight = [n for n, (_, p) in usage.items() if p >= MEMORY_WARN_PERCENT]
         if tight:
-            print("[WARN] 内存占比 >= {:.0f}%：{}（再涨就是 OOM）".format(MEMORY_WARN_PERCENT, ", ".join(tight)))
+            print("[WARN] 内存占比 >= {:.0f}%：{}（再涨就是 OOM，实测 8m 的 alertmanager 直接 137）".format(MEMORY_WARN_PERCENT, ", ".join(tight)))
 
     # ---------- 信息：Java 服务的启动段数 ----------
     segments = []
