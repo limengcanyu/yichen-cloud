@@ -5,6 +5,8 @@ import com.yichen.common.cache.RedisCacheHelper;
 import com.yichen.inventory.dto.ReconcileResult;
 import com.yichen.inventory.entity.InventoryLogEntity;
 import com.yichen.inventory.service.InventoryService;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -60,11 +62,36 @@ public class InventoryReconcileJob {
     private final OrderInternalClient orderClient;
     private final RedisCacheHelper cacheHelper;
 
+    /**
+     * 每轮都自增，和"回补了几条"无关。
+     *
+     * <p>第七十九轮才加这个：原来只有"补到了东西"才打日志，于是"任务在跑但没孤儿"和
+     * "任务根本没跑"在日志上完全一样——inventory 少写了一个 {@code @EnableScheduling}，
+     * 对账五十六分钟一次没执行，日志里安安静静，没有任何东西能发现。计数器就是给这种情况用的。
+     */
+    private final Counter runs;
+
+    private final Counter scanned;
+
+    private final Counter reconciled;
+
     public InventoryReconcileJob(
-            InventoryService inventoryService, OrderInternalClient orderClient, RedisCacheHelper cacheHelper) {
+            InventoryService inventoryService,
+            OrderInternalClient orderClient,
+            RedisCacheHelper cacheHelper,
+            MeterRegistry registry) {
         this.inventoryService = inventoryService;
         this.orderClient = orderClient;
         this.cacheHelper = cacheHelper;
+        this.runs = Counter.builder("yichen_inventory_reconcile_runs_total")
+                .description("库存对账执行轮数（含无事可做的空轮）")
+                .register(registry);
+        this.scanned = Counter.builder("yichen_inventory_reconcile_scanned_total")
+                .description("库存对账累计扫描的流水条数")
+                .register(registry);
+        this.reconciled = Counter.builder("yichen_inventory_reconcile_reconciled_total")
+                .description("库存对账累计回补的库存件数")
+                .register(registry);
     }
 
     @Scheduled(
@@ -146,16 +173,18 @@ public class InventoryReconcileJob {
                 break;
             }
         }
-        if (reconciled > 0 || skipped > 0 || abandoned > 0) {
-            log.info(
-                    "库存对账完成 水位 {}->{} 扫描={} 回补={} 跳过={} 放弃={}",
-                    startCursor,
-                    cursor,
-                    scanned,
-                    reconciled,
-                    skipped,
-                    abandoned);
-        }
+        runs.increment();
+        this.scanned.increment(scanned);
+        this.reconciled.increment(reconciled);
+        // 每轮一条，不看有没有补到东西：否则"跑了没事做"和"根本没跑"在日志里长得一样
+        log.info(
+                "库存对账完成 水位 {}->{} 扫描={} 回补={} 跳过={} 放弃={}",
+                startCursor,
+                cursor,
+                scanned,
+                reconciled,
+                skipped,
+                abandoned);
         return new ReconcileResult(scanned, reconciled, skipped);
     }
 

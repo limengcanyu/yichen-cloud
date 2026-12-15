@@ -30,6 +30,13 @@ spring:
       # order 5 秒后已经断开并回滚，inventory 还在等锁，等到了照样把扣减提交——
       # 结果就是"有 DEDUCT 流水、没有订单"的孤儿数据。压到 5 秒以内，让本事务先失败。
       connection-init-sql: SET SESSION innodb_lock_wait_timeout = 3
+  task:
+    scheduling:
+      # 只有对账一个定时任务，留两条：一条跑对账，一条给以后要加的任务（和 order/payment 一致的做法）
+      pool:
+        size: ${SCHEDULING_POOL_SIZE:2}
+      # 日志/线程转储里一眼看出是定时任务
+      thread-name-prefix: sched-inventory-
   data:
     redis:
       host: ${REDIS_HOST:127.0.0.1}
@@ -49,6 +56,13 @@ mybatis-plus:
       logic-not-delete-value: 0
 
 yichen:
+  # 库存对账：启动 60 秒后先跑一轮（原来 600 秒，等于"刚部署的头十分钟里孤儿流水一直没人管"），
+  # 之后每 10 分钟一轮
+  inventory:
+    reconcile:
+      # 首轮延时：发布后的十分钟正是孤儿最多的时候，不必等满一轮
+      initial-delay: ${RECONCILE_INITIAL_DELAY:60s}
+      interval: ${RECONCILE_INTERVAL:600s}
   security:
     jwt:
       secret: ${JWT_SECRET:eWljaGVuLWNsb3VkLWxvY2FsLWRldi1zZWNyZXQtMDE=}

@@ -19,6 +19,7 @@ import com.yichen.common.core.api.Result;
 import com.yichen.inventory.dto.ReconcileResult;
 import com.yichen.inventory.entity.InventoryLogEntity;
 import com.yichen.inventory.service.InventoryService;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
@@ -37,7 +38,10 @@ class InventoryReconcileJobTest {
     private final InventoryService inventoryService = mock(InventoryService.class);
     private final OrderInternalClient orderClient = mock(OrderInternalClient.class);
     private final RedisCacheHelper cacheHelper = mock(RedisCacheHelper.class);
-    private final InventoryReconcileJob job = new InventoryReconcileJob(inventoryService, orderClient, cacheHelper);
+    private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
+
+    private final InventoryReconcileJob job =
+            new InventoryReconcileJob(inventoryService, orderClient, cacheHelper, registry);
 
     @BeforeEach
     void setUp() {
@@ -181,5 +185,48 @@ class InventoryReconcileJobTest {
         return LongStream.range(fromId, fromId + count)
                 .mapToObj(id -> flow(id, "OD" + id, 1))
                 .toList();
+    }
+
+    @Test
+    void should_count_a_run_even_when_nothing_to_reconcile() {
+        // 空轮也必须计数：这正是"任务在跑"和"任务没启用"唯一可区分的地方
+        when(inventoryService.findOrphanDeductCandidates(anyInt(), anyLong(), anyInt()))
+                .thenReturn(List.of());
+
+        ReconcileResult result = job.reconcile();
+
+        assertThat(result.scanned()).isZero();
+        assertThat(registry.get("yichen_inventory_reconcile_runs_total")
+                        .counter()
+                        .count())
+                .isEqualTo(1.0);
+        assertThat(registry.get("yichen_inventory_reconcile_scanned_total")
+                        .counter()
+                        .count())
+                .isZero();
+    }
+
+    @Test
+    void should_accumulate_runs_and_reconciled_across_rounds() {
+        when(inventoryService.findOrphanDeductCandidates(anyInt(), anyLong(), anyInt()))
+                .thenReturn(List.of(flow(1L, "OD1", 3)));
+        when(orderClient.exists("OD1")).thenReturn(Result.ok(false));
+        when(inventoryService.reconcileOrphan("OD1", 1001L, 3)).thenReturn(true);
+
+        job.reconcile();
+        job.reconcile();
+
+        assertThat(registry.get("yichen_inventory_reconcile_runs_total")
+                        .counter()
+                        .count())
+                .isEqualTo(2.0);
+        assertThat(registry.get("yichen_inventory_reconcile_reconciled_total")
+                        .counter()
+                        .count())
+                .isEqualTo(2.0);
+        assertThat(registry.get("yichen_inventory_reconcile_scanned_total")
+                        .counter()
+                        .count())
+                .isEqualTo(2.0);
     }
 }
