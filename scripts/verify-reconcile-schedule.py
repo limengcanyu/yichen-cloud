@@ -13,7 +13,8 @@
       N 可能是半小时前攒下的，任务现在停了照样是 N。第八十二轮的 CI 上这一步 0 秒就通过，
       因为历史计数早就 ≥1，等于什么都没验
     C 日志里出现"库存对账完成"，且每轮一条
-    D 对账水位写进了 Redis 并往前推了（证明真的在扫流水，不是空转）
+    D 对账水位写进了 Redis 并往前推了（证明真的在扫流水，不是空转）——
+      为此脚本自己造一条"订单存在"的 DEDUCT 流水（见 seed_probe），不依赖前面步骤的残留
     E 当前进程的日志轮数与指标轮数对得上（防止"计数器涨了但任务没干活"）
 
 另外会打印容器重启次数：`docker logs` 是跨进程累积的，容器重启过就必然"日志 5 轮、指标 1.0"，
@@ -40,6 +41,12 @@ INVENTORY = os.environ.get("INVENTORY_URL", "http://127.0.0.1:8203")
 CONTAINER = os.environ.get("INVENTORY_CONTAINER", "yichen-cloud-inventory-service-1")
 REDIS_CONTAINER = os.environ.get("REDIS_CONTAINER", "yichen-cloud-redis-1")
 CURSOR_KEY = "yichen:inventory:reconcile:cursor"
+COMPOSE = os.environ.get("COMPOSE", "docker compose -f deploy/docker-compose.yml").split()
+ORDER_SCHEMA = "yichen_order"
+INVENTORY_SCHEMA = "yichen_inventory"
+PROBE_PREFIX = "RCS-"
+PROBE_ORDER_ID = 915000000000000001
+PROBE_PRODUCT_ID = 1002
 WAIT_RUN_SECONDS = 300  # 只在读不到容器声明的间隔时兜底
 # 窗口要能盖住"一个完整调度周期"：本地默认 600s 间隔时窗口 660s，
 # 设成固定的 300s 就会在默认配置下误报（间隔比窗口还长，永远等不到）
@@ -62,6 +69,70 @@ def bad(name, detail=""):
 def sh(*args, timeout=60):
     r = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     return r.returncode, r.stdout + r.stderr
+
+
+def sql(schema, statement):
+    r = subprocess.run(
+        [*COMPOSE, "exec", "-T", "mysql", "mysql", "-uroot", "-pyichen123456", "-N", "-B", schema, "-e", statement],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("SQL 失败: " + r.stderr.strip())
+    return r.stdout.strip()
+
+
+def seed_probe():
+    """造一条"订单存在"的 DEDUCT 流水，让对账这一轮有东西可扫。
+
+    为什么必须自己造：`findOrphanDeductCandidates` 要求 DEDUCT 且
+    `create_time < now - 5min`，扫不到候选就 `break`，**水位一次都不会写**。
+    第八十八轮把集成验证拆成两个 job 后这件事立刻暴露——B 的独立栈里前面没有任何步骤
+    造过库存流水，D 直接红在 `cursor=None`。在旧的单 job 里它能过，纯粹因为邻居留下了数据。
+    这类"靠邻居活着"的脚本，换个执行顺序就会红，而红的原因和脚本想验的事毫无关系。
+
+    为什么造"订单存在"的那种：对账对每条候选先问订单服务 `exists`，存在就跳过（不动库存）；
+    不存在才真回补。所以这条流水只让水位前进，不改任何商品的 available。
+
+    流水 id 必须**紧贴当前水位往上**一格，不能写死一个"看起来很大的号"：
+    候选条件是 `id > cursor`，第一次写死 9.15e18 就踩了——本地 cursor 已被真实流水推到
+    2.13e18（雪花号），但那次 D 是绿的，绿在"水位本来就有值"，跟探针一点关系都没有。
+    写死小号 = 假绿；写死一个接近 BIGINT 上限的号 = 假绿没了，但会把水位推到天花板，
+    之后所有真实流水都落在水位下面，对账从此不再处理任何东西。
+    紧贴水位 +1 两个毛病都没有：雪花号单调递增，这一轮之后产生的流水依旧在水位之上。
+    """
+    cleanup_probe()
+    max_seen = max(int(redis_cursor() or 0), int(sql(INVENTORY_SCHEMA, "SELECT IFNULL(MAX(id), 0) FROM t_inventory_log;") or 0))
+    probe_log_id = max_seen + 1
+    sql(
+        ORDER_SCHEMA,
+        "INSERT INTO t_order (id, order_no, user_id, total_amount, status, payment_no,"
+        " stock_released, release_attempts, create_time, update_time, deleted, version) VALUES"
+        " ({}, '{}PROBE', 2, 9.90, 'PAID', NULL, 0, 0, NOW(), NOW(), 0, 0);".format(
+            PROBE_ORDER_ID, PROBE_PREFIX
+        ),
+    )
+    sql(
+        INVENTORY_SCHEMA,
+        "INSERT INTO t_inventory_log (id, order_no, product_id, quantity, type, create_time,"
+        " update_time, deleted, version) VALUES"
+        " ({}, '{}PROBE', {}, 1, 'DEDUCT', NOW() - INTERVAL 10 MINUTE, NOW(), 0, 0);".format(
+            probe_log_id, PROBE_PREFIX, PROBE_PRODUCT_ID
+        ),
+    )
+    return probe_log_id, sql(
+        INVENTORY_SCHEMA,
+        "SELECT COUNT(*) FROM t_inventory_log WHERE order_no = '{}PROBE' AND type = 'DEDUCT';".format(
+            PROBE_PREFIX
+        ),
+    )
+
+
+def cleanup_probe():
+    sql(INVENTORY_SCHEMA, "DELETE FROM t_inventory_log WHERE order_no LIKE '{}%';".format(PROBE_PREFIX))
+    sql(ORDER_SCHEMA, "DELETE FROM t_order_item WHERE order_no LIKE '{}%';".format(PROBE_PREFIX))
+    sql(ORDER_SCHEMA, "DELETE FROM t_order WHERE order_no LIKE '{}%';".format(PROBE_PREFIX))
 
 
 def metric(name):
@@ -172,6 +243,17 @@ def wait_runs_grow(baseline, timeout, interval=5.0):
 
 
 def run():
+    # ---------- 0 造一条可被扫到的流水 ----------
+    probe_log_id, seeded = seed_probe()
+    if seeded == "1":
+        ok(
+            "0 造了一条可扫的 DEDUCT 流水",
+            "{}PROBE id={}（紧贴水位 +1；订单存在，对账只会跳过它、推进水位）".format(PROBE_PREFIX, probe_log_id),
+        )
+    else:
+        bad("0 造了一条可扫的 DEDUCT 流水", "落库失败，实际 {} 条".format(seeded))
+        return
+
     # ---------- A 调度线程 ----------
     names = thread_names()
     if names:
@@ -212,10 +294,15 @@ def run():
 
     # ---------- D 水位在 Redis 里且前进过 ----------
     cursor = redis_cursor()
-    if cursor and cursor > 0:
-        ok("D 对账水位已推进", "{}={}".format(CURSOR_KEY, cursor))
+    if cursor and cursor >= probe_log_id:
+        ok("D 对账水位已推进", "{}={}（≥ 探针 {}）".format(CURSOR_KEY, cursor, probe_log_id))
     else:
-        bad("D 对账水位已推进", "Redis 里 {}={}：一轮都没扫到流水".format(CURSOR_KEY, cursor))
+        bad(
+            "D 对账水位已推进",
+            "Redis 里 {}={}，探针 id={}：这一轮没扫到任何流水，任务在空转".format(
+                CURSOR_KEY, cursor, probe_log_id
+            ),
+        )
 
     # ---------- E 当前进程的日志轮数与指标轮数一致 ----------
     if runs is not None and abs(float(len(logs)) - runs) <= 1:
@@ -233,7 +320,13 @@ def run():
 
 
 def main():
-    run()
+    try:
+        run()
+    finally:
+        try:
+            cleanup_probe()
+        except Exception as exc:  # noqa: BLE001
+            print("清理失败（不影响结论）: {}".format(exc))
     total = len(results)
     passed = sum(1 for good, _, _ in results if good)
     print("\n{} 项：{} 通过，{} 失败".format(total, passed, total - passed))
