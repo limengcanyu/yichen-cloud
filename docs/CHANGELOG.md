@@ -3,6 +3,49 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-17（第八十六轮）：`promtool` 全绿，但那条规则永远不会响
+
+上一轮给"结果未知"的退款单补了自动查单，也补了指标
+`yichen_payment_refund_query_total{result=...}`。这一轮回头查了一句
+`grep refund_query deploy/prometheus/*.yml` —— 空的。自动查单是自己坏掉是静默的：
+`YichenRefundUnsettled` 只会说"有悬单"，分不清是渠道还没定论，还是查单根本没跑。
+
+**三种停摆要分开**：开关被关（`yichen_payment_refund_query_enabled == 0`，30 分钟内跑过也算异常）、
+开着但一轮没跑（`runs` 30 分钟无增量）、跑得出错（`result=error` 或 `result=amount_mismatch`）。
+
+- `yichen-services/yichen-payment-service/src/main/java/com/yichen/payment/metrics/RefundQueryMetrics.java`
+  新增 gauge `yichen_payment_refund_query_enabled`，读 `yichen.payment.refund.query.enabled`。
+  **刻意不受** `@ConditionalOnProperty` 约束 —— 它要报告的正是"这个开关被关掉了"。
+  构造时先刷一次，之后每 30 秒刷（避免改配置后指标还是旧值）。
+  配套 `RefundQueryMetricsTest` 2 例（默认 1；关掉变 0、打开回 1）。
+- `deploy/prometheus/rules.yml` 新增组 `yichen-refund-query` 四条：
+  `YichenRefundQueryEnabledOff`（30m, warning）、`YichenRefundQueryStalled`（5m, warning）、
+  `YichenRefundQueryAmountMismatch`（1m, **critical**）、`YichenRefundQueryError`（5m, warning）。
+  `Stalled` 用 `unless on (application)` 表达"开关开着、但计数器没动"。
+- `deploy/prometheus/rules_test.yml` 追加第 13~16 组，含两条反误报：
+  `refunded` 涨得再多也不许触发 `AmountMismatch`；`enabled=0` 时 `Stalled` 不许同时报
+  （一条原因出两条告警，值班的人会以为是两个问题）。
+- `scripts/verify-refund-query-alerts.py`（11 项）走真链路，不读表达式、不喂假序列。
+- `.github/workflows/build.yml` 加一步（CI 62 → 63 步），放在 Redis 停机降级之前
+  —— 它要重启 payment 和 prometheus，必须站在所有依赖抓取历史的步骤之后。
+
+**这一轮真正的收获是一条"绿得可疑"的规则。** 规则的 `Stalled` 一开始写成
+`increase(yichen_payment_refund_query_runs_total[30m])` —— 而服务根本没有这个指标名，
+`runs` 是 `yichen_payment_refund_query_total` 上的一个 `result` 取值。
+`promtool test rules` 照样全绿，因为我给它的输入序列用的就是那个虚构的名字：
+**它只校验"表达式算得对"，不校验"这条序列在线上存在"**。这种规则的失败方式是永远不响，
+正好是本轮要防的那件事。
+
+所以验收脚本的第一件事不是断言告警响，而是拿 `rules.yml` 里出现的 `yichen_*` 名字去比对
+`/api/v1/label/__name__/values`。负向验证：把这个错名字塞回去，只有这一项变红，其余全绿。
+
+**第二个坑是"看到告警在 firing"可能是上一轮的。** 规则看 `increase(...[15m])`，
+跑完一次之后那 15 分钟窗口里一直有增量。只重启 payment 不行（计数器重置在 `increase` 里
+表现为"新值也算增量"），只重启 prometheus 也不行（新 TSDB 的第一条样本就是 4，同样算一次增量）。
+脚本因此两边都重启，并确认 Prometheus 的 `startTime` 真的更新了——旧进程还没退干净时
+`/-/ready` 也一样回 200，读到的是旧 TSDB。负向验证：把 `result="amount_mismatch"` 改成
+`result="mismatch"`（指标名仍有效，所以上面那项不会报），D 组准时变红。
+
 ## 2026-12-17（第八十五轮）：退款"结果未知"是个死胡同，因为渠道从头到尾没被问过
 
 上一轮的告警投递脚本第一次跑就撞见一条 `YichenRefundUnsettled` 在 firing——当时按 `alertname`
