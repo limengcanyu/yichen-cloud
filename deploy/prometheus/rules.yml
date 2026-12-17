@@ -122,3 +122,57 @@ groups:
         annotations:
           summary: "{{ $labels.application }} 的主动查单已暂停 {{ $value }} 秒"
           description: "暂停超过 1 小时，这一小时里渠道回调丢失的单全部没人补。恢复：POST /internal/payments/query/job/resume"
+
+  # 退款自动查单是"结果未知"唯一的自动出口。它自己坏掉是静默的：UNKNOWN 会一直躺着，
+  # 而 YichenRefundUnsettled 只会说"有悬单"，分不清是渠道没定论，还是查单根本没跑。
+  # 这三条就是为了把三种"看起来正常"的停摆分开：开关被关 / 跑了但没动静 / 跑出错。
+  - name: yichen-refund-query
+    rules:
+      # 排查时临时关掉、忘了开回来：UNKNOWN 立刻退回"只能人工"，而且没有任何其他迹象
+      - alert: YichenRefundQueryEnabledOff
+        expr: max by (application) (yichen_payment_refund_query_enabled{job="yichen-services"}) == 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 的退款自动查单被关掉了"
+          description: "开关 yichen.payment.refund.query.enabled=false 已超过 30 分钟，结果未知的退款单又只能靠人翻渠道后台了。"
+
+      # 开关是开的，但 30 分钟里一轮都没跑：线程池没起、任务被摘掉、或者时钟类问题都会这样。
+      # increase 在没有序列时为空、不增量时为 0，两种都算"没动"——这里就是要抓这个。
+      - alert: YichenRefundQueryStalled
+        expr: |
+          max by (application) (yichen_payment_refund_query_enabled{job="yichen-services"}) == 1
+            unless on (application)
+          (sum by (application) (increase(yichen_payment_refund_query_total{job="yichen-services",result="runs"}[30m])) > 0)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 的退款自动查单 30 分钟没跑过"
+          description: "开关是开的但 runs_total 没有增长，UNKNOWN 的自动出口等于不存在。看 docker logs 里有没有 sched-payment- 线程和「退款自动查单完成」。"
+
+      # 渠道记的金额和退款单对不上：说明渠道那边这笔不是我们以为的那笔，绝不能按 399 落定。
+      # 资金对不上，不做降级，直接 critical。
+      - alert: YichenRefundQueryAmountMismatch
+        expr: |
+          sum by (application)
+            (increase(yichen_payment_refund_query_total{job="yichen-services", result="amount_mismatch"}[15m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.application }} 退款查单发现金额不一致"
+          description: "近 15 分钟有 {{ $value }} 笔退款的渠道金额与退款单对不上，查单已按「宁可不动」跳过它们。人工入口：GET /internal/refunds/unsettled"
+
+      # 查单本身抛异常（渠道查单接口 5xx/超时）：自动出口降级成"每轮白跑一次"，单笔不影响整批但没人知道
+      - alert: YichenRefundQueryError
+        expr: |
+          sum by (application)
+            (increase(yichen_payment_refund_query_total{job="yichen-services", result="error"}[15m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 退款查单有单笔异常"
+          description: "近 15 分钟有 {{ $value }} 笔退款查单抛异常被跳过（单笔隔离不会拖垮整批），渠道查单接口可能不稳。"

@@ -400,6 +400,16 @@ jobs:
         timeout-minutes: 6
         run: python3 scripts/verify-scheduler-isolation.py
 
+      # 退款自动查单自己坏掉是静默的：开关被关 / 开着没跑 / 跑出错，三种表现都是
+      # "悬单数不降"，YichenRefundUnsettled 分不清是哪一种。这一步验四条防它的规则真的在管。
+      # 脚本会重启 payment 和 prometheus（TSDB 没挂卷，重启即清空），把上一轮的
+      # increase 窗口清掉——否则「看到告警在 firing」可能只是上一轮留下的。所以它必须
+      # 站在所有依赖抓取历史的步骤之后。
+      - name: 退款查单的失效信号真的会响（开关被关 / 停摆 / 金额不一致）
+        # 重启 payment 40s + 重启 prometheus + 等抓取 30s + 造场景 20s + 等告警 90s，给到 6 分钟
+        timeout-minutes: 6
+        run: python3 scripts/verify-refund-query-alerts.py
+
       # Redis 停掉时：查询必须降级查库（200），下单必须 fail-closed（503）。
       # 放在最后，因为它是唯一会主动停基础设施的用例。
       - name: Redis 挂掉降级（查询退化为查库 · 下单 503 不重复扣款）

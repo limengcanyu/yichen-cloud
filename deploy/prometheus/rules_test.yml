@@ -219,3 +219,104 @@ tests:
             exp_annotations:
               summary: "order-service 有发不出去的订单事件"
               description: "有 1 条订单事件重试用尽转 DEAD，商品销量会一直少算。人工入口：GET /internal/orders/events/dead，恢复：POST /internal/orders/events/reopen"
+
+  # ---------- 13. 退款查单发现金额不一致（资金对不上，critical） ----------
+  - interval: 1m
+    input_series:
+      # 每分钟涨 1 笔金额不一致；同时给一条 result=refunded 的对照序列，
+      # 证明规则只认 amount_mismatch，别把正常退款也算进来
+      - series: 'yichen_payment_refund_query_total{application="payment-service",job="yichen-services",result="amount_mismatch"}'
+        values: '0+1x25'
+      - series: 'yichen_payment_refund_query_total{application="payment-service",job="yichen-services",result="refunded"}'
+        values: '0+5x25'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YichenRefundQueryAmountMismatch
+        # 第 1 分钟才出现增量，此刻刚 pending（for: 1m 还没满）
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: YichenRefundQueryAmountMismatch
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              application: payment-service
+            exp_annotations:
+              summary: "payment-service 退款查单发现金额不一致"
+              description: "近 15 分钟有 4 笔退款的渠道金额与退款单对不上，查单已按「宁可不动」跳过它们。人工入口：GET /internal/refunds/unsettled"
+      # 同一组数据里，refunded 涨得更多也不许触发 amount_mismatch（标签过滤不能松）
+      - eval_time: 4m
+        alertname: YichenRefundQueryError
+        exp_alerts: []
+
+  # ---------- 14. 退款查单单笔异常（渠道查单接口不稳） ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_payment_refund_query_total{application="payment-service",job="yichen-services",result="error"}'
+        values: '0+2x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: YichenRefundQueryError
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: YichenRefundQueryError
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: payment-service
+            exp_annotations:
+              summary: "payment-service 退款查单有单笔异常"
+              description: "近 15 分钟有 16 笔退款查单抛异常被跳过（单笔隔离不会拖垮整批），渠道查单接口可能不稳。"
+
+  # ---------- 15. 开关开着但 30 分钟没跑过（自动出口等于不存在） ----------
+  - interval: 1m
+    input_series:
+      # 必须盖住 50m：lookback 5 分钟，序列在 45m 就结束的话，50m 取不到值（got nil）
+      - series: 'yichen_payment_refund_query_enabled{application="payment-service",job="yichen-services"}'
+        values: '1x60'
+      # 注意名字：runs 不是一个独立指标，而是 yichen_payment_refund_query_total 上的一个
+      # result 取值。上一版把这里写成 yichen_payment_refund_query_runs_total，
+      # promtool 照样绿——因为它只认"你喂给它的序列"，不认"服务真的会产出什么"
+      - series: 'yichen_payment_refund_query_total{application="payment-service",job="yichen-services",result="runs"}'
+        # 前 15 分钟在涨，之后彻底不动。注意窗口是 30 分钟：只平 6 分钟是测不出来的，
+        # 窗口里必须整段没有增量，才等于"30 分钟一轮都没跑"
+        values: '0+1x15 15x50'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: YichenRefundQueryStalled
+        # 30 分钟窗口里还在涨，不能报
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: YichenRefundQueryStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: payment-service
+            exp_annotations:
+              summary: "payment-service 的退款自动查单 30 分钟没跑过"
+              description: "开关是开的但 runs_total 没有增长，UNKNOWN 的自动出口等于不存在。看 docker logs 里有没有 sched-payment- 线程和「退款自动查单完成」。"
+
+  # ---------- 16. 开关被关掉（UNKNOWN 退回只能人工） ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_payment_refund_query_enabled{application="payment-service",job="yichen-services"}'
+        values: '1x5 0x40'
+      - series: 'yichen_payment_refund_query_total{application="payment-service",job="yichen-services",result="runs"}'
+        values: '0+1x5 5x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: YichenRefundQueryEnabledOff
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: YichenRefundQueryEnabledOff
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: payment-service
+            exp_annotations:
+              summary: "payment-service 的退款自动查单被关掉了"
+              description: "开关 yichen.payment.refund.query.enabled=false 已超过 30 分钟，结果未知的退款单又只能靠人翻渠道后台了。"
+      # 关掉的时候 runs 当然不涨，但"停摆"这条不该同时报——否则一条原因出两条告警，
+      # 值班的人会以为是两个问题
+      - eval_time: 40m
+        alertname: YichenRefundQueryStalled
+        exp_alerts: []
