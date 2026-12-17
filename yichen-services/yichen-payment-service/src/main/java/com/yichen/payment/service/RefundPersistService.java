@@ -158,6 +158,18 @@ public class RefundPersistService {
                 .last("limit " + limit));
     }
 
+    /**
+     * 还在自动重试队列里的单：{@code REQUIRED}（待退）+ {@code REFUNDING}（上一轮没退完）。
+     *
+     * <p>和 {@code countUnsettled()} 是同一张表的两半：那边是"自动重试已经不管了"，
+     * 这边是"自动重试应该管、但可能压根没在管"。重试任务停掉的时候，单子会永远停在 {@code REFUNDING}，
+     * 两个悬单状态一个都不占——`YichenRefundUnsettled` 完全看不见它。
+     */
+    public long countInflight() {
+        return refundMapper.selectCount(
+                new LambdaQueryWrapper<RefundEntity>().in(RefundEntity::getStatus, STATUS_REQUIRED, STATUS_REFUNDING));
+    }
+
     /** 结果未知的单有几笔（运维看一眼就知道要不要动手） */
     public long countUnknown() {
         return refundMapper.selectCount(

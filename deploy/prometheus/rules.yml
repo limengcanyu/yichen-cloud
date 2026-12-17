@@ -100,6 +100,32 @@ groups:
           summary: "{{ $labels.application }} 有发不出去的订单事件"
           description: "有 {{ $value }} 条订单事件重试用尽转 DEAD，商品销量会一直少算。人工入口：GET /internal/orders/events/dead，恢复：POST /internal/orders/events/reopen"
 
+      # DEAD 只在"中继跑着、投递失败、重试用尽"时才会涨。
+      # 中继自己停了（线程没起、enabled=false、@EnableScheduling 漏掉——第七十九轮真出过）
+      # 恰恰一句 DEAD 都不会加，上面那条在最该生效的场景里是瞎的。
+      # pending 才是"还在等投递"的总量：正常下单会有几秒~几十秒的 pending，
+      # 15 分钟不归零就不是抖动，是中继不干活或者 Kafka/消费端一直拒收。
+      - alert: YichenOrderEventOutboxBacklog
+        expr: max by (application) (yichen_order_event_outbox_pending) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 有 {{ $value }} 条订单事件一直没投出去"
+          description: "pending 连续 15 分钟不为 0：中继停了、Kafka 不通、或者消费端一直拒收。注意 DEAD 规则发现不了中继停摆——那时 DEAD 也不会涨。人工入口：GET /internal/orders/events/summary"
+
+      # REFUNDING 卡住的单既不是 UNKNOWN 也不是 FAILED，悬单规则一个字都看不到它。
+      # 重试任务停掉时单子就永远停在 REFUNDING，而这是用户钱拿不回来的直接原因。
+      # 正常单子 1 分钟内走完（重试任务 60 秒一轮），30 分钟不动就是停了。
+      - alert: YichenRefundInflightStuck
+        expr: max by (application) (yichen_payment_refund_inflight) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 有 {{ $value }} 笔退款一直停在自动重试队列里"
+          description: "REQUIRED/REFUNDING 连续 30 分钟没收敛：退款重试任务停了，或渠道一直失败。悬单规则（UNKNOWN/FAILED）看不到这两种状态。人工入口：GET /internal/refunds/unsettled、POST /internal/refunds/retry/run"
+
   # 暂停主动查单是手工动作（验证脚本要独占游标、排查时临时停手）。
   # 忘恢复的后果是静默的：回调丢了的单不会有人补查，订单一直停在 PENDING_PAYMENT 等超时关单。
   - name: yichen-query-job-gate

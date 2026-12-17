@@ -13,7 +13,10 @@
     E Prometheus 已加载两条积压规则且 health=ok（规则文件写错会 health=err）
     F payment 的 refund_unsettled 指标存在，且与 Prometheus 里的值一致
     G 清理后指标回落（否则"指标只涨不落"本身就是误报源）
-    H 数据清理干净
+    I outbox 有一条发不出去的 PENDING 时，pending 指标真的涨（DEAD 规则看不见这种情况）
+    J 它被投出去（SENT）后，pending 指标回落
+    K 退款停在 REQUIRED/REFUNDING 时 inflight 涨 2、而 unsettled 一动不动（两个指标不重叠）
+    L 清理后 inflight 回落，数据无残留
 
 用法:
     python3 scripts/verify-backlog-metrics.py
@@ -34,6 +37,7 @@ PROM = os.environ.get("PROM_URL", "http://127.0.0.1:9090")
 COMPOSE = os.environ.get("COMPOSE", "docker compose -f deploy/docker-compose.yml").split()
 
 ORDER_SCHEMA = "yichen_order"
+PAYMENT_SCHEMA = "yichen_payment"
 PREFIX = "OD-BM-"
 BASE_ID = 9130000000000000000
 MAX_ATTEMPTS = 5
@@ -55,6 +59,19 @@ def bad(name, detail=""):
 def sql(statement):
     r = subprocess.run(
         [*COMPOSE, "exec", "-T", "mysql", "mysql", "-uroot", "-pyichen123456", "-N", "-B", ORDER_SCHEMA, "-e", statement],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if r.returncode != 0:
+        raise RuntimeError("SQL 失败: " + r.stderr.strip())
+    return r.stdout.strip()
+
+
+def sql_payment(statement):
+    r = subprocess.run(
+        [*COMPOSE, "exec", "-T", "mysql", "mysql", "-uroot", "-pyichen123456", "-N", "-B", PAYMENT_SCHEMA, "-e", statement,
+         ],
         capture_output=True,
         text=True,
         timeout=120,
@@ -118,6 +135,8 @@ def wait_value(reader, predicate, seconds, label):
 def cleanup():
     sql("DELETE FROM t_order_item WHERE order_no LIKE '{}%';".format(PREFIX))
     sql("DELETE FROM t_order WHERE order_no LIKE '{}%';".format(PREFIX))
+    sql("DELETE FROM t_order_event_outbox WHERE event_id LIKE '{}%';".format(PREFIX))
+    sql_payment("DELETE FROM t_refund WHERE refund_no LIKE '{}%';".format(PREFIX))
 
 
 def seed():
@@ -144,7 +163,13 @@ def rules_loaded():
     found = {}
     for group in groups:
         for rule in group.get("rules", []):
-            if rule.get("name") in ("YichenStockReleaseStuck", "YichenRefundUnsettled"):
+            if rule.get("name") in (
+                "YichenStockReleaseStuck",
+                "YichenRefundUnsettled",
+                "YichenOrderEventOutboxDead",
+                "YichenOrderEventOutboxBacklog",
+                "YichenRefundInflightStuck",
+            ):
                 found[rule["name"]] = rule.get("health")
     return found
 
@@ -193,11 +218,18 @@ def main():
     else:
         bad("D 抓取链路", "Prometheus 读到 {}".format(prom_stuck))
 
-    print("\n[E] 两条积压规则已加载且 health=ok")
+    print("\n[E] 积压规则已加载且 health=ok（含本轮新增的两条）")
     rules = rules_loaded()
     print("    规则状态 {}".format(rules))
-    if rules and rules.get("YichenStockReleaseStuck") == "ok" and rules.get("YichenRefundUnsettled") == "ok":
-        ok("E 规则已加载", "两条 health=ok")
+    wanted = (
+        "YichenStockReleaseStuck",
+        "YichenRefundUnsettled",
+        "YichenOrderEventOutboxDead",
+        "YichenOrderEventOutboxBacklog",
+        "YichenRefundInflightStuck",
+    )
+    if rules and all(rules.get(name) == "ok" for name in wanted):
+        ok("E 规则已加载", "{} 条 health=ok".format(len(wanted)))
     else:
         bad("E 规则已加载", "{}".format(rules))
 
@@ -209,6 +241,86 @@ def main():
         ok("F 退款悬单指标", "两边都是 {}".format(int(local)))
     else:
         bad("F 退款悬单指标", "payment={} Prometheus={}".format(local, remote))
+
+    print("\n[I] outbox 有一条发不出去的 PENDING：pending 指标真的涨")
+    # next_retry_time 放到 30 天后：中继只捞 next_retry_time <= now 的行，所以它不会被投出去，
+    # 会一直躺在 PENDING 里——这正是"中继停了"的形状（此时 DEAD 一个都不会涨）
+    pending_base = metric(ORDER, "yichen_order_event_outbox_pending") or 0.0
+    sql(
+        "INSERT INTO t_order_event_outbox (id, event_id, topic, biz_key, payload, status, attempts,"
+        " next_retry_time, create_time, update_time, deleted, version) VALUES"
+        " ({}, '{}OB', 'yichen-order-events', '{}OB', '{{}}', 'PENDING', 0,"
+        " NOW() + INTERVAL 30 DAY, NOW(), NOW(), 0, 0);".format(
+            BASE_ID + 101, PREFIX, PREFIX
+        )
+    )
+    pending = wait_value(
+        lambda: metric(ORDER, "yichen_order_event_outbox_pending"),
+        lambda v: v >= pending_base + 1,
+        120,
+        "outbox pending",
+    )
+    print("    pending {} -> {}".format(pending_base, pending))
+    if pending is not None and pending >= pending_base + 1:
+        ok("I outbox pending 指标", "{} -> {}".format(pending_base, pending))
+    else:
+        bad("I outbox pending 指标", "{} -> {}".format(pending_base, pending))
+
+    print("\n[J] 这条事件被投出去（SENT）后，pending 回落")
+    sql("UPDATE t_order_event_outbox SET status = 'SENT' WHERE event_id = '{}OB';".format(PREFIX))
+    fallen_pending = wait_value(
+        lambda: metric(ORDER, "yichen_order_event_outbox_pending"),
+        lambda v: v <= pending_base,
+        120,
+        "outbox pending 回落",
+    )
+    print("    pending={}".format(fallen_pending))
+    if fallen_pending is not None and fallen_pending <= pending_base:
+        ok("J pending 能回落", "pending={}".format(fallen_pending))
+    else:
+        bad("J pending 能回落", "pending={}".format(fallen_pending))
+
+    print("\n[K] 退款停在 REQUIRED/REFUNDING：inflight 涨 2，unsettled 不动")
+    inflight_base = metric(PAYMENT, "yichen_payment_refund_inflight")
+    settled_base = metric(PAYMENT, "yichen_payment_refund_unsettled")
+    # attempts 直接置到上限之上：findRetryable 要求 attempts < maxAttempts，
+    # 所以这两笔不会被重试任务捞走，状态稳定停在原处（真实世界里"重试任务停了"就是这样）
+    for offset, status in ((1, "REQUIRED"), (2, "REFUNDING")):
+        sql_payment(
+            "INSERT INTO t_refund (id, refund_no, order_no, payment_no, amount, status, reason,"
+            " attempts, create_time, update_time, deleted, version) VALUES"
+            " ({0}, '{1}R{2}', '{1}R{2}', 'P-{1}R{2}', 0.01, '{3}', 'inflight 探针', 99,"
+            " NOW(), NOW(), 0, 0);".format(BASE_ID + 200 + offset, PREFIX, offset, status)
+        )
+    inflight = wait_value(
+        lambda: metric(PAYMENT, "yichen_payment_refund_inflight"),
+        lambda v: inflight_base is not None and v >= inflight_base + 2,
+        120,
+        "refund inflight",
+    )
+    settled_now = metric(PAYMENT, "yichen_payment_refund_unsettled")
+    print("    inflight {} -> {}，unsettled {} -> {}".format(inflight_base, inflight, settled_base, settled_now))
+    if inflight is not None and inflight_base is not None and inflight >= inflight_base + 2:
+        if settled_now == settled_base:
+            ok("K 两个退款指标不重叠", "inflight {} -> {}，unsettled 保持 {}".format(inflight_base, inflight, settled_now))
+        else:
+            bad("K 两个退款指标不重叠", "inflight 涨了，但 unsettled 也变了：{} -> {}".format(settled_base, settled_now))
+    else:
+        bad("K 两个退款指标不重叠", "inflight {} -> {}".format(inflight_base, inflight))
+
+    print("\n[L] 清理后 inflight 回落")
+    sql_payment("DELETE FROM t_refund WHERE refund_no LIKE '{}%';".format(PREFIX))
+    inflight_back = wait_value(
+        lambda: metric(PAYMENT, "yichen_payment_refund_inflight"),
+        lambda v: inflight_base is not None and v <= inflight_base,
+        120,
+        "inflight 回落",
+    )
+    print("    inflight={}".format(inflight_back))
+    if inflight_back is not None and inflight_base is not None and inflight_back <= inflight_base:
+        ok("L inflight 能回落", "inflight={}".format(inflight_back))
+    else:
+        bad("L inflight 能回落", "inflight={}".format(inflight_back))
 
     print("\n[G] 清理后指标回落（只会涨的指标等于天天误报）")
     cleanup()
@@ -233,10 +345,15 @@ def finish():
     except Exception as exc:  # noqa: BLE001
         print("清理失败（不影响结论）: {}".format(exc))
     left = sql("SELECT COUNT(*) FROM t_order WHERE order_no LIKE '{}%';".format(PREFIX))
-    if left == "0":
-        ok("H 测试数据已清理", "t_order / t_order_item 都无残留")
+    left_outbox = sql("SELECT COUNT(*) FROM t_order_event_outbox WHERE event_id LIKE '{}%';".format(PREFIX))
+    left_refund = sql_payment("SELECT COUNT(*) FROM t_refund WHERE refund_no LIKE '{}%';".format(PREFIX))
+    if left == "0" and left_outbox == "0" and left_refund == "0":
+        ok("H 测试数据已清理", "订单 / outbox / 退款都无残留")
     else:
-        bad("H 测试数据已清理", "还剩 {} 单".format(left))
+        bad(
+            "H 测试数据已清理",
+            "订单 {} / outbox {} / 退款 {}".format(left, left_outbox, left_refund),
+        )
 
     print()
     failed = [r for r in results if not r[0]]

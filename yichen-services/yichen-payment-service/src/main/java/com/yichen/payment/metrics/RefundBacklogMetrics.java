@@ -23,10 +23,16 @@ public class RefundBacklogMetrics {
     private final RefundPersistService persistService;
     private final AtomicInteger unsettled = new AtomicInteger();
 
+    /** 还在自动重试队列里的（REQUIRED + REFUNDING）。和 unsettled 是同一张表的两半 */
+    private final AtomicInteger inflight = new AtomicInteger();
+
     public RefundBacklogMetrics(RefundPersistService persistService, MeterRegistry registry) {
         this.persistService = persistService;
         Gauge.builder("yichen_payment_refund_unsettled", unsettled, AtomicInteger::get)
                 .description("悬着的退款单数（UNKNOWN + FAILED），需要人工定性或重开")
+                .register(registry);
+        Gauge.builder("yichen_payment_refund_inflight", inflight, AtomicInteger::get)
+                .description("还在自动重试队列里的退款单数（REQUIRED + REFUNDING），长期不为 0 说明重试没在跑")
                 .register(registry);
     }
 
@@ -36,9 +42,10 @@ public class RefundBacklogMetrics {
     public void refresh() {
         try {
             unsettled.set((int) persistService.countUnsettled());
+            inflight.set((int) persistService.countInflight());
         } catch (RuntimeException ex) {
             // 同订单侧：刷新失败保留旧值，不要伪装成 0
-            log.warn("退款悬单指标刷新失败，保留上一次的值 unsettled={}", unsettled.get(), ex);
+            log.warn("退款积压指标刷新失败，保留上一次的值 unsettled={} inflight={}", unsettled.get(), inflight.get(), ex);
         }
     }
 }

@@ -320,3 +320,79 @@ tests:
       - eval_time: 40m
         alertname: YichenRefundQueryStalled
         exp_alerts: []
+
+  # ---------- 17. outbox pending 长期不归零（中继停摆时 DEAD 规则是瞎的） ----------
+  - interval: 1m
+    input_series:
+      # pending 一直是 1：中继根本没在投。DEAD 保持 0 —— 这正是"中继停了"的形状，
+      # 旧的 DEAD 规则在这种输入下一声不响
+      - series: 'yichen_order_event_outbox_pending{application="order-service",job="yichen-services"}'
+        values: '1x20'
+      - series: 'yichen_order_event_outbox_dead{application="order-service",job="yichen-services"}'
+        values: '0x20'
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: YichenOrderEventOutboxBacklog
+        # for: 15m，还差 1 分钟
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: YichenOrderEventOutboxBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: order-service
+            exp_annotations:
+              summary: "order-service 有 1 条订单事件一直没投出去"
+              description: "pending 连续 15 分钟不为 0：中继停了、Kafka 不通、或者消费端一直拒收。注意 DEAD 规则发现不了中继停摆——那时 DEAD 也不会涨。人工入口：GET /internal/orders/events/summary"
+      - eval_time: 16m
+        alertname: YichenOrderEventOutboxDead
+        # 同一条输入下 DEAD 规则不响——这就是它看不见"中继停摆"的证据，写进测试固定住
+        exp_alerts: []
+
+  # ---------- 18. outbox pending 正常抖动不报（反误报） ----------
+  - interval: 1m
+    input_series:
+      # 有一单刚进来、20 秒后被投出去：20 分钟里只有零星非零，不连续
+      - series: 'yichen_order_event_outbox_pending{application="order-service",job="yichen-services"}'
+        values: '0 0 0 0 1 0 0 0 0 1 0 0 0 0 0 1 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: YichenOrderEventOutboxBacklog
+        # 中间断过，for 的连续计时会重置，所以永远攒不满 15 分钟
+        exp_alerts: []
+
+  # ---------- 19. 退款停在 REFUNDING（悬单规则看不见） ----------
+  - interval: 1m
+    input_series:
+      # 2 笔一直在自动重试队列里；UNKNOWN+FAILED 是 0 —— 旧的悬单规则完全看不到这种情况
+      - series: 'yichen_payment_refund_inflight{application="payment-service",job="yichen-services"}'
+        values: '2x40'
+      - series: 'yichen_payment_refund_unsettled{application="payment-service",job="yichen-services"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: YichenRefundInflightStuck
+        # for: 30m，还差 1 分钟
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: YichenRefundInflightStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: payment-service
+            exp_annotations:
+              summary: "payment-service 有 2 笔退款一直停在自动重试队列里"
+              description: "REQUIRED/REFUNDING 连续 30 分钟没收敛：退款重试任务停了，或渠道一直失败。悬单规则（UNKNOWN/FAILED）看不到这两种状态。人工入口：GET /internal/refunds/unsettled、POST /internal/refunds/retry/run"
+      - eval_time: 31m
+        alertname: YichenRefundUnsettled
+        exp_alerts: []
+
+  # ---------- 20. 退款刚进来 1 分钟就走完，不报（反误报） ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_payment_refund_inflight{application="payment-service",job="yichen-services"}'
+        values: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 31m
+        alertname: YichenRefundInflightStuck
+        exp_alerts: []

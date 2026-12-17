@@ -3,6 +3,63 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-17（第八十七轮）：告警的名字承诺了它做不到的事
+
+上一轮收尾时做了一次全量核对：把 `rules.yml` 里的指标名跟线上
+`/api/v1/label/__name__/values`（410 个）逐个比对，**没有一个是虚构的**；再把 11 个带标签的
+选择器逐个 `count()`，只有 `{status="429"}` 和 `{status=~"5.."}` 是 0 条——但 `status` 标签
+确实存在，只是此刻没有这类响应。指标层面没有硬伤。
+
+于是换个问法：**名字里承诺的事，规则真的发现得了吗？** 两处对不上。
+
+`YichenOrderEventOutboxDead` 叫「有发不出去的订单事件」，表达式是 `dead > 0`。
+而 `dead` 只在**中继跑着、投递失败、重试用尽**时才涨（`OrderEventOutboxService` 里置
+`DEAD` 的分支）。中继自己停了——线程没起、`enabled=false`、`@EnableScheduling` 漏掉，
+第七十九轮真出过这事——`DEAD` 一个都不会涨，这条规则一声不响。**它最该生效的场景恰好是瞎的。**
+更难看的是 `yichen_order_event_outbox_pending` 从第七十几轮就一直在暴露，从来没有规则用过它：
+当初写规则的人只看了一眼「哪个数看起来更像故障」。
+
+`YichenRefundUnsettled` 同理。它统计 `UNKNOWN + FAILED`，而 `RefundRetryJob` 停掉之后
+单子停在 `REFUNDING`，既不是 UNKNOWN 也不是 FAILED。这是用户钱拿不回来的直接原因，
+比悬单更该叫醒人，两个悬单状态一个都不占。
+
+改动只有两处，都是加在现有机制里，没有新造东西：
+
+- `RefundPersistService.countInflight()`：`REQUIRED + REFUNDING`。
+  `RefundBacklogMetrics` 里加第二个 gauge `yichen_payment_refund_inflight`，
+  和 `unsettled` **共用同一个 30 秒刷新**——同一张表的两半，分开刷新只会让看板上两个数对不上时刻。
+- `rules.yml` 的 `yichen-business-backlog` 组加两条：
+  `YichenOrderEventOutboxBacklog`（`pending > 0`，`for: 15m`）、
+  `YichenRefundInflightStuck`（`inflight > 0`，`for: 30m`）。
+  阈值取的是「正常业务的自然抖动之上」：pending 正常存在几十秒（中继 5 秒一轮），
+  退款单 1 分钟内走完（重试任务 60 秒一轮），15 分钟 / 30 分钟不收敛就不是抖动。
+
+`rules_test.yml` 补四组（第 17~20 组），其中两组是**反误报**，另有一组是这轮最想固定住的东西：
+喂一条「pending 一直 1、dead 一直 0」的输入（就是中继停摆的形状），
+断言 `YichenOrderEventOutboxBacklog` 第 16 分钟响、`YichenOrderEventOutboxDead` **在同一条输入下不响**。
+后一条断言不是多余——它就是"这条规则看不见这种情况"的证据，写成测试以后不会再有人把
+DEAD 规则当成积压告警用。
+
+实跑验证扩在现有脚本里（不新增 CI 步骤）：`verify-backlog-metrics.py` 从 8 项到 12 项，
+新增的四项都要求指标**涨了还要能落**：
+
+- I/J：插一条 `next_retry_time` 在 30 天后的 `PENDING` 事件（中继只捞 `<= now`，捞不走它），
+  `pending` 从 0 涨到 1，Prometheus 也读到；把它标成 `SENT` 后回落 0。
+- K/L：造一笔 `REQUIRED` + 一笔 `REFUNDING`（`attempts` 直接置到上限之上，
+  `findRetryable` 要求 `attempts < maxAttempts`，所以不会被重试任务捞走，状态稳定停住），
+  `inflight` 涨到 2，同时断言 `unsettled` **一点没动**。
+
+K 里那个「unsettled 不动」不是顺手加的。如果 `inflight` 照抄了悬单条件，
+两个指标就是同一个数换了名字，补上也没意义——所以必须有一条断言把两半钉开。
+
+负向：把 `countInflight()` 的条件改成 `UNKNOWN + FAILED`（照抄错的），重建后跑脚本，
+`K` 红在 `inflight 0.0 -> 0.0`，其余 11 项照绿。这也顺手暴露了它自己的盲区：
+`L`（回落到基线）在负向场景下依然是绿的，因为坏版本本来就一直停在基线——
+「能回落」永远证明不了「涨得对」，两者必须分开断言。还原后 12/12。
+
+单测同步：`RefundBacklogMetricsTest` 从 2 例到 3 例（新增「两个指标互不覆盖」，并把
+「刷新失败保留旧值」扩到同时检查 inflight），总数 290 → 291。
+
 ## 2026-12-17（第八十六轮）：`promtool` 全绿，但那条规则永远不会响
 
 上一轮给"结果未知"的退款单补了自动查单，也补了指标

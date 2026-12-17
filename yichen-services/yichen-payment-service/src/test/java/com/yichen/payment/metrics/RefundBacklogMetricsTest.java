@@ -9,7 +9,8 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 
 /**
- * 退款悬单指标：正常刷新取值；刷新失败保留旧值。
+ * 退款积压指标：悬单（UNKNOWN+FAILED）和"还在重试队列里"（REQUIRED+REFUNDING）各自刷新；
+ * 刷新失败两个都保留旧值。
  */
 class RefundBacklogMetricsTest {
 
@@ -28,8 +29,23 @@ class RefundBacklogMetricsTest {
     }
 
     @Test
+    void should_expose_inflight_count_apart_from_unsettled() {
+        // 两半是互斥的：还在自动重试队列里的单不算悬单，否则"补上 inflight"只是同一个数算了两遍
+        when(persistService.countUnsettled()).thenReturn(0L);
+        when(persistService.countInflight()).thenReturn(2L);
+
+        metrics.refresh();
+
+        assertThat(registry.get("yichen_payment_refund_inflight").gauge().value())
+                .isEqualTo(2.0);
+        assertThat(registry.get("yichen_payment_refund_unsettled").gauge().value())
+                .isEqualTo(0.0);
+    }
+
+    @Test
     void should_keep_last_value_when_refresh_fails() {
         when(persistService.countUnsettled()).thenReturn(3L);
+        when(persistService.countInflight()).thenReturn(1L);
         metrics.refresh();
 
         when(persistService.countUnsettled()).thenThrow(new IllegalStateException("db down"));
@@ -37,5 +53,7 @@ class RefundBacklogMetricsTest {
 
         assertThat(registry.get("yichen_payment_refund_unsettled").gauge().value())
                 .isEqualTo(3.0);
+        assertThat(registry.get("yichen_payment_refund_inflight").gauge().value())
+                .isEqualTo(1.0);
     }
 }
