@@ -47,7 +47,10 @@ jobs:
     runs-on: ubuntu-latest
     # 全绿时一轮要跑满 53 步、约 24 分钟；原来 25 分钟的上限没有余量，
     # 尾段任何一步慢一点就整轮 cancelled（第七十九轮补踩到）
-    timeout-minutes: 35
+    # 第八十七轮实测 31.8 分钟，距 35 只剩 3.2 分钟——再随机慢一点就会在跑到一半时
+    # 被整条 kill 掉（那时容器还堆着，清理步骤不会执行）。抬到 40 是安全网，不是目标：
+    # 真正的动作是砍步骤，不是继续加预算。
+    timeout-minutes: 40
     needs: verify
     env:
       COMPOSE: docker compose -f deploy/docker-compose.yml
