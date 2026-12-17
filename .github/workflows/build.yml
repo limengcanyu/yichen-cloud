@@ -42,17 +42,26 @@ jobs:
 
   # 单测能过不代表服务起得来、接口连得通。这一段把整套跑起来真打一遍：
   # 冒烟 → 并发抢购 → 停掉库存服务看降级。任何一项红，说明合进来的改动破坏了运行时行为。
-  integration:
-    name: 集成验证（真起全栈）
+  # 单测能过不代表服务起得来、接口连得通。这一段把整套跑起来真打一遍：
+  # 冒烟 → 并发抢购 → 停掉库存服务看降级。任何一项红，说明合进来的改动破坏了运行时行为。
+  #
+  # 第八十八轮拆成两个 job。原因不是"步骤看着乱"，是实测 31.8 分钟：57 个步骤串行、
+  # 平均每步 33 秒，没有任何一步是瓶颈，合并步骤省不出时间。唯一的解法是并行——
+  # 两个 job 各占一台 runner、各起一套栈（容器同名但在不同机器上，不冲突），
+  # 按"会不会停基础设施"切：
+  #   A 业务链路：一路绿灯，唯一的扰动是"停库存服务"且脚本自己会恢复
+  #   B 调度·告警·故障注入：停 Kafka / 停 Redis / 重启 Prometheus，本来就必须排在后段
+  # 实测 A 887s、B 830s，各加 172s 启栈开销，两个 job 分别约 17.7 / 16.7 分钟。
+  # runner 总时长不变，墙钟时间减半——砍掉的是"排在前一步后面干等"。
+
+  integration-business:
+    name: 集成验证 A · 业务链路
     runs-on: ubuntu-latest
-    # 全绿时一轮要跑满 53 步、约 24 分钟；原来 25 分钟的上限没有余量，
-    # 尾段任何一步慢一点就整轮 cancelled（第七十九轮补踩到）
-    # 第八十七轮实测 31.8 分钟，距 35 只剩 3.2 分钟——再随机慢一点就会在跑到一半时
-    # 被整条 kill 掉（那时容器还堆着，清理步骤不会执行）。抬到 40 是安全网，不是目标：
-    # 真正的动作是砍步骤，不是继续加预算。
-    timeout-minutes: 40
+    # 实测 17.7 分钟（887s 步骤 + 172s 启栈）。25 是余量，不是目标
+    timeout-minutes: 25
     needs: verify
-    env:
+
+    env: &integration-env
       COMPOSE: docker compose -f deploy/docker-compose.yml
       # runner 上 3306 空闲，用默认端口；脚本读同一个变量，栈与脚本不会错位
       MYSQL_PORT: '3306'
@@ -304,6 +313,89 @@ jobs:
       - name: 积压指标能抓、规则能加载（毒单 / 悬单从清单变成可告警的数值）
         run: python3 scripts/verify-backlog-metrics.py
 
+      - name: 失败时导出容器日志
+        if: failure()
+        run: |
+          mkdir -p /tmp/logs
+          for c in $(docker ps -a --filter "name=yichen-cloud-" --format '{{.Names}}'); do
+            docker logs "$c" > "/tmp/logs/$c.log" 2>&1 || true
+          done
+          $COMPOSE ps > /tmp/logs/ps.txt 2>&1 || true
+
+      - name: 上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-logs-business
+          path: /tmp/logs/
+          if-no-files-found: ignore
+
+      - name: 清理
+        if: always()
+        run: $COMPOSE down -v --remove-orphans
+  integration-ops:
+    name: 集成验证 B · 调度 · 告警 · 故障注入
+    runs-on: ubuntu-latest
+    # 实测 16.7 分钟（830s 步骤 + 172s 启栈）
+    timeout-minutes: 25
+    needs: verify
+    # 与 A 完全同一套环境变量。用锚点而不是复制：两边一旦漂移，同一个脚本在 A 绿在 B 红，
+    # 排障时最容易被误判成"脚本有问题"
+
+    env: *integration-env
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+
+      - name: 打包（跳过单测，前面 job 已跑过）
+        run: mvn -B -ntp -DskipTests -Dspotless.check.skip=true -Dcheckstyle.skip=true package
+
+      - name: 构建镜像
+        run: $COMPOSE build
+
+      # 业务链路不依赖 prometheus / alertmanager，但告警验证需要它们：
+      # promtool 从 prometheus 镜像里借（跑规则单元测试），路由探针要把告警真推给
+      # alertmanager 再看接收端有没有收到。grafana 仍然不起——看板不影响任何断言。
+      # zipkin / grafana 显式列出：之前只是靠 prometheus 的 depends_on 顺带拉起，
+      # 依赖关系一变（比如删掉 prometheus→zipkin），链路和面板验证就会静默失去对象
+      - name: 启动全栈
+        run: |
+          $COMPOSE up -d mysql redis nacos kafka zipkin \
+            gateway auth user-service product-service inventory-service order-service payment-service \
+            prometheus alertmanager grafana
+
+      - name: 等待服务健康
+        run: |
+          services="gateway auth user-service product-service inventory-service order-service payment-service"
+          deadline=$((SECONDS + 420))
+          while [ $SECONDS -lt $deadline ]; do
+            ok=1
+            for s in $services; do
+              st=$(docker inspect --format \
+                '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+                "yichen-cloud-$s-1" 2>/dev/null || echo missing)
+              if [ "$st" != "healthy" ]; then
+                ok=0
+                echo "等待 $s：$st"
+              fi
+            done
+            if [ $ok -eq 1 ]; then
+              echo "全部服务 healthy"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::服务在 7 分钟内未全部 healthy"
+          $COMPOSE ps
+          exit 1
+
       # 下一步和公平性那两步都会暂停主动查单（独占游标）。暂停是手工动作，风险是忘了恢复：
       # 主动查单停摆不像报错那么显眼，丢的是"回调没到、靠主动查能补回来"的单。
       # 这里验证 paused 指标、抓取链路、"暂停几十秒不报警（for: 10m 真的在等）"、恢复后回落。
@@ -433,7 +525,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: container-logs
+          name: container-logs-ops
           path: /tmp/logs/
           if-no-files-found: ignore
 
