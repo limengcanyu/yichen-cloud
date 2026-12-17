@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import subprocess
 import sys
 import time
 import urllib.error
@@ -23,6 +24,11 @@ SECRET = "yichen-callback-secret-mock"
 INTERNAL_KEY = {"X-Internal-Key": "yichen-internal-dev-key"}
 
 failures = []
+
+# 本脚本造出来的订单/退款单。跑完必须自己收拾：留下的 UNKNOWN 会点亮 YichenRefundUnsettled，
+# 而且没人会去删——本地环境里那条告警就是这么响了 5 天（见 docs/design/refund-auto-query.md）
+created_orders = []
+created_refunds = []
 
 
 def http(method, url, body=None, token=None, headers=None):
@@ -91,6 +97,7 @@ def create_paid_order(base, token, product_id):
         None,
         {"X-Pay-Signature": sign},
     )
+    created_orders.append(order_no)
     if status != 200:
         raise RuntimeError("支付回调失败 %s %s" % (status, body))
     # 等订单侧消费 PAYMENT_SUCCEEDED 把订单置为 PAID，退款才拿得到 PAID 的支付单
@@ -103,12 +110,45 @@ def create_paid_order(base, token, product_id):
 
 
 def refund_create(payment_base, order_no, payment_no, amount):
-    return http(
+    status, body = http(
         "POST",
         payment_base + "/internal/refunds",
         {"orderNo": order_no, "paymentNo": payment_no, "amount": float(amount), "reason": "验收脚本"},
         None,
         INTERNAL_KEY,
+    )
+    refund_no = (body.get("data") or {}).get("refundNo")
+    if refund_no:
+        created_refunds.append(refund_no)
+    return status, body
+
+
+def sweep_own_refunds():
+    """删掉本脚本造出来的退款单。只删自己造的（按 order_no 精确匹配），不碰别的数据"""
+    if not created_orders:
+        return
+    in_list = ",".join("'%s'" % order_no for order_no in created_orders)
+    subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-f",
+            "deploy/docker-compose.yml",
+            "exec",
+            "-T",
+            "mysql",
+            "mysql",
+            "--default-character-set=utf8mb4",
+            "-uroot",
+            "-pyichen123456",
+            "-N",
+            "-B",
+            "yichen_payment",
+            "-e",
+            "DELETE FROM t_refund WHERE order_no IN (%s);" % in_list,
+        ],
+        capture_output=True,
+        timeout=120,
     )
 
 
@@ -212,6 +252,19 @@ def main():
         status, body = refund_create(args.payment, order_no2, payment_no2, Decimal(str(bad)))
         check("退 %s 元被参数校验拒绝" % bad, status == 400, "实际 %s %s" % (status, body.get("message")))
 
+    # --- 7. 本脚本不能留下悬单 ---
+    print("\n[7] 本脚本没留下悬单")
+    status, body = http(
+        "GET", args.payment + "/internal/refunds/unsettled?limit=200", None, None, INTERNAL_KEY
+    )
+    listed = {item.get("refundNo") for item in (body.get("data") or [])} if status == 200 else set(created_refunds)
+    left = [refund_no for refund_no in created_refunds if refund_no in listed]
+    check(
+        "造的退款单都不是悬单",
+        status == 200 and not left,
+        ("悬着 %s（渠道延迟是不是没还原？UNKNOWN 的单会永久点亮 YichenRefundUnsettled）" % left) if left else "",
+    )
+
     print()
     if failures:
         print("FAILED %d 项: %s" % (len(failures), ", ".join(failures)))
@@ -221,4 +274,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    finally:
+        sweep_own_refunds()

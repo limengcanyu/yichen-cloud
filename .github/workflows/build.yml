@@ -268,6 +268,14 @@ jobs:
       - name: 退款 FAILED 能被重开并走通（不是只能看不能救）
         run: python3 scripts/verify-refund-reopen.py
 
+      # 退款的 UNKNOWN 原来只能人去渠道后台看一眼再手工 resolve：RefundGateway.refund 是 void，
+      # 渠道连流水号都没回过，更别说查单。这一步让渠道分别回「成功（金额对得上）」「明确失败」
+      # 「查不到」「成功但金额不一致」，断言只有前两种能定性，查不到和金额不一致一律不许猜
+      # （凭"查不到"判"没退"就是重复退款），并核对指标分布与悬单数回落（FAILED 仍是悬单）。
+      - name: 退款结果未知能自动查单（只认确定答案，查不到不许猜）
+        timeout-minutes: 6
+        run: python3 scripts/verify-refund-query.py
+
       # 库存侧的对称缺口：毒单（attempts 到顶）能被列出、能手动 retry，但 retry 只捞
       # attempts < 5 的单，所以那道"人工出口"其实清不动它。这一步走完整闭环：
       # 造毒单 → 证明手动 retry 清不动 → reopen 把 attempts 归零 → 再 retry 补成功
