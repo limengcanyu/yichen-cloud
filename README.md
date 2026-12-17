@@ -98,7 +98,7 @@ yichen-cloud
 │   ├── verify-order-outbox.py     # 订单事件 outbox：停 Kafka 不丢、恢复补投、DEAD 可重开（14 项）
 │   ├── verify-outbox-retention.py # outbox 保留期清理：过期 SENT 物理删除、PENDING/DEAD 不碰（8 项）
 │   ├── verify-scheduler-isolation.py # 调度线程池隔离：中继卡住时关单仍准点（6 项）
-│   ├── verify-reconcile-schedule.py # 库存对账真的在跑：线程 / 窗口内计数必须再涨 / 每轮日志 / Redis 水位（5 项）
+│   ├── verify-reconcile-schedule.py # 库存对账真的在跑：线程 / 窗口内计数再涨 / 每轮日志 / 水位推到探针（6 项）
 │   ├── verify-container-health.py # 容器体检：退出 / OOM / 自动重启 / 堆参数写反（5 项）
 │   ├── verify-alert-delivery.py   # 告警链路：触发 → AM 分组 → webhook 收到 → 恢复后解除（5 项）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
