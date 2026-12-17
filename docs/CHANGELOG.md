@@ -3,6 +3,78 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-17（第八十五轮）：退款"结果未知"是个死胡同，因为渠道从头到尾没被问过
+
+上一轮的告警投递脚本第一次跑就撞见一条 `YichenRefundUnsettled` 在 firing——当时按 `alertname`
+过滤绕过了它。这一轮回头看它：`yichen_payment_refund_unsettled{application="yichen-payment-service"} = 6`，
+库里 6 笔 `UNKNOWN` 退款单，`update_time` 全是 `2026-12-12 16:33`，`fail_reason` 都是
+「渠道超时 5000 毫秒」——已经响了 5 天。
+
+**先查这 6 笔是哪来的。** 金额是 399 和 0.01 交替、40 秒内连续 6 笔，正好是 `verify-refund.py`
+每轮建的两笔（全额 + 部分退 0.01）跑了三轮。它会全部判成超时，只能是因为当时 Nacos 里的
+`yichen.refund.mock-delay-millis` 还留着上一轮 `verify-refund-timeout.py` 的 8 秒——
+**一个脚本没还原配置，把后面三轮的退款全变成了 UNKNOWN，并且永久留在库里**。
+
+但把这 6 行删掉只能治标。真正的洞在代码里：
+
+- `RefundRetryJob` 的 `findRetryable` 只捞 `REQUIRED / REFUNDING`，看不见 `UNKNOWN`；
+- `RefundService.execute` 碰到 `UNKNOWN` 直接拒绝（再打一次可能就是重复退款）；
+- 唯一的出口是人工去渠道后台确认，再调 `POST /internal/refunds/{refundNo}/resolve`。
+
+付款侧早就不是这么干的：`ChannelQueryGateway.queryPaid` + `PaymentQueryRunner` + `PaymentQueryJob`
+让"回调丢了"的单能自己去问渠道把钱找回来。退款侧没有对应物，根因是
+`RefundGateway.refund(refundNo, paymentNo, amount)` **返回 void**——渠道连"这笔退款的流水号"
+都没回过我们，账本也没有，自然无从查起。告警的 description 写着"人工入口：GET /internal/refunds/unsettled"，
+等于承认这件事只能靠人。
+
+**设计取舍**（`docs/design/refund-auto-query.md`）：渠道只能给两种确定答案——退成了（带流水号
+和金额）、退失败了。所以自动定性只认这两种；**"查不到"和"金额不一致"一律不动**，
+因为凭"查不到"判"没退"就是重复退款。这和 `PaymentQueryRunner` 对"渠道说没付"的处理是同一个原则。
+
+**动到的文件**：
+
+- `MockRefundGateway`：改成**先记账、再慢返回**，并实现新的 `RefundQueryGateway`。
+  顺序是这次的关键——渠道一旦受理钱就动了，后面的延迟只是"我们没听到"；先 sleep 后记账的话，
+  超时打断时账本是空的，模拟出来的 `UNKNOWN` 永远只是"渠道没受理"，查单能定性这件事压根验不到。
+  `mock-fail-times` 命中时不记账（渠道拒绝 = 钱没动）。
+- 新增 `RefundQueryGateway` / `RefundTrade` / `RefundQueryRunner` / `RefundQueryJob`；
+  `RefundPersistService` 加 `findUnknownOlderThan`（`UNKNOWN` 且悬了至少 `min-age-minutes`）
+  和带落定说明的 `resolveUnknown` 重载（把"谁定的、依据什么"写进 `fail_reason`，
+  以后翻出来能看出是渠道确认的还是人猜的）。
+- 扫描按 `update_time` **倒序**，和付款侧正序相反：退款没有时间窗，正序 + limit 会让最老的一批
+  查不到的单永久占住窗口——正是第八十轮在 `PaymentQueryRunner` 上踩过的坑。
+- `POST /internal/refunds/query/run`、`POST /internal/mock-channel/refund-trades/{refundNo}`
+  （脚本注入渠道结论用，和既有的 `/trades/{paymentNo}` 对称）。
+- 指标 `yichen_payment_refund_query_total{result=refunded|failed|not_found|amount_mismatch|error|skipped}`。
+
+**新增 `scripts/verify-refund-query.py`（12 项）**：造四笔 `UNKNOWN`，让渠道分别回
+「成功（金额对得上）」「明确失败」「查不到」「成功但金额不一致」，跑一轮逐笔核对落点，
+再核对指标分布、悬单数回落、第二轮扫描集收缩、以及自己造的数据自己删干净。
+
+**实跑**：12/12。几个值得记下来的细节：
+
+1. 基线不能取 gauge。服务刚重启时 `RefundBacklogMetrics` 还没刷过，gauge 初值是 **0**，
+   而库里明明有 6 笔——拿它当基线，后面每一步都会算错。改成基线取库、再等指标追上它，
+   顺带成了一条断言："指标与库一致"。
+2. 定性为 `FAILED` **不会**减少悬单数。它只是把"不知道"变成"知道没退"，仍然要人重开，
+   `YichenRefundUnsettled` 照样算它。所以 gauge 断言是"回落一位"而不是"回落两位"。
+3. `docker exec` 里的 mysql 客户端默认 `character_set_client=latin1`，中文写进去读出来都是
+   问号（`自动查单：渠道确认退款成功` → 13 个 `?`）。加 `--default-character-set=utf8mb4` 才正常。
+   `mysql -N -B` 还会把行尾空字段连同 tab 一起被 `strip()` 掉，`refund_time IS NULL` 时结果少一列，
+   改成用 `'-'` 占位。
+4. Prometheus 15 秒才抓一次，跑完立刻读计数器读到的是上一轮的值。计数断言改成轮询等它涨上来。
+
+**负向**：把 runner 里的金额一致性判断改成只判空（`trade.amount() == null`）再重建 payment，
+12 项里 5 项立刻红——C（refunded 由 1 变 2）、G（`按错金额落定了`）、H（`amount_mismatch` 没涨）、
+I（悬单数多落一位）、J。恢复后重跑 12/12。
+
+**顺手收拾"清不掉"的那一半**：`scripts/verify-refund.py` 原来的收尾只还原 Nacos 和库存，
+它造的三笔退款单留在库里。加了第 7 组断言「造的退款单都不是悬单」（红了会直接提示
+"渠道延迟是不是没还原"），并在 `finally` 里按 `order_no` 精确删掉自己造的行。
+历史上那 6 笔 `2026-12-12` 的残留已手工清掉，gauge 回到 0，`YichenRefundUnsettled` 不再 firing。
+
+CI 在「退款 FAILED 能被重开」之后加了一步（6 分钟上限），变 62 步。
+
 ## 2026-12-15（第八十四轮）：告警链路只在"规则算得对"这一层被验过
 
 上一轮记下了一条经验：**0 秒通过的校验等于没校验**。这一轮先按耗时把 CI 的 60 步排了一遍，

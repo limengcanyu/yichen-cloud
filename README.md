@@ -87,6 +87,7 @@ yichen-cloud
 │   ├── verify-stock-release-stuck.py # 库存回补毒单：可列出、可手动重试、不被误碰（8 项）
 │   ├── verify-refund-unsettled.py # 退款悬单：UNKNOWN + FAILED 能列清单、能人工收尾（7 项）
 │   ├── verify-refund-reopen.py # 退款 FAILED 重开：死单 → 重开 → 重试 → 退成功（8 项）
+│   ├── verify-refund-query.py # 退款自动查单：只认确定答案，查不到/金额不一致一律不许猜（12 项）
 │   ├── verify-stock-release-reopen.py # 库存回补毒单重开：毒单 → 重开 → 补成功（8 项）
 │   ├── verify-stock-release-quantity.py # 库存回补按流水数量 · 下游挂了不标记（8 项）
 │   ├── verify-stock-release-missing-items.py # 明细缺失不算已回补：失败计数并进毒单清单（6 项）
@@ -117,7 +118,7 @@ yichen-cloud
 格式、静态规则、单测三道关卡都绑在 `mvn verify` 上，CI 跑的是同一条命令：
 
 ```bash
-mvn verify           # 格式化校验 + 静态检查 + 279 个单测（CI 执行的就是这条）
+mvn verify           # 格式化校验 + 静态检查 + 290 个单测（CI 执行的就是这条）
 mvn spotless:apply   # 格式不合规时自动修
 ```
 
@@ -338,6 +339,7 @@ python3 scripts/verify-order-list-nplus1.py                  # 我的订单列�
 python3 scripts/verify-stock-release-stuck.py                # 库存回补毒单的清单与手动重试（约 10 秒）
 python3 scripts/verify-refund-unsettled.py                   # 退款悬单（UNKNOWN/FAILED）清单与收尾（约 10 秒）
 python3 scripts/verify-refund-reopen.py                      # 退款 FAILED 重开并退成功（约 10 秒）
+python3 scripts/verify-refund-query.py                       # 退款结果未知自动查单：成功/失败可定性，查不到/金额不一致不动（约 90 秒）
 python3 scripts/verify-stock-release-reopen.py               # 库存回补毒单重开并补成功（约 10 秒）
 python3 scripts/verify-stock-release-quantity.py             # 库存回补按流水数量、下游挂了不标记（约 60 秒）
 python3 scripts/verify-stock-release-missing-items.py        # 明细缺失不算已回补，进毒单清单（约 5 秒）
