@@ -120,6 +120,15 @@ public class RefundPersistService {
     /** 人工确认结果未知的单：只允许从 UNKNOWN 改，避免误改正在自动重试的单 */
     @Transactional(rollbackFor = Exception.class)
     public boolean resolveUnknown(String refundNo, String status, LocalDateTime refundTime) {
+        return resolveUnknown(refundNo, status, refundTime, null);
+    }
+
+    /**
+     * 同上，多一个落定说明。自动查单定性时把「谁定的、依据是什么」写进 {@code fail_reason}——
+     * 这张单以后被人翻出来，必须能一眼看出是渠道确认的还是人猜的。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public boolean resolveUnknown(String refundNo, String status, LocalDateTime refundTime, String note) {
         LambdaUpdateWrapper<RefundEntity> wrapper = new LambdaUpdateWrapper<RefundEntity>()
                 .eq(RefundEntity::getRefundNo, refundNo)
                 .eq(RefundEntity::getStatus, STATUS_UNKNOWN)
@@ -128,7 +137,25 @@ public class RefundPersistService {
         if (refundTime != null) {
             wrapper.set(RefundEntity::getRefundTime, refundTime);
         }
+        if (note != null && !note.isBlank()) {
+            wrapper.set(RefundEntity::getFailReason, note);
+        }
         return refundMapper.update(null, wrapper) > 0;
+    }
+
+    /**
+     * 自动查单的扫描集合：{@code UNKNOWN} 且已经悬了至少 {@code minAgeMinutes} 分钟。
+     *
+     * <p>按 {@code update_time} 倒序。和付款侧正序正好相反，原因见 docs/design/refund-auto-query.md：
+     * 退款没有时间窗，正序 + limit 会让最老的一批查不到的单永久占住窗口。
+     */
+    public List<RefundEntity> findUnknownOlderThan(long minAgeMinutes, int limit) {
+        return refundMapper.selectList(new LambdaQueryWrapper<RefundEntity>()
+                .eq(RefundEntity::getStatus, STATUS_UNKNOWN)
+                .le(RefundEntity::getUpdateTime, LocalDateTime.now().minusMinutes(minAgeMinutes))
+                .orderByDesc(RefundEntity::getUpdateTime)
+                .orderByDesc(RefundEntity::getId)
+                .last("limit " + limit));
     }
 
     /** 结果未知的单有几笔（运维看一眼就知道要不要动手） */

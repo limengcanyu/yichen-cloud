@@ -1,6 +1,8 @@
 package com.yichen.payment.channel;
 
 import com.yichen.common.core.api.Result;
+import com.yichen.payment.service.MockRefundGateway;
+import com.yichen.payment.service.RefundTrade;
 import io.swagger.v3.oas.annotations.Hidden;
 import java.math.BigDecimal;
 import java.util.Map;
@@ -23,8 +25,12 @@ public class MockChannelController {
 
     private final MockChannelQueryGateway gateway;
 
-    public MockChannelController(MockChannelQueryGateway gateway) {
+    /** 退款侧的账本和支付侧不是一回事，但同样是"渠道侧记录"，放一个入口便于脚本造场景 */
+    private final MockRefundGateway refundGateway;
+
+    public MockChannelController(MockChannelQueryGateway gateway, MockRefundGateway refundGateway) {
         this.gateway = gateway;
+        this.refundGateway = refundGateway;
     }
 
     @PostMapping("/trades/{paymentNo}")
@@ -48,5 +54,27 @@ public class MockChannelController {
     @GetMapping("/trades/{paymentNo}")
     public Result<ChannelTradeResult> find(@PathVariable("paymentNo") String paymentNo) {
         return Result.ok(gateway.find(paymentNo).orElse(null));
+    }
+
+    /**
+     * 渠道侧落一笔退款结论。真实项目由渠道自己产生，这里只能由脚本注入：
+     * 想验证"退款自动查单能不能定性"，得先让渠道那边有话说。
+     */
+    @PostMapping("/refund-trades/{refundNo}")
+    public Result<RefundTrade> seedRefund(
+            @PathVariable("refundNo") String refundNo,
+            @RequestParam("amount") BigDecimal amount,
+            @RequestParam(value = "success", defaultValue = "true") boolean success) {
+        return Result.ok(refundGateway.seed(refundNo, amount, success));
+    }
+
+    @GetMapping("/refund-trades/{refundNo}")
+    public Result<RefundTrade> findRefund(@PathVariable("refundNo") String refundNo) {
+        return Result.ok(refundGateway.find(refundNo).orElse(null));
+    }
+
+    @GetMapping("/refund-trades/count")
+    public Result<Integer> refundTradeCount() {
+        return Result.ok(refundGateway.tradeCount());
     }
 }

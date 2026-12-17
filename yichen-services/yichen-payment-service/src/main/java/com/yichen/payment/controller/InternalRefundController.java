@@ -4,6 +4,7 @@ import com.yichen.api.dto.RefundCreateRequest;
 import com.yichen.api.dto.RefundInfoDTO;
 import com.yichen.common.core.api.Result;
 import com.yichen.payment.dto.UnsettledRefundItem;
+import com.yichen.payment.service.RefundQueryRunner;
 import com.yichen.payment.service.RefundRetryRunner;
 import com.yichen.payment.service.RefundService;
 import io.swagger.v3.oas.annotations.Hidden;
@@ -24,10 +25,13 @@ public class InternalRefundController {
 
     private final RefundService refundService;
     private final RefundRetryRunner retryRunner;
+    private final RefundQueryRunner queryRunner;
 
-    public InternalRefundController(RefundService refundService, RefundRetryRunner retryRunner) {
+    public InternalRefundController(
+            RefundService refundService, RefundRetryRunner retryRunner, RefundQueryRunner queryRunner) {
         this.refundService = refundService;
         this.retryRunner = retryRunner;
+        this.queryRunner = queryRunner;
     }
 
     /** 建退款单（按订单号幂等），订单服务在"关单后收到支付成功"时调用 */
@@ -90,6 +94,17 @@ public class InternalRefundController {
     @PostMapping("/retry/run")
     public Result<RefundRetryRunner.Summary> retryNow() {
         return Result.ok(retryRunner.runOnce());
+    }
+
+    /**
+     * 手工跑一轮退款自动查单，和定时任务走同一条路径。
+     *
+     * <p>{@code UNKNOWN} 原来只能人工去渠道后台确认再 {@code resolve}；有了查单之后，
+     * "再问一次渠道"这件事可以立刻做，不用等 120 秒的调度。
+     */
+    @PostMapping("/query/run")
+    public Result<RefundQueryRunner.Summary> queryNow() {
+        return Result.ok(queryRunner.runOnce());
     }
 
     @GetMapping("/by-order/{orderNo}")
