@@ -50,6 +50,40 @@ H 那个负向顺带说明一件事：模板写坏时 promtool 依旧全绿、`/
 | 载荷条数 | 同一次 POST 里 1 条告警（`group_by: [alertname, instance]`）——网关那条 `UNKNOWN` 已被规则排除，没有拆成两页 |
 | 耗时 | 本地约 5 分钟，比 7 项时多约 60 秒（两段等推送，正常情况立刻就有） |
 
+### CI 第一次跑就红了：上一步留给下一步的孤儿接收端
+
+本地 10/10、负向只红该红的那项，推上去第一轮 CI 却在**更靠后的**那一步红了：
+`告警真的推到了接收端（触发 · 分组 · 解除）` 失败，而新加的 5xx 那步是绿的（3 分 47 秒）。
+
+根因不在告警链路，在接收端的生命周期：
+
+1. 5xx 脚本在 9099 起了一个接收端，退出时**没人收尸**——它继续占着端口，写 `/tmp/yichen-alerts.jsonl`；
+2. 下一步 `verify-alert-delivery.py` 也起同端口的接收端，新进程 `EADDRINUSE` 直接退出；
+3. 它的启动判定是「`urlopen` 拿到 200 就算起来了」——200 来自**上一步那个实例**，
+   于是脚本以为成功，实际落盘文件是空的，B 断言「接收端没收到 firing」就红了。
+
+本地能复现同一个机制，十秒就够：
+
+```
+$ python3 scripts/alert-sink.py --port 9099 --out /tmp/a.jsonl &   # 占住
+$ python3 scripts/alert-sink.py --port 9099 --out /tmp/b.jsonl     # OSError: [Errno 48] Address already in use
+$ curl -s http://127.0.0.1:9099/                                   # 依然 {"ok":true,"pid":<a 的 pid>}
+```
+
+两处都改了：
+
+- `scripts/verify-http5xx-by-uri.py`：`ensure_sink()` 起完必须核对**应答的 pid 等于刚起的子进程**
+  （对不上就是端口被别人占着），并在退出时清掉自己起的接收端
+- `scripts/verify-alert-delivery.py`：`start_sink()` 同样核对 pid；发现占用者是 `alert-sink.py`
+  就接管重起（不是就报出来、不动它）
+
+### 修完的复跑
+
+| 场景 | 结果 |
+| --- | --- |
+| 先留一个 `alert-sink.py` 占着 9099，再跑 `verify-alert-delivery.py` | 打印「9099 被上一次运行的接收端占着（pid 56410），接管后重起」，5/5 通过（firing 84.2 秒、resolved 12.0 秒） |
+| 跑 `verify-http5xx-by-uri.py`（正向） | 10/10，结束后 `curl :9099` 拒连——端口真的还回去了 |
+
 ### 踩到的一个坑：AM 的 reload 不是 docker restart
 
 `POST http://127.0.0.1:9093/-/reload` 返回 200 就能让新配置生效，不必重启容器（重启会丢当前告警状态，
