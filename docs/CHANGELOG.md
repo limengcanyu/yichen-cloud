@@ -3,6 +3,64 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-18（第九十三轮）：告警响了，可群里收到的是什么
+
+第九十二轮证明这条告警会 firing、labels 指向 `/orders`。到此为止所有证据都来自同一个地方：
+**Prometheus 自己的视图**——promtool 的输入序列、`/api/v1/rules` 的表达式和注解原文。
+
+可运维实际看到的是 Alertmanager 推给接收端的那段 JSON：`summary` 渲染成什么样、
+`description` 里的 `{{ $value }}` 有没有残留、告警解除时有没有第二条通知。这一层没有任何检查。
+
+### 把断言挪到接收端
+
+不新增 CI 步骤（一次整轮已经 21 分钟），而是塞进已有脚本的尾巴——那个脚本本来就要造 5xx、
+等 pending、等自愈，接收端就在这时收到推送。开跑前先接管 9099 上的接收端并清空落盘文件，
+避免读到上一轮残留的记录。新增三项：
+
+| 项 | 断言 |
+| --- | --- |
+| G | 接收端收到本规则的 firing 载荷，并报告同一次 POST 里有几条告警 |
+| H | `summary` 精确等于「yichen-order-service 的 /orders 持续报 5xx」；`description` 无 `{{`/`$value` 且带上了实际数值；`severity/application/uri` 三个标签都对 |
+| I | 5xx 停后收到 `status=resolved` 的推送（带 `endsAt`） |
+
+### 改了哪些文件
+
+- `scripts/verify-http5xx-by-uri.py`：7 项 → 10 项。新增 `ensure_sink()`（接管旧接收端、清空
+  `/tmp/yichen-alerts.jsonl`）、`load_records()`、`find_pushed()`；A 项扩成「准备」——先确认接收端
+  就绪再记基线；末尾加 G/H/I
+- `.github/workflows/build.yml`：该步名称改成「真响一次 → 载荷渲染 → 解除通知」，
+  `timeout-minutes` 12 → 15（多两段 90/120 秒等待，正常路径实测仍约 5 分钟）
+- `README.md`：脚本清单的项数与运行示例同步
+
+### 两个负向，各自只红它该红的
+
+| 手法 | 结果 |
+| --- | --- |
+| 把 `summary` 改成 `{{ $labels.application }} 5xx 太多`，`kill -HUP` 后重跑 | 9/10，**只有 H 红**：`summary 渲染成了 'yichen-order-service 5xx 太多'` |
+| 把 AM 的 `send_resolved` 改成 `false`，`POST /-/reload` 后重跑 | 9/10，**只有 I 红**：`120 秒内没等到 resolved（send_resolved 是不是被关了？）` |
+
+H 那个负向顺带说明一件事：模板写坏时 promtool 依旧全绿、`/api/v1/rules` 里也照样是「健康」，
+它只是把字符串原样揣着；**只有接收端拿到的 JSON 能证明渲染过**。
+
+### 实跑数据
+
+| 项 | 结果 |
+| --- | --- |
+| 正向 | 10/10：49 个 503、order 侧 +46、firing `{application=yichen-order-service, uri=/orders}`、80 秒自愈、`summary='yichen-order-service 的 /orders 持续报 5xx'`、`resolved endsAt=2026-12-18T10:09:02.079Z` |
+| 载荷条数 | 同一次 POST 里 1 条告警（`group_by: [alertname, instance]`）——网关那条 `UNKNOWN` 已被规则排除，没有拆成两页 |
+| 耗时 | 本地约 5 分钟，比 7 项时多约 60 秒（两段等推送，正常情况立刻就有） |
+
+### 踩到的一个坑：AM 的 reload 不是 docker restart
+
+`POST http://127.0.0.1:9093/-/reload` 返回 200 就能让新配置生效，不必重启容器（重启会丢当前告警状态，
+负向验证反而变得不可信）。核对生效不能用「文件改了」当判据，要看
+`GET /api/v2/status` 里 `config.original` 的原文——和 `rules.yml` 那轮的道理一样。
+
+第一次改 `send_resolved` 时把缩进写成 `      - send_resolved: true`（多了一个列表符号），
+`replace` 没匹配上、配置根本没动，脚本当然还是 10/10。**负向"没红"先怀疑改动没生效**。
+
+---
+
 ## 2026-12-18（第九十二轮）：告警第一次真的响了
 
 第九十一轮那条 `YichenHttp5xxByUri` 只有 promtool 的证据：算术对、`for` 到期对。
