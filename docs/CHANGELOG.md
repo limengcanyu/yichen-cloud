@@ -3,6 +3,65 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-18（第九十一轮）：数人头是手工做的，那就不是判据
+
+上一轮把 25 个 `yichen_*` 指标手工数了一遍：10 个有规则、2 个是盲区，补了规则。但那次数人头
+本身有两个问题：不可重复（下一轮加指标没人再数），且结论只活在 CHANGELOG 里，不参与 CI。
+
+这一轮把它变成 CI 的一步，并顺手补上「5xx 说不出是哪个接口」——总量规则只知道
+"order-service 在冒 5xx"，运维要的是 `/orders/{orderNo}` 这个模板。
+
+### 改了哪些文件
+
+- `deploy/prometheus/metric-coverage.yml`（新增）：9 条白名单，每条写清"为什么不设规则"
+  （累计量、抖动量、诊断量、被别的规则覆盖的派生量）
+- `scripts/verify-metric-coverage.py`（新增，6 项）：声明集合 / 有样本集合 / 规则引用 / 白名单四方比对，
+  另查 `uri` 模板基数（按接口分组的前提）
+- `deploy/prometheus/rules.yml`：`yichen-api-quality` 组新增 `YichenHttp5xxByUri`
+- `deploy/prometheus/rules_test.yml`：第 25、26 组（按接口定位 / 零星 5xx 不报 + UNKNOWN 也要能指出来）
+- `.github/workflows/build.yml`：B 的停摆告警步骤之后加一步指标覆盖审计
+- `docs/design/metric-coverage-audit.md`（新增）
+
+### 为什么按 `application + uri` 分组是安全的
+
+`uri` 标签是路由模板而不是原始路径——这点必须验，否则一条告警能生出几万个序列。
+线上实测：`count by (uri)` 20 个模板、`application + uri` 28 个组合，上限设 60。
+脚本 F 项每次都查，超了就红；这条检查今天不会响，它的作用是哪天有人把原始路径塞进标签时先炸。
+
+### 阈值取 0.2/秒的理由
+
+占比规则（`> 0.05`）对总请求量敏感：小流量服务冒 3 个 5xx 就 100%，大流量服务冒 300 个才 5%。
+按接口分组后要的是"指路"，所以用绝对速率 0.2/秒 ≈ 5 分钟 60 个失败，`for: 5m`。
+两条并存：占比负责"要不要叫人"，按接口那条负责"叫了人之后先看哪"。
+
+### 负向验证
+
+| 手法 | 结果 |
+| --- | --- |
+| 白名单拷到 /tmp 删掉「扫描条数」 | A、B 红（该指标既没规则也没登记），其余绿 |
+| 白名单拷到 /tmp 加 `yichen_order_phantom_metric` | 只有 C 红（白名单指向不存在的指标） |
+| `rules.yml` 拷到 /tmp 把 `runs_total` 写成 `runs_totals` | A/B/D 红，promtool 仍绿 |
+
+第三条是这一轮最想记的：**改错指标名，算术全对，规则永远不响**——A 和 D 同时红，
+恰好说明"指标有没有人看"和"规则指向的序列存不存在"是两件事。
+
+### 实跑数据
+
+| 项 | 结果 |
+| --- | --- |
+| 覆盖审计 | 声明 21 / 有样本 21 / 规则引用 12 / 白名单 9，六项全绿，0.5 秒 |
+| promtool | `SUCCESS`；规则 19 条、用例 24 组 |
+| 规则加载 | `kill -HUP` 后 `YichenHttp5xxByUri` health=ok、state=inactive |
+| uri 基数 | 20 个模板、28 个 `application + uri` 组合（上限 60） |
+
+### 踩到一个假红
+
+`/api/v1/label/__name__/values` 会保留约 5 分钟已消失的名字：负向验证时把指标名改成 `_v2`
+跑过一次，接口里就留着 `yichen_order_stock_release_stuck_v2`，脚本把它当"没人看的新指标"报红。
+改成 `count by (__name__) ({__name__=~"yichen_.*"})` 后，只认真有样本的名字。
+
+---
+
 ## 2026-12-18（第九十轮）：计数器加了三轮，还是没有告警去读它
 
 `InventoryReconcileJob` 里那个计数器的注释写着"计数器就是给这种情况用的"——第七十九轮

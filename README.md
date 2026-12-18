@@ -100,6 +100,7 @@ yichen-cloud
 │   ├── verify-scheduler-isolation.py # 调度线程池隔离：中继卡住时关单仍准点（6 项）
 │   ├── verify-reconcile-schedule.py # 库存对账真的在跑：线程 / 窗口内计数再涨 / 每轮日志 / 水位推到探针（6 项）
 │   ├── verify-scheduler-alerts.py # 调度停摆告警：规则已加载 / 计数器在涨 / 窗口与节拍匹配（5 项）
+│   ├── verify-metric-coverage.py # 指标覆盖审计：每个 yichen_ 指标都有规则或白名单理由（6 项）
 │   ├── verify-container-health.py # 容器体检：退出 / OOM / 自动重启 / 堆参数写反（5 项）
 │   ├── verify-alert-delivery.py   # 告警链路：触发 → AM 分组 → webhook 收到 → 恢复后解除（5 项）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
@@ -329,6 +330,7 @@ python3 scripts/verify-outbox-retention.py                    # outbox 保留期
 python3 scripts/verify-scheduler-isolation.py                 # 调度线程隔离：中继卡住关单仍准点（3 分钟，会停 kafka）
 python3 scripts/verify-reconcile-schedule.py                  # 对账任务真在跑：窗口 = 间隔+60 秒（默认 660 秒，CI 180 秒）（6 项）
 python3 scripts/verify-scheduler-alerts.py                    # 停摆告警不是对着死序列喊：规则已加载 / 计数器在涨 / 窗口容得下 3 轮（5 项）
+python3 scripts/verify-metric-coverage.py                     # 指标覆盖审计：源码声明 / 线上有样本 / 规则引用 / 白名单四者对得上（6 项，秒级）
 python3 scripts/verify-container-health.py                    # 容器体检：退出 / OOM / 自动重启 / 堆参数 + 内存水位（10 秒）
 python3 scripts/verify-alert-delivery.py                     # 告警链路真推送到接收端：触发 ~90 秒 + 解除 ~35 秒（5 项，会停 inventory）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
