@@ -95,6 +95,7 @@ yichen-cloud
 │   ├── verify-backlog-metrics.py # 积压指标与告警规则：毒单/悬单/outbox/退款在途（12 项）
 │   ├── verify-query-job-gate-metrics.py # 暂停能被看见：paused/时长指标 + 两层告警（10 项）
 │   ├── verify-order-budget.py     # 下单响应预算：预算不足时主动 503，不落单不扣库存（7 项）
+│   ├── verify-http5xx-by-uri.py   # 5xx 按接口报警真响一次：firing 的 labels 是 /orders 不是 UNKNOWN（7 项）
 │   ├── verify-order-outbox.py     # 订单事件 outbox：停 Kafka 不丢、恢复补投、DEAD 可重开（14 项）
 │   ├── verify-outbox-retention.py # outbox 保留期清理：过期 SENT 物理删除、PENDING/DEAD 不碰（8 项）
 │   ├── verify-scheduler-isolation.py # 调度线程池隔离：中继卡住时关单仍准点（6 项）
@@ -325,6 +326,7 @@ python3 scripts/verify-grafana.py                            # Grafana 看板：
 python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性 + 自清理（50 秒）
 python3 scripts/verify-close-throughput.py                   # 关单吞吐：200 单积压必须一轮清完（90 秒）
 python3 scripts/verify-order-budget.py                       # 下单响应预算：预算不足 503、不落单不扣库存（60 秒，会改 Nacos）
+python3 scripts/verify-http5xx-by-uri.py                     # 5xx 按接口报警：真响一次、labels 是 /orders、停流后自愈（4 分钟，会改 Nacos）
 python3 scripts/verify-order-outbox.py                       # 订单事件 outbox：停 Kafka 3 单不丢、恢复补投、DEAD 重开（45 秒，会停 kafka）
 python3 scripts/verify-outbox-retention.py                    # outbox 保留期清理：过期 SENT 真删、未发出的一条不动（20 秒）
 python3 scripts/verify-scheduler-isolation.py                 # 调度线程隔离：中继卡住关单仍准点（3 分钟，会停 kafka）

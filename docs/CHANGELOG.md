@@ -3,6 +3,77 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-18（第九十二轮）：告警第一次真的响了
+
+第九十一轮那条 `YichenHttp5xxByUri` 只有 promtool 的证据：算术对、`for` 到期对。
+可它要回答的是"哪个接口在报 5xx"，答案来自 `uri` 标签——那个标签在 promtool 里是我自己写的字符串。
+
+这一轮用现成的 503 通路（下单响应预算调到 1ms）把它点起来，第一次验证告警**身份**：
+firing 的 labels 到底长什么样。
+
+### 先跑出来的两个事实
+
+同一批 503，两侧的标签完全不同：
+
+| 位置 | 序列 | 计数 |
+| --- | --- | --- |
+| order-service | `uri="/orders"` | +48 |
+| gateway | `uri="UNKNOWN"` | +48 |
+
+网关把下游 503 原样回给客户端时，路由模板没落地，于是它自己也冒一条说不出接口的 5xx。
+**如果不排除，一次故障会叫两遍，其中一遍毫无信息。**
+
+### 改了哪些文件
+
+- `deploy/prometheus/rules.yml`：`YichenHttp5xxByUri` 补 `uri!="UNKNOWN"`；
+  窗口从 `[5m] for 5m` 改成 `[2m] for 1m`
+- `deploy/prometheus/rules_test.yml`：第 25 组补"流量停了要自己解除"（24m 空）；
+  第 26 组改成"零星不报 + UNKNOWN 必须静默"
+- `scripts/verify-http5xx-by-uri.py`（新增，7 项）：造 503 → 指标带身份 → 规则健康 →
+  firing 的 labels → UNKNOWN 静默 → 停流后自愈
+- `.github/workflows/build.yml`：ops 里紧跟下单预算之后加一步
+- `scripts/verify-alert-rules.sh`：接收端清理改成 TERM 之后补 KILL；下次跑若发现残留的
+  同一个接收端，确认是 `alert-sink.py` 就由本次接管重启——不然复用它会让通过数从 5 变 4，
+  看着像少了一项检查，其实是上次没死干净（第九十轮记过这个现象，这轮把它修掉）
+- `docs/design/http5xx-alert-runtime-proof.md`（新增）
+
+### 窗口为什么从 5 分钟收到 2 分钟
+
+不只是"更快"：`[5m]` 下一阵密集 503（51 个）会被摊薄成 0.17/秒，**连阈值都到不了**，
+`for: 5m` 更等不到——这条规则在真实故障里能不能响，取决于窗口和故障的时长是否匹配。
+`[2m]` 下同样的 51 个是 0.4/秒，站得住 1 分钟 pending。
+
+### 负向验证
+
+| 手法 | 结果 |
+| --- | --- |
+| 去掉 `uri!="UNKNOWN"`，`kill -HUP` 后重跑 | 只有 E2 红：firing 里多出 `{application="yichen-gateway", uri="UNKNOWN"}` |
+| 恢复后重跑 | 7/7 通过（原始用例那次，E/E2 同时绿） |
+
+### 实跑数据
+
+| 项 | 结果 |
+| --- | --- |
+| 正向 | 7/7：51 个 503、order 侧 +48、firing `{application=yichen-order-service, uri=/orders}`、60 秒后自愈 |
+| 负向 | 6/7：同上但 E2 红，混进了 gateway 的 `UNKNOWN` |
+| promtool | `SUCCESS`（19 条规则、24 组用例不变） |
+
+### 踩到一个假绿
+
+macOS 的 `sed -i ''` 是"写临时文件再改名"，**换 inode**。`rules.yml` 是单文件 bind-mount，
+改名之后容器里那个路径直接消失：
+
+```
+level=ERROR msg="loading groups failed" err="open /etc/prometheus/rules.yml: no such file or directory"
+level=ERROR msg="Failed to apply configuration" err="error loading rules, previous rule set restored"
+```
+
+Prometheus 保留旧规则继续跑，于是负向"通过"了——测的是没改过的那份规则。
+唯一可靠的判据是 `/api/v1/rules` 里的 `query` 真的变了，而不是宿主文件变了。
+改回来时也必须原地截断写（`open(p,'w')`）再 `kill -HUP`，必要时重建容器恢复挂载。
+
+---
+
 ## 2026-12-18（第九十一轮）：数人头是手工做的，那就不是判据
 
 上一轮把 25 个 `yichen_*` 指标手工数了一遍：10 个有规则、2 个是盲区，补了规则。但那次数人头

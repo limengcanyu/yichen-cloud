@@ -3784,3 +3784,34 @@ promtool 只证明算术对——第八十六轮把指标名写成 `yichen_payme
 `/api/v1/label/__name__/values` 会保留约 5 分钟已消失的名字。负向验证时把指标名改成 `_v2`
 跑过一次，接口里就留着 `yichen_order_stock_release_stuck_v2`，脚本把它当成"没人看的新指标"直接假红。
 改用 `count by (__name__) ({__name__=~"yichen_.*"})`：没有样本的名字根本不会出现。
+
+## 告警"能算"和"能指出是谁"是两件事
+
+promtool 的输入序列里，`uri` 是我自己写的字符串；真实环境里它来自框架的 URI 模板。
+第九十一轮那条按接口分组的 5xx 告警，只有真响一次，才知道 labels 长什么样。
+
+用现成的 503 通路造故障（下单预算 1ms），实测两侧标签不同：
+
+| 位置 | uri | 为什么 |
+| --- | --- | --- |
+| order-service | `/orders` | 处理器已匹配，模板可用 |
+| gateway | `UNKNOWN` | 原样回下游 503 时路由模板没落地 |
+
+所以规则里写了 `uri!="UNKNOWN"`：说不出接口的那条不报警，交给总量规则。
+**这个取舍是先看到两条序列、各 48 条，才定下来的**，不是设计出来的。
+
+## 造 5xx 要"慢性打"，不能"瞬间打满"
+
+`rate[2m] > 0.2` 需要两分钟窗口里至少 24 个失败。瞬间打 100 个再停手，rate 会随窗口滑走，
+规则永远停在 pending——**测试以"没响"的方式失败，人却容易误判成规则写错了**。
+脚本每 2.5 秒打一单（0.4/秒），打到 firing 为止；顺带避开网关 20 QPS 上限（打太快一半变 429，
+根本进不了 order 的 503 计数）。
+
+## 单文件 bind-mount 上别用 `sed -i`
+
+macOS 的 `sed -i ''` 会换 inode。`rules.yml` 是 `deploy/prometheus/ → /etc/prometheus` 的单文件挂载，
+改名之后容器里那条路径直接消失，Prometheus 报 `error loading rules, previous rule set restored`
+——**旧规则继续跑，负向验证看起来"通过"，其实测的是没改的那份。**
+
+判据只有一个：`/api/v1/rules` 里的 `query` 变了没有。宿主文件变了不算。
+改文件用原地截断写（`open(p,'w')`），改完 `kill -HUP`，再核对表达式。
