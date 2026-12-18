@@ -101,6 +101,7 @@ yichen-cloud
 │   ├── verify-scheduler-isolation.py # 调度线程池隔离：中继卡住时关单仍准点（6 项）
 │   ├── verify-reconcile-schedule.py # 库存对账真的在跑：线程 / 窗口内计数再涨 / 每轮日志 / 水位推到探针（6 项）
 │   ├── verify-scheduler-alerts.py # 调度停摆告警：规则已加载 / 计数器在涨 / 窗口与节拍匹配（5 项）
+│   ├── verify-alert-grouping.py  # 告警分组：同服务同规则合页 / 两服务两页 / 两规则两页（6 项）
 │   ├── verify-metric-coverage.py # 指标覆盖审计：每个 yichen_ 指标都有规则或白名单理由（6 项）
 │   ├── verify-container-health.py # 容器体检：退出 / OOM / 自动重启 / 堆参数写反（5 项）
 │   ├── verify-alert-delivery.py   # 告警链路：触发 → AM 分组 → webhook 收到 → 恢复后解除（5 项）
@@ -334,6 +335,7 @@ python3 scripts/verify-reconcile-schedule.py                  # 对账任务真�
 python3 scripts/verify-scheduler-alerts.py                    # 停摆告警不是对着死序列喊：规则已加载 / 计数器在涨 / 窗口容得下 3 轮（5 项）
 python3 scripts/verify-metric-coverage.py                     # 指标覆盖审计：源码声明 / 线上有样本 / 规则引用 / 白名单四者对得上（6 项，秒级）
 python3 scripts/verify-container-health.py                    # 容器体检：退出 / OOM / 自动重启 / 堆参数 + 内存水位（10 秒）
+python3 scripts/verify-alert-grouping.py                     # 告警分组：一次故障一页、两个服务两页（约 1 分钟，走 AM API 塞探针）
 python3 scripts/verify-alert-delivery.py                     # 告警链路真推送到接收端：触发 ~90 秒 + 解除 ~35 秒（5 项，会停 inventory）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）

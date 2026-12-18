@@ -3,6 +3,67 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-18（第九十四轮）：分组键里的 `instance` 是空的
+
+第九十三轮在接收端看到"同一次 POST 里有 1 条告警"，当时把 1 当成"没拆页"的证据。
+但那只验证了**一条规则**。真正没验过的是：分组键分得对不对。
+
+`deploy/alertmanager/alertmanager.yml` 写的是 `group_by: [alertname, instance]`，而
+19 条规则里只有 `YichenServiceDown`（`up == 0`）带 `instance`，其余 18 条全是
+`sum by (application)`——**第二个键恒为空**，等价于只按规则名分组。
+
+### 先说结论
+
+用 Alertmanager 自己的 API 塞探针（不必等 Prometheus 算出来），修复前：
+
+| 场景 | 结果 |
+| --- | --- |
+| 同一服务、同一条规则、两个接口 | 一页 2 条（`uri` 不参与分组，合并是对的） |
+| **同一条规则、两个服务** | **一页 2 条**：`yichen-order-service` 和 `yichen-payment-service` 被揉进同一页 ← 这就是要修的 |
+| 同一个服务、两条规则 | 两页（不同信号不揉，故意的取舍） |
+
+一页里两个服务混着，值夜的人得自己挑哪条跟自己有关；而 `uri` 不在分组键里反而正确——
+同一服务的两个接口合在一页说明的是同一件事。
+
+### 改了哪些文件
+
+- `deploy/alertmanager/alertmanager.yml`：`group_by` 改成 `[alertname, application, instance]`，
+  并在键上写清三个键各自为什么在
+- `scripts/verify-alert-grouping.py`（新增，6 项 A~F）：接管 9099 → 灌三组探针 →
+  断言分页结果 → 验每条都带 `application` → 等探针过期、别污染后面的步骤
+- `scripts/verify-http5xx-by-uri.py`：G 项文案里写死的 `group_by: alertname+instance` 改掉
+- `.github/workflows/build.yml`：紧跟「告警真的推到了接收端」加一步（`timeout-minutes: 6`）
+- `docs/design/alert-grouping.md`（新增）
+- `README.md`：脚本清单与运行示例
+
+### 修完
+
+`6/6`：
+
+```
+[PASS] B 同服务同规则两个接口 → 一页 — 一页 2 条（uri 不参与分组）
+[PASS] C 同规则两个服务 → 两页 — 两页各 1 条：yichen-payment-service / yichen-order-service
+[PASS] D 同服务两条规则 → 两页 — 两条规则各一页，页里只有自己那条
+```
+
+负向不是另造的：**修复前同一个脚本就是 5/6，红的就是 C**。改完 `POST /-/reload` 再跑，
+只有 C 从红转绿，其余项前后都绿。
+
+真实链路没被这次改动带坏：`verify-alert-delivery.py` 仍 5/5（firing 87.1 秒、resolved 36.1 秒）——
+`YichenServiceDown` 靠 `instance` 仍然每条一页。
+
+### 写脚本时踩的三个坑
+
+1. **探针被去重**：第一版用 `applications × alertnames` 的笛卡尔积、又拿 application 的
+   下标去挑 `uri`，"两个接口"其实只生成了一条告警；Alertmanager 按指纹去重后只剩一条，
+   断言把"本来就只有一条"读成"没合并"。两组维度都得逐条写出来。
+2. **POST 次数不是页数**：`group_interval: 30s` 会把还没解除的组再推一遍，同一页出现三次很正常。
+   脚本按"页里那几条告警的标签"去重。
+3. **探针别用真实规则名**：三组探针共用一个真实 alertname 时会落进同一个分组键，
+   分不清是谁多出来的页。分组引擎只读 `group_by` 里那几个标签，用 `YichenProbeGroup*` 形状一致。
+
+---
+
 ## 2026-12-18（第九十三轮）：告警响了，可群里收到的是什么
 
 第九十二轮证明这条告警会 firing、labels 指向 `/orders`。到此为止所有证据都来自同一个地方：
