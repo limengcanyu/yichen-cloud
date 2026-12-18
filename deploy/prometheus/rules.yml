@@ -29,17 +29,23 @@ groups:
 
       # 上面那条只说"某个服务在冒 5xx"，说不出是哪个接口——而运维要做的是打开对应 Controller。
       # uri 标签是模板（/orders/{orderNo}），基数有界（线上实测 20 个），可以安全分组。
-      # 阈值 0.2/秒 ≈ 5 分钟 60 个失败：比"占比 5%"更容易被小流量接口触发，
-      # 所以它只当 warning，用来指路，不替代占比规则。
+      # 窗口取 2 分钟不是 5 分钟：一个接口持续 2 分钟、至少 24 个失败就已经不是抖动了，
+      # 等 5 分钟只会让"哪个接口坏了"晚 3 分钟才有人知道。2 分钟窗口也让它能在演练里真响一次：
+      # 一阵密集 503 在 [2m] 下 rate ≈ 0.5，能站住 2 分钟 pending，[5m] 下则会被摊薄到 0.21 边缘。
+      # 阈值 0.2/秒比"占比 5%"更容易被小流量接口触发，所以只当 warning，用来指路，不替代占比规则。
+      # 刻意排除 uri="UNKNOWN"：网关把下游 503 原样回给客户端时记的是 UNKNOWN（路由模板没落地），
+      # 那一条和"哪个接口坏了"无关，只会替同一次故障多叫一遍——没有身份就不报警，交给占比规则。
       - alert: YichenHttp5xxByUri
         expr: |
-          sum by (application, uri) (rate(http_server_requests_seconds_count{job="yichen-services", status=~"5.."}[5m])) > 0.2
-        for: 5m
+          sum by (application, uri) (
+            rate(http_server_requests_seconds_count{job="yichen-services", status=~"5..", uri!="UNKNOWN"}[2m])
+          ) > 0.2
+        for: 1m
         labels:
           severity: warning
         annotations:
           summary: "{{ $labels.application }} 的 {{ $labels.uri }} 持续报 5xx"
-          description: "近 5 分钟该接口每秒 {{ $value }} 个 5xx（约 {{ $value | humanize }} QPS）。uri 是路由模板，直接对应 Controller；uri=UNKNOWN 说明请求没进到 handler。"
+          description: "近 2 分钟该接口每秒 {{ $value }} 个 5xx（约 {{ $value | humanize }} QPS）。uri 是路由模板，直接对应 Controller；uri=UNKNOWN 说明请求没进到 handler。"
 
       # 网关 429 持续出现：要么被刷，要么 QPS 规则配得偏紧
       # 不用 http_server_requests_seconds_count{status="429"}：它的 uri 是 UNKNOWN（429 在路由模板落地前

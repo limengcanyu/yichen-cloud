@@ -490,9 +490,13 @@ tests:
               uri: /orders/{orderNo}
             exp_annotations:
               summary: "order-service 的 /orders/{orderNo} 持续报 5xx"
-              description: "近 5 分钟该接口每秒 1 个 5xx（约 1 QPS）。uri 是路由模板，直接对应 Controller；uri=UNKNOWN 说明请求没进到 handler。"
+              description: "近 2 分钟该接口每秒 1 个 5xx（约 1 QPS）。uri 是路由模板，直接对应 Controller；uri=UNKNOWN 说明请求没进到 handler。"
+      # 流量在 20m 停掉：2 分钟窗口滚过之后归零，告警要自己解除，不需要人工点
+      - eval_time: 24m
+        alertname: YichenHttp5xxByUri
+        exp_alerts: []
 
-  # ---------- 26. 零星 5xx 不按接口报（反误报）；UNKNOWN 也要被指出来 ----------
+  # ---------- 26. 零星 5xx 不报；uri=UNKNOWN 的 5xx 也不按接口报 ----------
   - interval: 1m
     input_series:
       - series: 'http_server_requests_seconds_count{job="yichen-services",application="payment-service",uri="/payments/{paymentNo}/mock-pay",status="503"}'
@@ -500,14 +504,8 @@ tests:
       - series: 'http_server_requests_seconds_count{job="yichen-services",application="auth-service",uri="UNKNOWN",status="500"}'
         values: '0+90x25'
     alert_rule_test:
-      # 每分钟 6 个 = 0.1/秒，不到 0.2，不报
+      # 两条都不报：payment 每分钟 6 个 = 0.1/秒，不到阈值；
+      # auth 的 1.5/秒 虽然超阈值，但 uri=UNKNOWN 说不出接口，按设计交给占比规则，这里必须静默
       - eval_time: 20m
         alertname: YichenHttp5xxByUri
-        exp_alerts:
-          - exp_labels:
-              severity: warning
-              application: auth-service
-              uri: UNKNOWN
-            exp_annotations:
-              summary: "auth-service 的 UNKNOWN 持续报 5xx"
-              description: "近 5 分钟该接口每秒 1.5 个 5xx（约 1.5 QPS）。uri 是路由模板，直接对应 Controller；uri=UNKNOWN 说明请求没进到 handler。"
+        exp_alerts: []

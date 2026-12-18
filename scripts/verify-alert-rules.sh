@@ -44,7 +44,10 @@ cleanup() {
   curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
     -d "[{\"labels\":{\"alertname\":\"$PROBE_NAME\",\"instance\":\"$PROBE_INSTANCE\",\"severity\":\"info\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
   if [ -n "$SINK_PID" ]; then
+    # TERM 对小脚本不一定生效（实测 kill 之后端口还占着，下一次跑就变成"复用"），直接 KILL
     kill "$SINK_PID" 2>/dev/null || true
+    sleep 0.5
+    kill -9 "$SINK_PID" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT
@@ -88,7 +91,20 @@ if [ -n "$existing" ]; then
   ex_out=$(printf '%s' "$existing" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("out",""))' 2>/dev/null || true)
   ex_pid=$(printf '%s' "$existing" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("pid",""))' 2>/dev/null || true)
   if [ "$ex_out" = "$OUT" ]; then
-    info "复用已有接收端（pid ${ex_pid}，写 ${OUT}）"
+    # 复用它会让通过数少一项（本次没启动、也没走启动那条断言），而且它不会在本次退出时被清掉。
+    # 只在确认是 alert-sink.py 时才接管，别误杀别人的进程。
+    if ps -p "$ex_pid" -o command= 2>/dev/null | grep -q "alert-sink.py"; then
+      kill -9 "$ex_pid" 2>/dev/null || true
+      sleep 1
+      info "上一个接收端（pid ${ex_pid}）没被清掉，已接管重启"
+      : > "$OUT"
+      nohup python3 "$ROOT/scripts/alert-sink.py" --port "$SINK_PORT" --out "$OUT" >/tmp/yichen-alert-route-sink.log 2>&1 &
+      SINK_PID=$!
+      sleep 1
+      ok "已启动接收端（pid ${SINK_PID}，写 ${OUT}）"
+    else
+      info "复用已有接收端（pid ${ex_pid}，写 ${OUT}）"
+    fi
   else
     bad "端口 ${SINK_PORT} 被另一个接收端占用：pid=${ex_pid} 写的是 ${ex_out}"
     info "它不是本脚本的落盘文件，继续跑会看错地方。先 kill ${ex_pid} 再重试"
