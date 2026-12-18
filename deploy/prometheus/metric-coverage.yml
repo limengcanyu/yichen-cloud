@@ -1,0 +1,54 @@
+# 指标覆盖白名单：每个 yichen_ 指标要么被 rules.yml 引用，要么在这里说明"为什么不设规则"。
+#
+# 存在的理由：第九十轮手工对数时发现，25 个 yichen_ 指标里只有 10 个被规则引用，
+# 其中两个是真盲区（对账计数器、回补积压），靠人去翻 rules.yml 是翻不出来的。
+# 这份文件和 scripts/verify-metric-coverage.py 把这件人手活变成 CI 的一步：
+# 新增指标却没规则也没登记 → CI 红，逼着写规则或者写清楚为什么不需要。
+#
+# 只有"确实不该设规则"的才进这里。写不出理由，就说明缺一条规则。
+
+whitelist:
+  - metric: yichen_inventory_reconcile_reconciled_total
+    reason: >-
+      累计修复量，回答"修了多少"而不是"有没有在修"。对账停摆由 runs_total 覆盖；
+      没有孤儿扣减时它本来就不涨，按 rate>0 设规则会在最正常的日子里天天误报。
+
+  - metric: yichen_inventory_reconcile_scanned_total
+    reason: >-
+      每轮扫描的流水条数。系统安静时就是 0，和"任务停了"长得一模一样，
+      所以它只能当诊断量。停摆看 runs_total（每轮无条件自增）。
+
+  - metric: yichen_order_create_budget_exhausted_total
+    reason: >-
+      下单并发预算被用尽的次数，是保护动作生效的证据，压测和峰值下本来就会涨。
+      它真正导致的后果（变慢、超时失败）由 YichenOrderSlow 和 5xx 规则覆盖。
+
+  - metric: yichen_order_event_outbox_cleaned_total
+    reason: >-
+      清理任务删掉多少条老记录，纯运维量：没删只是表变大，不影响业务。
+      清理任务停了也不该在半夜叫人。
+
+  - metric: yichen_order_event_outbox_failed_total
+    reason: >-
+      每次投递失败的尝试数，属抖动量：重试成功后它继续增长，看不出好坏。
+      终态看 yichen_order_event_outbox_dead，停摆看 yichen_order_event_outbox_pending。
+
+  - metric: yichen_order_event_outbox_sent_total
+    reason: >-
+      成功投递累计。中继停摆时它不涨——而这正是 pending 规则在抓的东西，
+      再按 rate 设一条只会和 pending 同时响，增加的是噪音不是信息。
+
+  - metric: yichen_payment_query_job_last_pause_seconds
+    reason: >-
+      上一次暂停持续了多久（瞬时值）。当前是否暂停看 yichen_payment_query_job_paused，
+      暂停了多久看 yichen_payment_query_job_pause_seconds，这条只是它们的对照量。
+
+  - metric: yichen_payment_query_job_pause_count
+    reason: >-
+      暂停次数，用来区分"一次长暂停"和"反复暂停再恢复"，是排查时的诊断量。
+      单独给次数设阈值会误报：轮换验证脚本正常跑几轮就会涨。
+
+  - metric: yichen_payment_query_job_skipped_rounds
+    reason: >-
+      暂停期间跳过的轮数。暂停本身已有两条规则（10 分钟 warning / 1 小时 critical），
+      跳过轮数是它的派生量，再报一次等于同一件事喊三遍。

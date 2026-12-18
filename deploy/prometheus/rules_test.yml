@@ -470,3 +470,44 @@ tests:
       - eval_time: 45m
         alertname: YichenStockReleaseBacklog
         exp_alerts: []
+
+  # ---------- 25. 5xx 集中在某一个接口：要说出是哪个 uri ----------
+  # 总量规则说的是"这个服务在冒 5xx"，这里要的是"哪个接口"。同一服务里 /orders 一直 200，
+  # 只有 /orders/{orderNo} 每秒 1 个 500——分不清接口就等于没有告警。
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="yichen-services",application="order-service",uri="/orders/{orderNo}",status="500"}'
+        values: '0+60x20'
+      - series: 'http_server_requests_seconds_count{job="yichen-services",application="order-service",uri="/orders",status="200"}'
+        values: '0+600x20'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: YichenHttp5xxByUri
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: order-service
+              uri: /orders/{orderNo}
+            exp_annotations:
+              summary: "order-service 的 /orders/{orderNo} 持续报 5xx"
+              description: "近 5 分钟该接口每秒 1 个 5xx（约 1 QPS）。uri 是路由模板，直接对应 Controller；uri=UNKNOWN 说明请求没进到 handler。"
+
+  # ---------- 26. 零星 5xx 不按接口报（反误报）；UNKNOWN 也要被指出来 ----------
+  - interval: 1m
+    input_series:
+      - series: 'http_server_requests_seconds_count{job="yichen-services",application="payment-service",uri="/payments/{paymentNo}/mock-pay",status="503"}'
+        values: '0+6x25'
+      - series: 'http_server_requests_seconds_count{job="yichen-services",application="auth-service",uri="UNKNOWN",status="500"}'
+        values: '0+90x25'
+    alert_rule_test:
+      # 每分钟 6 个 = 0.1/秒，不到 0.2，不报
+      - eval_time: 20m
+        alertname: YichenHttp5xxByUri
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: auth-service
+              uri: UNKNOWN
+            exp_annotations:
+              summary: "auth-service 的 UNKNOWN 持续报 5xx"
+              description: "近 5 分钟该接口每秒 1.5 个 5xx（约 1.5 QPS）。uri 是路由模板，直接对应 Controller；uri=UNKNOWN 说明请求没进到 handler。"
