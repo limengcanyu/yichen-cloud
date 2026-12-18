@@ -203,9 +203,9 @@
       },
       "targets": [
         {
-          "expr": "sum(rate(http_server_requests_seconds_count{job=\"yichen-services\", status=\"429\"}[1m]))",
+          "expr": "sum by (route) (rate(yichen_gateway_rate_limited_total{job=\"yichen-services\"}[1m]))",
           "refId": "A",
-          "legendFormat": ""
+          "legendFormat": "{{route}}"
         }
       ],
       "fieldConfig": {

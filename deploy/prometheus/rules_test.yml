@@ -53,22 +53,25 @@ tests:
               summary: "order-service 5xx 比例超过 5%"
               description: "近 5 分钟 5xx 占比 10%，检查下游依赖与异常日志。"
 
-  # ---------- 3. 429 持续出现 ----------
+  # ---------- 3. 429 持续出现（按路由） ----------
   - interval: 1m
     input_series:
-      # 每分钟 120 个 429 = 每秒 2 个，超过 0.5 的阈值
-      - series: 'http_server_requests_seconds_count{job="yichen-services",status="429",application="gateway"}'
+      # 每分钟 120 个 429 = 每秒 2 个，超过 0.5 的阈值；标签来自网关自己的 counter
+      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",route="yichen-auth"}'
         values: '0+120x20'
+      # 另一条路由只被限了 6 个/分钟 = 0.1/秒，不该报
+      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",route="yichen-order-service"}'
+        values: '0+6x20'
     alert_rule_test:
       - eval_time: 10m
         alertname: YichenRateLimited
         exp_alerts:
           - exp_labels:
               severity: warning
-              application: gateway
+              route: yichen-auth
             exp_annotations:
-              summary: "gateway 持续触发限流"
-              description: "近 5 分钟平均每秒超过 0.5 个 429，确认是攻击还是规则过紧（GatewayRateLimitConfiguration）。"
+              summary: "网关路由 yichen-auth 持续触发限流"
+              description: "近 5 分钟 yichen-auth 平均每秒超过 0.5 个 429；先确认是刷接口还是阈值偏紧（GatewayRateLimitConfiguration）。"
 
   # ---------- 4. 堆内存超过 85% ----------
   - interval: 1m
@@ -98,7 +101,7 @@ tests:
         values: '0x40'
       - series: 'http_server_requests_seconds_count{job="yichen-services",status="200",application="order-service"}'
         values: '0+100x40'
-      - series: 'http_server_requests_seconds_count{job="yichen-services",status="429",application="order-service"}'
+      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",route="yichen-order-service"}'
         values: '0x40'
       - series: 'jvm_memory_used_bytes{job="yichen-services",area="heap",application="order-service"}'
         values: '100x40'

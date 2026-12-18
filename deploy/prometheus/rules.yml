@@ -28,14 +28,17 @@ groups:
           description: "近 5 分钟 5xx 占比 {{ $value | humanizePercentage }}，检查下游依赖与异常日志。"
 
       # 网关 429 持续出现：要么被刷，要么 QPS 规则配得偏紧
+      # 不用 http_server_requests_seconds_count{status="429"}：它的 uri 是 UNKNOWN（429 在路由模板落地前
+      # 就由 Sentinel 的 fallback 写回），告警说不出被限的是哪条路由。这条 counter 由网关的
+      # CountingBlockRequestHandler 自报家门，route 就是 routeId，见 docs/design/gateway-429-identity.md
       - alert: YichenRateLimited
-        expr: sum by (application) (rate(http_server_requests_seconds_count{job="yichen-services", status="429"}[5m])) > 0.5
+        expr: sum by (route) (rate(yichen_gateway_rate_limited_total{job="yichen-services"}[5m])) > 0.5
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "{{ $labels.application }} 持续触发限流"
-          description: "近 5 分钟平均每秒超过 0.5 个 429，确认是攻击还是规则过紧（GatewayRateLimitConfiguration）。"
+          summary: "网关路由 {{ $labels.route }} 持续触发限流"
+          description: "近 5 分钟 {{ $labels.route }} 平均每秒超过 0.5 个 429；先确认是刷接口还是阈值偏紧（GatewayRateLimitConfiguration）。"
 
       - alert: YichenJvmHeapHigh
         expr: |
