@@ -56,6 +56,7 @@ FIRE_TIMEOUT = 480
 RESOLVE_TIMEOUT = 240
 
 results = []
+own_sink = []  # 本次起的接收端 pid，退出时清掉，别给后面的步骤留一个占着 9099 的孤儿
 
 
 def ok(name, detail=""):
@@ -179,13 +180,20 @@ def ensure_sink():
         os.kill(int(reply["pid"]), 9)
         time.sleep(1)
     open(SINK_OUT, "w", encoding="utf-8").close()
-    subprocess.Popen(
+    proc = subprocess.Popen(
         [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert-sink.py"),
          "--port", str(SINK_PORT), "--out", SINK_OUT],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # 端口被别人占着时，新进程会 EADDRINUSE 直接退出，而旧实例照样回 200——
+    # 只看"有人应答"会拿旧实例的成功当自己的（第九十三轮 CI 就是这么假红的）。
+    # 判据是应答的 pid 必须等于刚起的子进程。
     for _ in range(20):
-        if sink_reply():
+        reply = sink_reply()
+        if reply and reply.get("pid") == proc.pid:
+            own_sink.append(proc.pid)
             return True
+        if proc.poll() is not None:
+            return False
         time.sleep(0.5)
     return False
 
@@ -374,6 +382,11 @@ def main():
 
 
 def finish():
+    for pid in own_sink:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
     print()
     failed = [r for r in results if not r[0]]
     print("结果: {}/{} 通过".format(len(results) - len(failed), len(results)))

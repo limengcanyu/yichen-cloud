@@ -136,23 +136,54 @@ def wait_sink(status, timeout):
     return False, round(time.time() - started, 1)
 
 
+def sink_pid():
+    """9099 上现在应答的是哪个 pid；没人应答返回 None。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:{}/".format(SINK_PORT), timeout=2) as resp:
+            return json.loads(resp.read().decode("utf-8")).get("pid")
+    except Exception:  # noqa: BLE001  拒连/超时/解析失败都算"没有"
+        return None
+
+
+def occupant_is_sink(pid):
+    """占用 9099 的是不是我们的接收端——不是就别动（可能是别人的进程）。"""
+    code, text = sh("ps", "-p", str(pid), "-o", "command=", timeout=10)
+    return code == 0 and "alert-sink.py" in text
+
+
 def start_sink():
+    """起一个自己的接收端，且必须确认应答的就是这个进程。
+
+    第九十三轮 CI 假红的根因：上一步（5xx 按接口报警）留下了接收端占着 9099，
+    这里新起的进程 EADDRINUSE 直接退出，`urlopen` 却拿旧实例的 200 当成功——
+    落盘文件一直是空的，B 断言"接收端没收到"就红了，看起来像告警链路断了。
+    """
     global sink_proc, out_path
     out_path = os.path.join(tempfile.gettempdir(), "yichen-alert-delivery.jsonl")
-    open(out_path, "w", encoding="utf-8").close()
-    sink_proc = subprocess.Popen(
-        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert-sink.py"),
-         "--out", out_path, "--port", str(SINK_PORT)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    for _ in range(20):
-        try:
-            urllib.request.urlopen("http://127.0.0.1:{}/".format(SINK_PORT), timeout=2)
-            return True
-        except urllib.error.URLError:
+    for attempt in range(2):
+        open(out_path, "w", encoding="utf-8").close()
+        sink_proc = subprocess.Popen(
+            [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert-sink.py"),
+             "--out", out_path, "--port", str(SINK_PORT)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        for _ in range(20):
             time.sleep(0.5)
-        except urllib.error.HTTPError:
-            return True
+            if sink_proc.poll() is not None:
+                break
+            if sink_pid() == sink_proc.pid:
+                return True
+        if sink_proc.poll() is None:
+            sink_proc.kill()
+        occupant = sink_pid()
+        if attempt == 0 and occupant and occupant_is_sink(occupant):
+            info("9099 被上一次运行的接收端占着（pid {}），接管后重起".format(occupant))
+            os.kill(int(occupant), 9)
+            time.sleep(1)
+            continue
+        if occupant:
+            info("9099 被 pid {} 占着，不是 alert-sink.py，不动它".format(occupant))
+        return False
     return False
 
 
