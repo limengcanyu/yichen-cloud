@@ -3,6 +3,98 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-18（第八十九轮）：429 有状态码，但没有身份
+
+上一轮拆分 job 时留下一条待查线索：`http_server_requests_seconds_count{status="429"}` 里
+`uri` 是 `UNKNOWN`。这一轮先确认它不是"没数据"，而是"没身份"：
+
+```
+http_server_requests_seconds_count{application="yichen-gateway", status="429",
+  error="ParamFlowException", uri="UNKNOWN", job="yichen-services"}
+```
+
+50 条 auth、20 条 order，序列确实在。但 `YichenRateLimited` 的描述写着"确认是攻击还是规则过紧
+（GatewayRateLimitConfiguration）"——值班的人看到告警，既不知道是哪条路由，也没法判断该封 IP
+还是该调阈值。这两件事的处理方向相反。
+
+成因不复杂：429 不是业务返回的，是 Sentinel 的 SCG fallback 在路由模板落地**之前**写回的，
+Boot 的 HTTP 观测那一刻确实不知道路径模板。所以修法不是改指标，是**让 fallback 自己报身份**。
+
+### 改了哪些文件
+
+- `yichen-platform/yichen-gateway/.../ratelimit/GatewayRateLimitMetrics.java`（新增）
+  counter `yichen_gateway_rate_limited_total{route=...}`；`route` 取
+  `ParamFlowException.getResourceName()`（路由模式下就是 routeId），回落到规则 resource，
+  再取不到标 `unknown`——不静默丢样本。
+- `.../ratelimit/CountingBlockRequestHandler.java`（新增）
+  实现 Sentinel 的 `BlockRequestHandler`，先记账再按 `FallbackProperties` 渲染 429
+  （状态码 / body / content-type 全部读配置，与内置版本一致）；记指标抛异常也不影响 429。
+- `.../config/GatewayRateLimitConfiguration.java`
+  `@Bean BlockRequestHandler` + `SmartInitializingSingleton` 最后接管一次；
+  `yichen.gateway.rate-limit.identity-enabled=false` 可退回内置处理器（负向验证用）。
+- `yichen-platform/yichen-gateway/src/test/.../GatewayRateLimitMetricsTest.java`（新增 7 例）
+- `deploy/prometheus/rules.yml`：`YichenRateLimited` 改成
+  `sum by (route) (rate(yichen_gateway_rate_limited_total[5m])) > 0.5`，summary 带 route。
+- `deploy/prometheus/rules_test.yml`：429 正例换成两条路由（auth 2/秒要报，order 0.1/秒不报），
+  反例同步换序列。
+- `deploy/grafana/dashboards/yichen-overview.json`：429 面板改成 `sum by (route)`，
+  legend `{{route}}`。
+- `scripts/verify-ratelimit.py`：新增第 5 项"429 的路由身份"（counter 存在、两条路由都有记账、
+  没有 `route="unknown"`），新增 `warm_up()`，order 压测 100→200 并发。
+- `docs/design/gateway-429-identity.md`（新增）
+
+### 只声明 bean 是没用的
+
+`SentinelSCGAutoConfiguration` 的 `ObjectProvider<BlockRequestHandler>` 看起来就是官方留的口子，
+但它先收编、紧接着 `initFallback()` 又覆盖：
+
+```java
+init()        → blockRequestHandlerOptional.ifPresent(GatewayCallbackManager::setBlockHandler)
+              → initFallback()   // mode=response 且 response-body 非空时再 setBlockHandler 一次
+```
+
+本项目 `application.yml` 里正好配了 `fallback.mode=response`，所以 bean 会被静默盖掉——限流照常、
+429 照常，只是身份又没了。改用 `SmartInitializingSingleton` 在所有单例初始化完之后再接管一次。
+
+这个坑也是负向验证的靶子：把 `identity-enabled` 置 false，限流 27 + 79 个 429 全都正常返回、
+响应体逐字节一致，**只有**身份那一项红：
+
+```
+✗ yichen_gateway_rate_limited_total 一条都没有：限流兜底处理器没接管，
+  429 又成了没有身份的 UNKNOWN
+```
+
+### 单测抓到的两件事
+
+- `FlowException.getRule()` 在 rule 为空时**自己** NPE（`rule.as(FlowRule.class)`），
+  `if (x.getRule() != null)` 挡不住，调用那一刻就炸。改成 try 兜住。
+- `MockServerWebExchange` 只 subscribe 不 `writeTo` 拿不到状态码：Sentinel 是
+  `response.writeTo(exchange, context)` 才落盘的，测试必须同样走 writeTo。
+
+### 顺手修掉脚本自己的边界抖动
+
+`verify-ratelimit.py` 的 order 压测一直是 100 并发 / 50 QPS。100 个请求在本机要跑 1.4~2.2 秒，
+跨 2 秒就等于"每秒 50 个以下"——全放行。网关刚重启时连跑两次都是 `{200: 100}`，
+脚本报"限流没生效"，其实只是没热。改成热身一轮 + 200 并发，冷启动复测：
+
+```
+[order 路由（阈值 50 QPS）] 并发=200 状态分布={200: 100, 429: 100}
+  route=yichen-order-service 已记账 115 次
+```
+
+### 实跑数据
+
+| 项 | 结果 |
+| --- | --- |
+| `verify-ratelimit.py` | 全部通过；auth 31 个 429（401 9）、order 100/100 |
+| counter 实样本 | `yichen_gateway_rate_limited_total{route="yichen-auth"} 31`、`{route="yichen-order-service"} 120` |
+| 负向（identity-enabled=false） | 限流正常（27 + 79 个 429），身份项红，信息明确 |
+| promtool | 20 组 SUCCESS |
+| `verify-grafana.py` | 11/11；429 面板显示 `route` 维度的 0.62/s |
+| 单测 | 293 → 300（网关新增 7 例） |
+
+---
+
 ## 2026-12-17（第八十八轮）：31.8 分钟没有瓶颈可优化，只能并行
 
 上一轮把超时从 35 抬到 40，同时在 workflow 里写了一句"这是安全网不是目标，下一轮该砍步骤"。

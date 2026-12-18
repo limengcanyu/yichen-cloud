@@ -3635,3 +3635,72 @@ D 对账水位已推进 — Redis 里 yichen:inventory:reconcile:cursor=None：�
 
 教训可以带走：**造数的 id 必须相对水位数，不能相对"看起来够大"数**；
 **断言必须指向自己造的那条数据**，否则它随时可以绿在别人的数据上。
+
+## 429 有状态码，但没有身份
+
+`http_server_requests_seconds_count{status="429", uri="UNKNOWN"}` 这条序列看着"数据齐全"，
+其实 `uri` 是 `UNKNOWN`——429 由 Sentinel 的 SCG fallback 在路由模板落地前写回，
+观测拿不到路径模板。于是告警只能喊"网关在被限流"，说不出是撞库还是阈值太紧。
+
+修法是让 fallback 自己报身份（`CountingBlockRequestHandler` + `yichen_gateway_rate_limited_total{route}`），
+本节只记测试侧的三件事。
+
+### 只声明 bean 是假修
+
+`SentinelSCGAutoConfiguration` 用 `ObjectProvider<BlockRequestHandler>` 取兜底处理器，
+看起来"声明 bean 就行"。但它的 `init()` 是两步：
+
+```java
+blockRequestHandlerOptional.ifPresent(GatewayCallbackManager::setBlockHandler);  // 收编你的
+initFallback();   // mode=response 且 response-body 非空 → 再 setBlockHandler 一次，覆盖掉
+```
+
+所以 bean 被静默覆盖后，**限流照样工作、429 照样返回、响应体逐字节一致**，
+唯一的变化是那条 counter 不再出现。这种退化只有断言"counter 存在且带 route"才抓得住——
+`verify-ratelimit.py` 第 5 项就是干这个的：
+
+```
+✗ yichen_gateway_rate_limited_total 一条都没有：限流兜底处理器没接管，
+  429 又成了没有身份的 UNKNOWN
+```
+
+负向验证用的开关是 `yichen.gateway.rate-limit.identity-enabled=false`（走 `JAVA_OPTS` 传）。
+实测关掉后：auth 27 个 429、order 79 个 429，响应体全部正确，只有身份项红——
+这就是"限流没坏、身份坏了"的准确症状。
+
+### 一个 getter 会抛 NPE
+
+`BlockException.getRule()` 文档上返回可空，Sentinel 1.8.9 的 `FlowException.getRule()` 里是
+`rule.as(FlowRule.class)`，rule 为 null 直接抛。于是下面这种写法挡不住：
+
+```java
+if (x instanceof BlockException b && b.getRule() != null) { ... }   // 调用的那一刻就炸了
+```
+
+只能 try 起来兜住再回落 `unknown`。这条是单测抓到的，不是读代码看出来的——
+写测试时顺手加了个 `new FlowException("default", (FlowRule) null)`，立刻红。
+
+### 响应要 writeTo 才算真的写出去
+
+`MockServerWebExchange` 上 `handler.handleRequest(...).block()` 只拿到 `ServerResponse`，
+状态码仍然是 null——Sentinel 自己是 `response.writeTo(exchange, context)` 才落盘的。测试要同样：
+
+```java
+handler.handleRequest(exchange, ex)
+       .flatMap(r -> r.writeTo(exchange, CONTEXT))   // CONTEXT 带 ServerCodecConfigurer 的 writers
+       .block();
+```
+
+否则会误判成"处理器没写状态码"，去改一个本来正确的实现。
+
+### 脚本自己也会卡在阈值边界上
+
+order 路由压测原来是 100 并发 / 50 QPS。100 个请求在本机跑 1.4~2.2 秒，
+跨两秒就等于"每秒 50 个以下"，全放行。网关刚重启时连跑两次都是 `{200: 100}`，
+脚本报"限流没生效"——其实只是没热，跟限流规则无关。
+
+两处改动：开打前先跑一轮**不计分**的热身 burst（把连接建立和 JIT 的钱先付掉），
+压测量提到 200（即使摊到 3 秒，每秒也有 66 个过阈值），断言放宽到
+`min_limited=30 / max_passed=170`。冷启动复测稳定在 `{200: 100, 429: 100}`。
+
+判据可以带走：**压测的请求量要明显大于"阈值 × 预期耗时"**，否则测的是网速不是限流。
