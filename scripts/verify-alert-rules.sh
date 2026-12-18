@@ -67,8 +67,12 @@ fi
 docker cp "$ROOT/deploy/prometheus/rules.yml" "$PROM_CONTAINER:/tmp/rules.yml" >/dev/null
 docker cp "$ROOT/deploy/prometheus/rules_test.yml" "$PROM_CONTAINER:/tmp/rules_test.yml" >/dev/null
 # 容器内进程是 nobody，docker cp 过去的文件默认 root:root 600，要 -u 0 才读得了
+# 数字要现数：这句话从"5 条规则"一直留到规则涨到 18 条都没人改，说的和做的不再是一回事
+RULE_COUNT=$(grep -c '^      - alert:' "$ROOT/deploy/prometheus/rules.yml")
+# 用例组按 alert_rule_test 块数：注释里的编号历史上有跳号（1,2,3,4,8…），按编号数会数错
+CASE_COUNT=$(grep -c '^    alert_rule_test:' "$ROOT/deploy/prometheus/rules_test.yml")
 if docker exec -u 0 "$PROM_CONTAINER" /bin/promtool test rules /tmp/rules_test.yml >/tmp/yichen-promtool.log 2>&1; then
-  ok "5 条规则按预期触发/不触发（含反向断言：正常时不报警）"
+  ok "$RULE_COUNT 条规则、$CASE_COUNT 组用例按预期触发/不触发（含反向断言：正常时不报警）"
 else
   bad "promtool 测试失败：$(head -c 300 /tmp/yichen-promtool.log | tr '\n' ' ')"
   sed 's/^/    /' /tmp/yichen-promtool.log | head -30

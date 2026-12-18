@@ -205,3 +205,35 @@ groups:
         annotations:
           summary: "{{ $labels.application }} 退款查单有单笔异常"
           description: "近 15 分钟有 {{ $value }} 笔退款查单抛异常被跳过（单笔隔离不会拖垮整批），渠道查单接口可能不稳。"
+
+  # 定时任务"停摆"和"没事可做"在指标上长得一模一样：runs 不涨、积压不涨，什么都不会报警。
+  # 这一组专门看"该动的东西有没有在动"，补的是第七十九轮那个坑——inventory 少写一个
+  # @EnableScheduling，对账 56 分钟一次没执行，日志安安静静，没有任何东西发现。
+  - name: yichen-scheduler-liveness
+    rules:
+      # runs_total 每轮无条件自增（含空轮），所以"30 分钟不涨"只可能是任务没在跑：
+      # @EnableScheduling 漏了、线程池被占满、或者任务每轮都抛异常。
+      # 对账是孤儿扣减唯一的自动修复路径，它停了库存会悄悄漂移，别的告警一条都发现不了。
+      # 30 分钟窗口对默认 600s 一轮留了 3 个采样点；如果环境里把 interval 调到 15 分钟以上，
+      # 这个窗口要同步放大，否则会误报。
+      - alert: YichenReconcileStalled
+        expr: |
+          sum by (application) (increase(yichen_inventory_reconcile_runs_total{job="yichen-services"}[30m])) == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 的库存对账 30 分钟一轮都没跑"
+          description: "runs_total 在 30 分钟内没有增长：任务没起（@EnableScheduling）、调度池被占满，或者每轮都抛异常。对账停下来时孤儿扣减没人回补，库存会悄悄漂移。对照：GET /internal/inventory/logs/{orderNo}。"
+
+      # stuck 只统计"重试到顶"的单；重试任务自己停了的时候 attempts 根本不涨，stuck 永远是 0，
+      # 而 pending 会一直堆着——这正是"最该生效的场景恰好是瞎的"（第八十七轮 outbox 同样的坑）。
+      # 正常回补是秒级完成，15 分钟不归零就不是抖动。
+      - alert: YichenStockReleaseBacklog
+        expr: max by (application) (yichen_order_stock_release_pending) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.application }} 有 {{ $value }} 笔取消订单一直没回补库存"
+          description: "pending 连续 15 分钟不为 0：库存回补重试任务停了，或者库存服务一直拒绝。stuck 规则看不到这种情况——重试不出手，attempts 也不会涨。人工入口：GET /internal/orders/stock-release/stuck?maxAttempts=5、POST /internal/orders/stock-release/retry"

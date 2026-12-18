@@ -466,6 +466,12 @@ jobs:
         timeout-minutes: 6
         run: python3 scripts/verify-reconcile-schedule.py
 
+      # promtool 证明算得对，证明不了指标在不在（第八十六轮：指标名写错照样全绿）。
+      # 排在上面那步之后：那时对账计数器一定已经涨过，B 项才有正侧可验。
+      # 顺带守窗口与节拍（30m 至少容 3 轮）——CI 把间隔压到 120s，容得下 15 轮。
+      - name: 调度停摆告警（规则已加载 / 计数器在涨 / 窗口与节拍匹配）
+        run: python3 scripts/verify-scheduler-alerts.py
+
       # 有容器悄悄退出、被 OOM 杀、被反复重启，这一整套验证都在"看起来没问题"。
       # 本地就有一个实例：zipkin 退出五小时，没有任何脚本因此变红。
       - name: 容器体检（有没有谁悄悄死了 / OOM / 自动重启）

@@ -399,3 +399,74 @@ tests:
       - eval_time: 31m
         alertname: YichenRefundInflightStuck
         exp_alerts: []
+
+  # ---------- 21. 库存对账停摆：runs 30 分钟不涨 ----------
+  # 抓取粒度用 5 分钟（真实是 15 秒），因为对账节拍是 600 秒一轮：采样点比轮次密就够了。
+  # 前 15 分钟跑了 2 轮，之后计数器一动不动。
+  - interval: 5m
+    input_series:
+      - series: 'yichen_inventory_reconcile_runs_total{job="yichen-services",application="inventory-service"}'
+        values: '0 0 1 1 2 2 2 2 2 2 2 2 2 2 2 2'
+    alert_rule_test:
+      # 40 分钟：窗口里还有第 2 轮的增长（15m 那个点），不报
+      - eval_time: 40m
+        alertname: YichenReconcileStalled
+        exp_alerts: []
+      # 50 分钟：窗口 (20m,50m] 已经全是 2、increase 归零，但 for: 15m 才刚 pending
+      - eval_time: 50m
+        alertname: YichenReconcileStalled
+        exp_alerts: []
+      - eval_time: 66m
+        alertname: YichenReconcileStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: inventory-service
+            exp_annotations:
+              summary: "inventory-service 的库存对账 30 分钟一轮都没跑"
+              description: "runs_total 在 30 分钟内没有增长：任务没起（@EnableScheduling）、调度池被占满，或者每轮都抛异常。对账停下来时孤儿扣减没人回补，库存会悄悄漂移。对照：GET /internal/inventory/logs/{orderNo}。"
+
+  # ---------- 22. 库存对账在跑（每 10 分钟一轮）：不报 ----------
+  - interval: 5m
+    input_series:
+      - series: 'yichen_inventory_reconcile_runs_total{job="yichen-services",application="inventory-service"}'
+        values: '0+1x16'
+    alert_rule_test:
+      - eval_time: 70m
+        alertname: YichenReconcileStalled
+        exp_alerts: []
+
+  # ---------- 23. 取消订单的库存一直没回补 ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_order_stock_release_pending{job="yichen-services",application="order-service"}'
+        values: '0 0 2x40'
+      - series: 'yichen_order_stock_release_stuck{job="yichen-services",application="order-service"}'
+        values: '0x42'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YichenStockReleaseBacklog
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: YichenStockReleaseBacklog
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: order-service
+            exp_annotations:
+              summary: "order-service 有 2 笔取消订单一直没回补库存"
+              description: "pending 连续 15 分钟不为 0：库存回补重试任务停了，或者库存服务一直拒绝。stuck 规则看不到这种情况——重试不出手，attempts 也不会涨。人工入口：GET /internal/orders/stock-release/stuck?maxAttempts=5、POST /internal/orders/stock-release/retry"
+      # stuck 为 0 恰恰是重点：重试没在跑时它不会涨，别指望它救场
+      - eval_time: 30m
+        alertname: YichenStockReleaseStuck
+        exp_alerts: []
+
+  # ---------- 24. 正常取消：pending 秒级归零，不报 ----------
+  - interval: 1m
+    input_series:
+      - series: 'yichen_order_stock_release_pending{job="yichen-services",application="order-service"}'
+        values: '1 0x50'
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: YichenStockReleaseBacklog
+        exp_alerts: []
