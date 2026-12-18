@@ -5,14 +5,18 @@
 真实环境里 `uri` 标签是不是路由模板、`application` 是不是服务名、`for` 到期之后标签还对不对，
 一件都没验过。这个脚本用现成的 503 通路（下单响应预算调到 1ms）把它点起来：
 
-A 基线：`/orders` 的 503 计数（可能是 0，取不到也算 0）；
+A 准备：在 9099 起一个干净的接收端（旧的直接接管，避免孤儿写错文件），并记下 `/orders` 的 503 基线；
 B 把预算改成 1ms，按每分钟 15~20 个的节奏打单，直到触发或超时；结束时一定恢复 Nacos；
 C 指标带着接口身份：order-service 上出现 `uri="/orders"` 的 503 计数，
   而同一次故障在网关侧记成 `uri="UNKNOWN"`——这正是规则要把 UNKNOWN 排除掉的原因；
 D 规则在 Prometheus 进程里加载且健康；
 E 告警真的 firing，且 labels 是 `application=yichen-order-service` + `uri=/orders`，
   不是 UNKNOWN、不是空；
-F 预算恢复、5xx 停下后，告警在两分钟窗口滚过之后自己解除（不需要人点）。
+F 预算恢复、5xx 停下后，告警在两分钟窗口滚过之后自己解除（不需要人点）；
+G 接收端真的收到了这条告警（Alertmanager 的 group_wait / 路由都通）；
+H 载荷里的文案已经渲染：`summary` 是「order-service 的 /orders 持续报 5xx」，
+  `description` 里没有残留的 `{{ $value }}`——promtool 和 /api/v1/rules 都看不到这一层；
+I 恢复后收到 `status=resolved` 的推送：转发器靠它把卡片关掉，没有这条，群里永远挂着红色。
 
 节奏说明：`rate[2m] > 0.2` 至少要有 24 个失败落在两分钟里，`for: 1m` 再等一分钟，
 所以脚本是"慢速持续打"而不是"瞬间打 100 个"——后者的 rate 会被窗口摊薄，永远到不了 firing。
@@ -25,7 +29,9 @@ F 预算恢复、5xx 停下后，告警在两分钟窗口滚过之后自己解�
 """
 
 import json
+import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -43,6 +49,8 @@ ALERT = "YichenHttp5xxByUri"
 APP = "yichen-order-service"
 URI = "/orders"
 RATE_THRESHOLD = 0.2
+SINK_PORT = int(os.environ.get("SINK_PORT", "9099"))
+SINK_OUT = os.environ.get("SINK_OUT", "/tmp/yichen-alerts.jsonl")
 SEND_INTERVAL = 2.5  # 秒/个 → 24 个/分钟，稳稳高于 0.2/秒
 FIRE_TIMEOUT = 480
 RESOLVE_TIMEOUT = 240
@@ -151,6 +159,63 @@ def alert_state():
     return None, []
 
 
+def sink_reply():
+    """9099 上接收端的自述（pid / out）；没有接收端就返回 None。"""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:{}/".format(SINK_PORT), timeout=2) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001  连接被拒/超时都算"没有"
+        return None
+
+
+def ensure_sink():
+    """保证 9099 上是本脚本的接收端，并把落盘文件清空。
+
+    不图省事复用旧实例：旧实例可能写别的文件，断言会看错地方；
+    而且它不会在本次退出时被清掉（第九十轮的孤儿就是这么来的）。
+    """
+    reply = sink_reply()
+    if reply and reply.get("pid"):
+        os.kill(int(reply["pid"]), 9)
+        time.sleep(1)
+    open(SINK_OUT, "w", encoding="utf-8").close()
+    subprocess.Popen(
+        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert-sink.py"),
+         "--port", str(SINK_PORT), "--out", SINK_OUT],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for _ in range(20):
+        if sink_reply():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def load_records():
+    """读落盘的全部推送记录（Alertmanager 一次 POST 一条记录，alerts 数组可能有多条告警）。"""
+    records = []
+    try:
+        with open(SINK_OUT, encoding="utf-8") as fp:
+            for line in fp:
+                line = line.strip()
+                if line:
+                    records.append(json.loads(line))
+    except FileNotFoundError:
+        pass
+    return records
+
+
+def find_pushed(records, status):
+    """在推送记录里找本规则的这条告警，返回 (alert, 所在记录的条数) 或 (None, 0)。"""
+    for record in records:
+        alerts = record.get("payload", {}).get("alerts", [])
+        for alert in alerts:
+            labels = alert.get("labels", {})
+            if (labels.get("alertname") == ALERT and labels.get("application") == APP
+                    and labels.get("uri") == URI and alert.get("status") == status):
+                return alert, len(alerts)
+    return None, 0
+
+
 def order(token, key):
     st, body = http("POST", GATEWAY + "/api/orders",
                     {"items": [{"productId": 1002, "quantity": 1}]}, token=token,
@@ -164,10 +229,14 @@ def main():
         bad("登录", "10 次仍未拿到 token")
         return finish()
 
-    # A 基线
+    # A 准备：接收端 + 基线
+    if not ensure_sink():
+        bad("A 准备", "接收端 {} 端口起不来".format(SINK_PORT))
+        return finish()
     before = counter(APP, URI, "503")
     gw_before = counter("yichen-gateway", "UNKNOWN", "503")
-    ok("A 基线", "/orders 503 计数={:.0f}，网关 UNKNOWN 503 计数={:.0f}".format(before, gw_before))
+    ok("A 准备", "接收端就绪（:{} → {}）；/orders 503 计数={:.0f}，网关 UNKNOWN 503 计数={:.0f}"
+       .format(SINK_PORT, SINK_OUT, before, gw_before))
 
     original = read_config()
     tight = with_tight_budget(original or DEFAULT_CONFIG)
@@ -252,6 +321,54 @@ def main():
         time.sleep(10)
     else:
         bad("F 5xx 停后告警自愈", state_detail)
+
+    # G~I 载荷：promtool 和 /api/v1/rules 都看不到"推出去长什么样"
+    deadline = time.time() + 90
+    pushed, batch = None, 0
+    while time.time() < deadline:
+        pushed, batch = find_pushed(load_records(), "firing")
+        if pushed:
+            break
+        time.sleep(3)
+    if pushed:
+        ok("G 接收端收到了 firing 载荷", "同一次 POST 里有 {} 条告警（group_by: alertname+instance）".format(batch))
+    else:
+        bad("G 接收端收到了 firing 载荷", "90 秒内没等到 {} 的推送".format(ALERT))
+
+    if pushed:
+        ann = pushed.get("annotations", {})
+        labels = pushed.get("labels", {})
+        summary = ann.get("summary", "")
+        desc = ann.get("description", "")
+        problems = []
+        if summary != "{} 的 {} 持续报 5xx".format(APP, URI):
+            problems.append("summary 渲染成了 {!r}".format(summary))
+        if "{{" in desc or "$value" in desc:
+            problems.append("description 里还有模板占位符：{!r}".format(desc[:60]))
+        if "个 5xx" not in desc:
+            problems.append("description 没带上数值：{!r}".format(desc[:60]))
+        for key, want in (("severity", "warning"), ("application", APP), ("uri", URI)):
+            if labels.get(key) != want:
+                problems.append("label {}={!r}".format(key, labels.get(key)))
+        if problems:
+            bad("H 文案与标签都已渲染", "；".join(problems))
+        else:
+            ok("H 文案与标签都已渲染", "summary={!r}，description 无占位符".format(summary))
+    else:
+        bad("H 文案与标签都已渲染", "G 没通过，跳过")
+
+    # I 解除通知：send_resolved=true，转发器靠它关掉卡片
+    deadline = time.time() + 120
+    resolved, batch = None, 0
+    while time.time() < deadline:
+        resolved, batch = find_pushed(load_records(), "resolved")
+        if resolved:
+            break
+        time.sleep(3)
+    if resolved:
+        ok("I 解除通知也到了接收端", "status=resolved，endsAt={}".format(resolved.get("endsAt", "?")))
+    else:
+        bad("I 解除通知也到了接收端", "120 秒内没等到 resolved（send_resolved 是不是被关了？）")
 
     return finish()
 

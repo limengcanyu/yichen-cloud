@@ -457,9 +457,11 @@ jobs:
       # promtool 只能证明「算得对」。这条规则要的是「说出是哪个接口」，而身份来自 uri 标签——
       # 真实环境里 uri 是不是路由模板、网关侧那条 UNKNOWN 会不会多叫一遍，只有真响一次才知道。
       # 复用上一步的 503 通路（预算 1ms），慢性打单到 pending 1 分钟到期，验标签 + 自愈。
-      - name: 5xx 按接口报警（真响一次：firing 的 labels 是 /orders 不是 UNKNOWN）
-        # 造 503 约 2.5 分钟 + pending 1 分钟 + 窗口滚走 2 分钟，留余量
-        timeout-minutes: 12
+      - name: 5xx 按接口报警（真响一次 → 载荷渲染 → 解除通知）
+        # 造 503 约 2.5 分钟 + pending 1 分钟 + 窗口滚走 2 分钟 + 等推送 90/120 秒，留余量。
+        # 最后两项读的是接收端收到的 JSON：summary 有没有渲染、resolved 到不到位——
+        # promtool 与 /api/v1/rules 都看不到这一层。
+        timeout-minutes: 15
         run: python3 scripts/verify-http5xx-by-uri.py
 
       # 事件不丢：落单与事件同事务写进 outbox，Kafka 停着时事件留在表里、恢复后中继补投。
