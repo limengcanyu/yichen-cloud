@@ -339,7 +339,7 @@ def main():
             break
         time.sleep(3)
     if pushed:
-        ok("G 接收端收到了 firing 载荷", "同一次 POST 里有 {} 条告警（group_by: alertname+instance）".format(batch))
+        ok("G 接收端收到了 firing 载荷", "同一次 POST 里有 {} 条告警（group_by: 规则 + 服务）".format(batch))
     else:
         bad("G 接收端收到了 firing 载荷", "90 秒内没等到 {} 的推送".format(ALERT))
 

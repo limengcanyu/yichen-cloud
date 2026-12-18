@@ -505,6 +505,14 @@ jobs:
         timeout-minutes: 8
         run: python3 scripts/verify-alert-delivery.py
 
+      # 分组键里的 instance 对我们大多数规则是空的：19 条规则里只有 YichenServiceDown 带 instance，
+      # 其余全是 sum by (application)。原来 group_by: [alertname, instance] 等于只按规则名分组，
+      # 两个服务的同类告警被揉进同一页。这里用 AM 的 API 塞探针（不必等 Prometheus 真算出来），
+      # 30 秒内就能断言分页结果；顺手验同服务同规则的两个接口仍然合成一页。
+      - name: 告警分组（一次故障一页 · 两个服务两页）
+        timeout-minutes: 6
+        run: python3 scripts/verify-alert-grouping.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

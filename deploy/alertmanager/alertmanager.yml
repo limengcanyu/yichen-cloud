@@ -5,7 +5,12 @@ global:
 # 换成飞书/钉钉时只改 receivers 里那一段，route 不用动。
 route:
   receiver: local-sink
-  group_by: [alertname, instance]
+  # 分组键 = 一次故障一页：
+  #   alertname   不同规则不揉在一起（5xx 占比 vs 按接口分组是两种信号）
+  #   application 不同服务必须分开——真实规则全是 sum by (application)，没有 instance，
+  #               原来只写 instance 时第二个键恒为空，两个服务的同类告警被揉进同一页
+  #   instance    留给 `up == 0` 的 YichenServiceDown（它有 instance、没有 application）
+  group_by: [alertname, application, instance]
   # 默认 group_wait 30s，本地验证时把这个等待压到 10s
   group_wait: 10s
   group_interval: 30s
