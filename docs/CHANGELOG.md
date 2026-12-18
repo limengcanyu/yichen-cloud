@@ -3,6 +3,77 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-18（第九十轮）：计数器加了三轮，还是没有告警去读它
+
+`InventoryReconcileJob` 里那个计数器的注释写着"计数器就是给这种情况用的"——第七十九轮
+inventory 漏了 `@EnableScheduling`、对账 56 分钟一次没执行、日志安安静静，所以补了
+`yichen_inventory_reconcile_runs_total` 来让这件事可被发现。
+
+三轮过去，它只被 CI 里的 `verify-reconcile-schedule.py` 读过，`rules.yml` 里一条规则都没有引用。
+换句话说，那个坑在真实环境里仍然敞着：CI 每 20 分钟会发现，但没人会每 20 分钟看一次 CI。
+
+顺手把线上 25 个 `yichen_*` 指标和规则做了次反向清点：只有 10 个被规则引用。15 个没人看的里，
+两个是真盲区——`yichen_inventory_reconcile_runs_total`（对账停了库存会漂移）和
+`yichen_order_stock_release_pending`（回补重试停了，`stuck` 永远是 0）。
+
+### 改了哪些文件
+
+- `deploy/prometheus/rules.yml`：新增组 `yichen-scheduler-liveness`
+  - `YichenReconcileStalled`：`sum by (application) (increase(runs_total[30m])) == 0`，`for: 15m`
+  - `YichenStockReleaseBacklog`：`max by (application) (yichen_order_stock_release_pending) > 0`，`for: 15m`
+- `deploy/prometheus/rules_test.yml`：第 21~24 组（停摆要报 / 在跑不报 / 积压要报 / 秒级归零不报），
+  其中第 23 组顺带断言 `YichenStockReleaseStuck` 仍为 0——那正是"重试停摆时终态指标救不了场"
+- `scripts/verify-scheduler-alerts.py`（新增，5 项）
+- `.github/workflows/build.yml`：B 里加一步，排在对账调度脚本之后（那时计数器一定涨过）
+- `scripts/verify-alert-rules.sh`：把写死的"5 条规则"改成现数，用例组也现数
+  （按 `alert_rule_test` 块数；注释编号历史上有跳号，按编号数会数错）
+- `docs/design/scheduler-liveness-alerts.md`（新增）
+
+### 为什么窗口定 30 分钟、`for` 定 15 分钟
+
+对账默认 600 秒一轮，30 分钟 = 3 轮，`for: 15m` 再等 1.5 轮 → 停摆约 45 分钟后报警。
+比"永远不报"好，但不算快；要更快得让 job 暴露 `last_success_timestamp`，而不是把 `increase`
+窗口压到比节拍还窄——那样每两轮之间都会为 0，变成周期性误报。
+
+窗口与节拍不匹配是真实风险：把 `RECONCILE_INTERVAL` 调到 15 分钟以上，30 分钟只容得下 1~2 轮，
+一次正常抖动就误报。所以脚本 C 项直接读容器声明的节拍做除法，不指望人记住。
+
+### 负向验证
+
+| 手法 | 结果 |
+| --- | --- |
+| 规则拷到 /tmp，`runs_total` 改名成 `runs_total_v2` | 只有 E 红："规则引用的指标在线上不存在" |
+| `RECONCILE_INTERVAL=1800s` 重建 inventory | 只有 C 红："30m 窗口只容得下 1.0 轮（节拍 1800s）" |
+
+第二个是拿真实容器验的：改完后容器里 `RECONCILE_INTERVAL=1800s` 确实生效（`docker inspect` 可查），
+恢复默认后 B 仍然是 3.0 轮上下。
+
+### 实跑数据
+
+| 项 | 结果 |
+| --- | --- |
+| promtool | 整份 `rules_test.yml` 一次 SUCCESS（18 条规则 / 22 组用例） |
+| `verify-scheduler-alerts.py` | 全部通过；B = 30 分钟涨 3.03 轮 |
+| Prometheus 线上 | `increase(runs_total[30m]) = 3.02`，`pending = 0`，规则加载后无 pending/firing |
+| 告警状态 | 重建 inventory 期间 `YichenServiceDown` pending，25 秒后自行恢复（预期） |
+
+### 顺手记下两件小事
+
+第一件是脚本自己的计数：`verify-alert-rules.sh` 里那句"5 条规则按预期触发"，从规则只有 5 条时写下，
+一路留到 18 条都没人改——一个用来证明别人没错的脚本，自己的输出是错的。
+
+第二件是把脚本输出接到 `| head` 上：`head` 读够就关管道，脚本收到 SIGPIPE 提前退出，
+它起的接收端 `alert-sink.py` 不会被清理。下一次跑会发现 9099 被占，走"复用已有接收端"分支，
+通过数从 5 变成 4，看着像少了检查，其实是上一次没死干净。
+
+### 顺手记下 promtool 的边界
+
+`increase(x[30m])` 是**左开**区间 `(t-30m, t]`。写用例时按闭区间算，把"不该报"的时刻写成 45m，
+结果 45m 时左端点已被排除、规则从 45m 开始 pending，用例当场红。差一分钟看着像小事，
+但同一类误算正好会把误报窗口估错。
+
+---
+
 ## 2026-12-18（第八十九轮）：429 有状态码，但没有身份
 
 上一轮拆分 job 时留下一条待查线索：`http_server_requests_seconds_count{status="429"}` 里
