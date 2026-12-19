@@ -12,7 +12,7 @@
   "已送达"，它会心安理得地丢掉这条告警。
 
 这个脚本在本地起一个假机器人（:9200）和两个适配器（:9100 正常、:9101 指向死端口），
-八项断言：
+十一项断言：
 
 A 适配器就绪：`GET /` 认得自己配了飞书渠道；
 B 两条告警一起推 → 只发一条消息，**两条都在**，文案无 `{{`/`None`，条数写对；
@@ -22,6 +22,10 @@ E 投递失败：指向没人监听的端口时，适配器回 **502**（Alertma
 F 钉钉分支：markdown 标题/分节/加粗都在，两条告警不丢；
 G 钉钉加签：毫秒时间戳 + sign 可重算（老版本压根没带 sign，配了加签的机器人回 310000）；
 H `--dry-run`：接口回 200 但机器人侧新增 0 条，别嘴上说 dry 手上照发。
+I 缺字段兜底：只有 alertname+status 的告警也要渲染成「实例：-　服务：-」，不抛异常、不打印 None；
+J 截断提示：Alertmanager 配 `max_alerts: 2` 时 5 条只推 2 条、另 3 条记在 `truncatedAlerts`
+  里——文案必须写「另有 3 条超出上限未列出」，否则值班的以为只有 2 条在响；
+K 一条坏条目不拖垮整批：`alerts` 里混进一个字符串，同批另外两条仍要完整渲染、接口仍回 200。
 
 用法：
     python3 scripts/verify-alert-forward.py
@@ -247,6 +251,64 @@ def main():
         else:
             bad("E 投递失败要报 502", "回了 HTTP {}：{}".format(status, body[:80]))
 
+    # I 缺字段兜底：真实规则里 description 是可选的，标签也可能只有 alertname。
+    #    要求是"少一行"而不是"报错"——整个 handler 抛异常会回 500，Alertmanager 会一直重试同一页。
+    bare = {"status": "firing", "labels": {"alertname": "YichenProbeBare"}, "annotations": {},
+            "startsAt": "2026-12-19T09:30:00.000Z"}
+    try:
+        status, body = http("POST", "http://127.0.0.1:{}/alert".format(GOOD_PORT),
+                            {"version": "4", "status": "firing", "alerts": [bare]})
+    except urllib.error.HTTPError as exc:
+        status, body = exc.code, exc.read().decode(errors="replace")
+    except Exception as exc:  # noqa: BLE001  适配器崩了会直接断连
+        status, body = "无响应", repr(exc)
+    _path, text = last_text()
+    problems = []
+    if status != 200:
+        problems.append("适配器回了 HTTP {}".format(status))
+    if not text:
+        problems.append("机器人没收到推送")
+    else:
+        if "YichenProbeBare" not in text:
+            problems.append("告警名没渲染出来")
+        if "实例：-" not in text or "服务：-" not in text:
+            problems.append("缺字段没落到 -：{!r}".format(text[:80]))
+        if "None" in text:
+            problems.append("文案里出现了 None")
+        if "概要：" in text or "详情：" in text:
+            problems.append("没有的注解凭空补了一行")
+    if problems:
+        bad("I 缺字段兜底", "；".join(problems))
+    else:
+        ok("I 缺字段兜底", "只有 alertname 时渲染成「实例：-　服务：-」，注解行直接不出现")
+
+    # K 坏条目不拖垮整批：中间塞一个字符串（模拟上游中间件改坏 alerts 数组）
+    mixed = {"version": "4", "status": "firing", "alerts": [
+        alert("YichenProbeMixedHead", "yichen-order-service", "前一条"),
+        "这不是一条告警",
+        alert("YichenProbeMixedTail", "yichen-order-service", "后一条"),
+    ]}
+    try:
+        status, body = http("POST", "http://127.0.0.1:{}/alert".format(GOOD_PORT), mixed)
+    except urllib.error.HTTPError as exc:
+        status, body = exc.code, exc.read().decode(errors="replace")
+    except Exception as exc:  # noqa: BLE001  适配器没回响应就直接断连，也算"整批被拖死"
+        status, body = "无响应", repr(exc)
+    _path, text = last_text()
+    problems = []
+    if status != 200:
+        problems.append("适配器回了 HTTP {}（整批被一条坏数据拖死）".format(status))
+    if not text:
+        problems.append("机器人没收到推送")
+    else:
+        for must in ("YichenProbeMixedHead", "YichenProbeMixedTail", "无法解析的告警条目"):
+            if must not in text:
+                problems.append("文案里缺 {!r}".format(must))
+    if problems:
+        bad("K 坏条目不拖垮整批", "；".join(problems))
+    else:
+        ok("K 坏条目不拖垮整批", "坏条目占位一行，前后两条照常渲染，接口仍回 200")
+
     # F 钉钉分支：markdown 才有换行与加粗，条目之间用 --- 分隔，两条都得在
     start_bot(DING_BOT_PORT)
     ding = start_forward(DING_PORT, "--dingtalk", "http://127.0.0.1:{}/hook".format(DING_BOT_PORT),
@@ -290,6 +352,32 @@ def main():
             bad("G 钉钉加签", "sign 对不上（期望 {!r} 实际 {!r}）".format(expect[:14], sign[:14]))
         else:
             ok("G 钉钉加签", "timestamp 13 位，sign 与 HmacSHA256(ts\\nsecret) 一致")
+
+    # J 截断提示：Alertmanager 0.28.1 实测（run 见图/CHANGELOG）——
+    #    receivers.webhook_configs.max_alerts: 2 时推 5 条，webhook 里 alerts=2、truncatedAlerts=3。
+    #    只数 alerts 的话，机器人上写「共 2 条」，另外 3 条告警等于没发出去。
+    trunc = {"version": "4", "status": "firing", "truncatedAlerts": 3,
+             "groupLabels": {"alertname": "YichenProbeTrunc"},
+             "alerts": [
+                 alert("YichenProbeTrunc", "yichen-order-service", "截断探针 #0", "第 1 条"),
+                 alert("YichenProbeTrunc", "yichen-order-service", "截断探针 #1", "第 2 条"),
+             ]}
+    http("POST", "http://127.0.0.1:{}/alert".format(GOOD_PORT), trunc)
+    _path, text = last_text()
+    problems = []
+    if not text or "【告警触发】共 2 条（另有 3 条超出上限未列出）" not in text:
+        problems.append("飞书文案没写截断：{}".format((text or "").splitlines()[0][:60]
+                                                 if text else "（没收到）"))
+    http("POST", "http://127.0.0.1:{}/alert".format(DING_PORT), trunc)
+    ding_trunc = (bot_hits[-1][1].get("markdown", {}).get("text", "") if bot_hits else "")
+    if "## 告警触发（2 条）" not in ding_trunc:
+        problems.append("钉钉标题行不对")
+    if "> 另有 3 条超出上限未列出" not in ding_trunc:
+        problems.append("钉钉正文没写截断")
+    if problems:
+        bad("J 截断提示", "；".join(problems))
+    else:
+        ok("J 截断提示", "两个渠道都写「另有 3 条超出上限未列出」，不是只报 2 条")
 
     # H dry-run：接口照样回 200，但一个字节都不该发到机器人
     before = len(bot_hits)

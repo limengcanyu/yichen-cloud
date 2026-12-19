@@ -48,8 +48,16 @@ def format_alert(alert, bold=True):
 
     bold 只对钉钉生效：钉钉是 markdown，飞书 text 消息里的 ** 会原样显示成星号。
     """
-    labels = alert.get("labels", {})
-    annotations = alert.get("annotations", {})
+    if not isinstance(alert, dict):
+        return "⚠️ 无法解析的告警条目（{!r}）".format(str(alert)[:40])
+    # 走 webhook 的载荷正常都是 dict，但上游中间件改过一个字段就可能变成 null/字符串；
+    # 这里忍一下，宁可少一行也别让整批 500——500 会让 Alertmanager 无休止重试同一页。
+    labels = alert.get("labels") or {}
+    annotations = alert.get("annotations") or {}
+    if not isinstance(labels, dict):
+        labels = {}
+    if not isinstance(annotations, dict):
+        annotations = {}
     status = alert.get("status", "firing")
     icon = "🔴" if status == "firing" else "🟢"
     name = labels.get("alertname", "未知告警")
@@ -66,12 +74,35 @@ def format_alert(alert, bold=True):
     return "\n".join(lines)
 
 
+def truncated_count(payload):
+    """Alertmanager 配了 max_alerts 时，被截掉的部分只在 truncatedAlerts 里，alerts 里没有。
+
+    不读这个字段的后果：一页 5 条告警被截成 2 条，机器人上写「共 2 条」，
+    值班的人以为只有 2 条在响，剩下 3 条永远没人看。
+    """
+    try:
+        return max(0, int(payload.get("truncatedAlerts") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def alert_list(payload):
+    """alerts 不是列表时返回空列表，避免 len() 直接抛。"""
+    alerts = payload.get("alerts")
+    return alerts if isinstance(alerts, list) else []
+
+
 def build_text(payload, bold=False):
     """整个 webhook -> 一段纯文本（飞书 text 消息与 dry-run 都用它）"""
     status = payload.get("status", "firing")
     head = "告警触发" if status == "firing" else "告警恢复"
-    parts = [f"【{head}】共 {len(payload.get('alerts', []))} 条"]
-    for alert in payload.get("alerts", []):
+    alerts = alert_list(payload)
+    extra = truncated_count(payload)
+    head_line = f"【{head}】共 {len(alerts)} 条"
+    if extra:
+        head_line += f"（另有 {extra} 条超出上限未列出）"
+    parts = [head_line]
+    for alert in alerts:
         parts.append("")
         parts.append(format_alert(alert, bold=bold))
     return "\n".join(parts)
@@ -86,8 +117,12 @@ def build_dingtalk(payload):
     """钉钉自定义机器人：markdown 才有换行与加粗"""
     status = payload.get("status", "firing")
     head = "告警触发" if status == "firing" else "告警恢复"
-    text = f"## {head}（{len(payload.get('alerts', []))} 条）\n\n"
-    text += "\n\n---\n\n".join(format_alert(a) for a in payload.get("alerts", []))
+    alerts = alert_list(payload)
+    extra = truncated_count(payload)
+    text = f"## {head}（{len(alerts)} 条）\n\n"
+    if extra:
+        text += f"> 另有 {extra} 条超出上限未列出（Alertmanager max_alerts）\n\n"
+    text += "\n\n---\n\n".join(format_alert(a) for a in alerts)
     return {"msgtype": "markdown", "markdown": {"title": f"{head} yichen-cloud", "text": text}}
 
 
@@ -159,8 +194,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         text = build_text(payload)
+        extra = truncated_count(payload)
         print(f"[forward] {datetime.now().strftime('%H:%M:%S')} 收到 {payload.get('status')} "
-              f"{len(payload.get('alerts', []))} 条", flush=True)
+              f"{len(alert_list(payload))} 条"
+              + (f"（另有 {extra} 条被 Alertmanager 截断）" if extra else ""), flush=True)
         if ARGS.dry_run or ARGS.verbose:
             print(text, flush=True)
 
