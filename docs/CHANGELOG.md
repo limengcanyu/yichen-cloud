@@ -3,6 +3,65 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-19（第九十七轮）：截断的那几条，适配器从来没提过
+
+第九十六轮结束时留了一条没验的东西：`format_alert` 对缺字段的兜底（打 `-` 的那个分支）
+一次都没被断言过。这轮顺着这条线往下挖，挖到的不是一个显示问题，而是一次**静默少报**。
+
+Alertmanager 的 webhook receiver 有个 `max_alerts`（默认 0 = 不限）。一旦配上，AM 只把前 N 条
+塞进 `alerts`，被截掉的数量单放在 `truncatedAlerts` 里。适配器的 `build_text` 只数
+`len(payload["alerts"])`——于是 5 条告警被截成 2 条时，群里收到的是「共 2 条」，
+另外 3 条**在人的视角里压根没发生过**。这不是文案不好看，是告警丢了。
+
+### 先拿到真实载荷，再改代码
+
+没把 `truncatedAlerts` 当文档里的一句话：在本地 Alertmanager 0.28.1 上把
+`receivers.webhook_configs.max_alerts` 改成 2，热加载，然后 `POST /api/v2/alerts` 塞 5 条探针。
+
+| 观测点 | 实测值 |
+| --- | --- |
+| 接收端（`alert-sink.py`）收到的 `alerts` 长度 | 2 |
+| 同一份载荷的 `truncatedAlerts` | 3 |
+| 载荷字段全集 | `alerts / commonAnnotations / commonLabels / externalURL / groupKey / groupLabels / receiver / status / truncatedAlerts / version` |
+| 旧版适配器渲染出的首行 | `【告警触发】共 2 条` |
+
+最后一行就是缺陷本身：截断的 3 条一个字都没提。洗完把 `max_alerts` 撤掉、reload，
+核对 `config.original` 回到 `max_alerts: 0`（默认值会被 AM 重新序列化出来，
+所以判据得看**值**，不是看字段在不在——这点也写进了 TESTING）。
+
+### 改了哪些文件
+
+- `scripts/alert-forward.py`：
+  - 新增 `truncated_count()`（容忍 `null`/字符串/缺失，异常一律当 0 处理）与 `alert_list()`
+    （`alerts` 不是 list 时返回 `[]`，别让 `len()` 直接抛）
+  - `build_text()` 首行改成 `【告警触发】共 2 条（另有 3 条超出上限未列出）`；
+    `build_dingtalk()` 正文在 `## 告警触发（2 条）` 之后补一行 `> 另有 3 条超出上限未列出（Alertmanager max_alerts）`
+  - `format_alert()` 加固：条目不是 dict 时返回一行占位，`labels`/`annotations` 为 `null` 或字符串时当空 dict
+    —— **单条坏数据不能把整批打成 500**，500 会让 AM 无休止重试同一页
+  - handler 的日志同样带上截断数
+- `scripts/verify-alert-forward.py`：8 项 → 11 项
+  - I 缺字段兜底：只有 `alertname`+`status` 的告警要渲染成「实例：-　服务：-」，不出现 `None`，
+    也不许凭空虚造「概要：」「详情：」行
+  - J 截断提示：`alerts=2` + `truncatedAlerts=3`，飞书与钉钉**两个渠道**都必须写「另有 3 条」
+  - K 坏条目不拖垮整批：`alerts` 里混进一个字符串，前后两条照常渲染，接口仍回 200
+  - I/K 的 POST 都兜住断连（`RemoteDisconnected`），否则负向一崩，脚本自己先挂掉
+- `.github/workflows/build.yml`：该步改名「群机器人适配器（飞书/钉钉文案 · 加签 · 截断 · 失败 502 · dry-run）」
+- `deploy/alertmanager/alertmanager.yml`：在群机器人那段注释里写明 `max_alerts` 与截断提示的关系
+- `README.md` / `docs/TESTING.md`：项数与用法同步，补「截断字段」「AM 的 config.original 是重新序列化的」
+
+### 实跑
+
+`11/11` 通过（约 3 秒）。三个负向各自只红它该红的：
+
+| 手法（改 `/tmp` 副本） | 结果 |
+| --- | --- |
+| 换回第九十六轮的旧适配器（`git show HEAD:...`） | 9/11，**J 红**（`【告警触发】共 2 条`）、**K 红**（`HTTP 无响应`，整批被打死） |
+| `truncated_count()` 恒返回 0 | 10/11，**只有 J 红** |
+| `labels.get('application','-')` → `labels['application']` | 10/11，**只有 I 红**（`HTTP 无响应`） |
+
+第一条负向值得记一笔：旧版不只是"少一句话"，一条坏数据能让整批告警连响应都没有——
+AM 那边看到的是连接被断，会按失败重试，但这一页永远成功不了。
+
 ## 2026-12-19（第九十六轮）：钉钉那条路，从来没带过签名
 
 第九十五轮把适配器验到 5 项，但那 5 项全在飞书这条路上。钉钉分支、`--dry-run` 分支

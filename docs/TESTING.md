@@ -3940,3 +3940,44 @@ CI 里这类"上一步的副作用毒到下一步"只会显示成后一步失败
 open(p, "w").write(open(p).read().replace(...))   # 错：先截断，读到空串
 src = open(p).read(); open(p, "w").write(src.replace(...))  # 对
 ```
+
+## 被上游截掉的那一部分，载荷里还留着一个数
+
+Alertmanager 的 webhook receiver 支持 `max_alerts`（默认 0，不限）。配上之后 AM 只把前 N 条放进
+`alerts`，被截掉的数量单独放在 `truncatedAlerts` 里 —— **接收端不读这个字段，就永远不知道自己少了东西**。
+
+本地实测（AM 0.28.1，`max_alerts: 2`，`POST /api/v2/alerts` 塞 5 条探针）：
+
+```
+status=firing  alerts=2  truncatedAlerts=3
+字段全集: alerts commonAnnotations commonLabels externalURL groupKey groupLabels receiver status truncatedAlerts version
+```
+
+所以适配器的条数一律从「`len(alerts)` + `truncatedAlerts`」两个来源拼，文案写成
+`【告警触发】共 2 条（另有 3 条超出上限未列出）`。断言时**两个渠道都要查**：
+飞书是首行，钉钉是 `## 告警触发（2 条）` 之后那行引用块。
+
+## AM 的 `config.original` 是重新序列化的，别拿"字段在不在"当判据
+
+改完 `alertmanager.yml` 热加载后用 `GET /api/v2/status` 核对，看到的是 AM 解析后**重新打印**的配置，
+默认值也会被写出来。没配 `max_alerts` 时它不是没有这个键，而是：
+
+```
+max_alerts: 0
+```
+
+因此判据要看**值**：`max_alerts: 2` 生效、撤掉后回到 `max_alerts: 0`；
+用 `'max_alerts' not in original` 判断会永远为假，白跑一遍还以为没生效。
+
+## 一条坏数据不能打死一整页
+
+适配器是 AM 的 webhook receiver：它抛异常 → 连接被断/回 500 → AM 认为这一页失败，按退避一直重试，
+而这一页里其他正常的告警也永远送不出去。
+
+`verify-alert-forward.py` 的 K 项就是拿这个打靶：`alerts` 数组里混一个字符串（模拟上游中间件改坏字段），
+期望前后两条照常渲染、坏的那条占一行 `⚠️ 无法解析的告警条目`、接口仍回 200。
+负向把 `format_alert` 换回直接 `alert.get(...)`，抓到的现象是 `HTTP 无响应`（连接直接被断），
+不是"少一行"——两者的代价差一个数量级。
+
+同一节里 I 项盯的是缺字段：只有 `alertname` 时标签补 `-`，没有的注解**不许**凭空出现一行
+`概要：` 或 `详情：`，文案里也不许出现 `None`。

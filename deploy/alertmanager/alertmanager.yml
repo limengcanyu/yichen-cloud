@@ -36,3 +36,7 @@ receivers:
   #       send_resolved: true
   #
   # 投递失败时适配器返回 502，Alertmanager 会按默认策略重试，不会静默丢告警。
+  #
+  # 若给 webhook_configs 配上 max_alerts（默认 0 = 不限），被截掉的数量只出现在载荷的
+  # truncatedAlerts 字段里。适配器会把它翻成「另有 N 条超出上限未列出」——
+  # 这不是可选的锦上添花：不写这一句，值班的人会以为一页只有那几条在响。

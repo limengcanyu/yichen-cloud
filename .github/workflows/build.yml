@@ -515,7 +515,7 @@ jobs:
 
       # 适配器那一层以前只是读代码：文案有没有渲染、签名有没有带上、投递失败会不会报错。
       # 本地起两个假机器人（:9200 飞书 / :9202 钉钉）加四个适配器（正常 / 死端口 / 钉钉 / dry-run）。
-      - name: 群机器人适配器（飞书/钉钉文案 · 加签 · 失败 502 · dry-run）
+      - name: 群机器人适配器（飞书/钉钉文案 · 加签 · 截断 · 失败 502 · dry-run）
         timeout-minutes: 2
         run: python3 scripts/verify-alert-forward.py
 
