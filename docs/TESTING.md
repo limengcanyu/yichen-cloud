@@ -4079,3 +4079,32 @@ AM 会自己补 `endsAt = now + resolve_timeout`，到点失效；这 1 分钟�
 
 一条经验：**写注释也要按实测写**。这轮第一版注释写的是"repeat_interval 1h，每小时重推一遍"，
 量完才发现探针活不过 `resolve_timeout`——错的因果比没有注释更坏，它会把下一个人带偏。
+
+## 收到 ≠ 收对了：载荷里的 receiver 和分组也得对得上
+
+`verify-alert-rules.sh` 第二节原来只干一件事：`grep -q "$PROBE_INSTANCE" "$OUT"`。
+告警到了就算过。可是**送出去的那份载荷长什么样，从来没验过**：`route.receiver` 指到
+哪个 receiver、`group_by` 分出来的 `groupLabels`/`groupKey` 对不对，全凭配置"看起来对"。
+第 93/94 轮在 python 适配器那边验过载荷字段，shell 这半边一直是空的。
+
+现在的第二节多一条断言，从落盘 JSON 里挑出带本次探针的那条记录，逐项对：
+
+| 字段 | 期望 | 不对会怎样 |
+| --- | --- | --- |
+| `receiver` | `local-sink`（可用 `RECEIVER=` 覆盖） | 群机器人那边收不到，或者收到的是另一条路由的页 |
+| `groupLabels.alertname` / `.instance` | 本次探针 | `group_by` 被改坏，"一次故障一页"退回各种揉在一起 |
+| `groupKey` | 含 `alertname="…"` 与 `instance="…"` | 同上，且说明分组键与 `groupLabels` 不一致 |
+| `alerts[].status` | `firing` | 探针被当成解除通知推走 |
+
+两个负向，都是一次只红一条：
+
+- 把 `alertmanager.yml` 的 receiver 改名 `local-sink` → `local-sink-x`（`route.receiver`
+  同步改）并热加载：投递照旧成功、旧断言照旧绿，新断言红
+  `receiver='local-sink-x'，route.receiver 应该是 'local-sink'`——**这正是旧断言会放过的那类故障**。
+- `group_by: [alertname, application, instance]` 改成 `[alertname]`：红两条
+  （`groupLabels.instance 不是本次探针`、`groupKey 里缺 instance="…"`）。
+
+**自己写错的一次**：第一版把 `receiver` 也算进 `groupKey` 的判据，结果健康的配置直接红——
+实测 `groupKey` 的真实形态是 `{}:{alertname="YichenRouteProbe", instance="probe-…"}`，
+前半段是路由匹配器的哈希，**receiver 不在里面**（它是独立字段）。断言要按数据的真实形态写，
+不能按"我以为它长这样"写。

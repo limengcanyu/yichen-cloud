@@ -3,6 +3,31 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-19（第一百零一轮）：告警送到了，但它"长什么样"没人验
+
+`verify-alert-rules.sh` 第二节的断言只有一句 `grep -q "$PROBE_INSTANCE" "$OUT"`：探针的
+instance 出现在落盘文件里就算过。**载荷形态完全不管**——`route.receiver` 指向哪个 receiver、
+`group_by` 分出的 `groupLabels` / `groupKey` 对不对，全靠"配置看起来是对的"。
+
+这类故障很隐蔽：把 receiver 改个名（`route.receiver` 同步改、url 不动），告警照样送到接收端、
+旧断言照样绿，但群机器人那边收到的可能是另一条路由的页，分组也可能从"一次故障一页"退化。
+
+修：收到之后多验一条，从落盘 JSON 里挑出含本次探针的那条记录，比对 `receiver`（默认
+`local-sink`，`RECEIVER=` 可覆盖）、`groupLabels.alertname`/`.instance`、`groupKey` 里的
+`alertname="…"` / `instance="…"`、探针的 `status=firing`。断言 6 → 7 项。
+
+实跑：正常 7/7、退出码 0，多出的那条打
+`✓ 载荷形态对得上（receiver=local-sink、按 instance 分组、status=firing）`，整轮约 20 秒。
+
+负向（各只红一条，投递那条始终绿）：
+- receiver 改名 `local-sink-x` + 热加载 → `✗ 载荷形态不对：receiver='local-sink-x'，route.receiver 应该是 'local-sink'`，6 通过 1 失败、退出码 1；
+- `group_by` 只留 `[alertname]` → `✗ …groupLabels.instance 不是本次探针（group_by 里丢键了？）；groupKey 里缺 instance="…"`；
+- 两次改完都从备份还原、热加载、复跑 7/7（`diff -q` 确认文件与备份一致）。
+
+**自己写错的一次**：第一版把 `receiver` 也算进 `groupKey` 的判据，健康的配置直接红。实测
+`groupKey` 是 `{}:{alertname="YichenRouteProbe", instance="probe-…"}`——前半段是路由匹配器的
+哈希，receiver 不在里面。断言得按数据的真实形态写。
+
 ## 2026-12-19（第一百轮）：塞进去的探针，从来没人验过它清没清
 
 `verify-alert-rules.sh` 的 `cleanup` 里有一句解除探针的 POST，带 `|| true`。
