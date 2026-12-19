@@ -513,6 +513,12 @@ jobs:
         timeout-minutes: 6
         run: python3 scripts/verify-alert-grouping.py
 
+      # 适配器那一层以前只是读代码：文案有没有渲染、签名有没有带上、投递失败会不会报错。
+      # 本地起假机器人（:9200）加两个适配器（:9100 正常 / :9101 指向死端口），十秒内出结论。
+      - name: 群机器人适配器（文案渲染 · 签名 · 失败要报 502）
+        timeout-minutes: 2
+        run: python3 scripts/verify-alert-forward.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

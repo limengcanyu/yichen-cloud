@@ -32,6 +32,7 @@ import json
 import os
 import sys
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -112,7 +113,10 @@ def deliver(payload):
         url = ARGS.feishu
         if ARGS.feishu_secret:
             ts = str(int(time.time()))
-            url = f"{url}{'&' if '?' in url else '?'}timestamp={ts}&sign={feishu_sign(ARGS.feishu_secret, ts)}"
+            # sign 是 base64，里面常有 + / =：原样拼进 query 时 + 会被对端解成空格，
+            # 签名校验必然失败（飞书回 19021 sign match fail）。必须整体转义。
+            sign = urllib.parse.quote(feishu_sign(ARGS.feishu_secret, ts), safe="")
+            url = f"{url}{'&' if '?' in url else '?'}timestamp={ts}&sign={sign}"
         if ARGS.dry_run:
             return "feishu", json.dumps(msg, ensure_ascii=False)[:200]
         code, body = post_json(url, msg)
