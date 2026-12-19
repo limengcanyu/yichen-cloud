@@ -52,11 +52,58 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# 探针（YichenRouteProbe）不带 endsAt 时，AM 会自己给它补一个 endsAt = now + resolve_timeout。
+# 本地实测（resolve_timeout: 1m）：塞入后约 60 秒从 /api/v2/alerts 里消失，
+# 这 1 分钟里接收端会额外收到一条 status=resolved 的推送（send_resolved: true）。
+# 生产上 resolve_timeout 常配 5m，窗口更长。所以"解除"要和"塞入"一样算一次断言：
+# 请求发了不等于 AM 认了，而残留的探针会让下一次跑的前置检查看到"上次没清"。
+count_probes() {
+  curl -s -m 3 "$AM/api/v2/alerts" | python3 -c '
+import json, sys
+name = sys.argv[1]
+try:
+    alerts = json.load(sys.stdin)
+except Exception:
+    print("?")
+    raise SystemExit(0)
+print(sum(1 for a in alerts if (a.get("labels") or {}).get("alertname") == name))
+' "$PROBE_NAME" 2>/dev/null || echo "?"
+}
+
+resolve_probes() {
+  curl -s -m 5 "$AM/api/v2/alerts" | PROBE="$PROBE_NAME" AMURL="$AM" python3 -c '
+import json, os, sys, urllib.request
+name, am = os.environ["PROBE"], os.environ["AMURL"]
+try:
+    alerts = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+targets = [a for a in alerts if (a.get("labels") or {}).get("alertname") == name]
+if not targets:
+    sys.exit(0)
+body = json.dumps([{"labels": a["labels"], "endsAt": "2020-01-01T00:00:00Z"} for a in targets]).encode()
+req = urllib.request.Request(am + "/api/v2/alerts", data=body, method="POST")
+req.add_header("Content-Type", "application/json")
+try:
+    urllib.request.urlopen(req, timeout=5).read()
+    print(len(targets))
+except Exception as exc:
+    print("resolve failed: %s" % exc, file=sys.stderr)
+' 2>/dev/null || true
+}
+
 echo "== 0. 前置检查 =="
 code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$PROM/-/ready")
 [ "$code" = "200" ] && ok "Prometheus 就绪" || { bad "Prometheus 不可达（$PROM）"; exit 1; }
 code=$(curl -s -o /dev/null -m 3 -w '%{http_code}' "$AM/-/ready")
 [ "$code" = "200" ] && ok "Alertmanager 就绪" || { bad "Alertmanager 不可达（$AM）"; exit 1; }
+
+stale=$(count_probes)
+if [ "$stale" != "0" ]; then
+  # 上一次跑没收尾（Ctrl-C、超时被杀、CI 取消）会留下这个，1h 内每小时重推一次
+  info "Alertmanager 里还挂着 ${stale} 条上次的 ${PROBE_NAME}（上次没收尾），先清掉"
+  resolve_probes >/dev/null
+fi
 
 echo
 echo "== 1. 规则表达式（promtool 单元测试，模拟序列） =="
@@ -161,6 +208,22 @@ if [ "$seen" = "1" ]; then
 else
   bad "等了 ${ROUTE_TIMEOUT}s 没收到，检查 deploy/alertmanager/alertmanager.yml 的 receiver 地址"
   info "Alertmanager 当前告警：$(curl -s "$AM/api/v2/alerts" | head -c 200)"
+fi
+
+echo
+echo "== 3. 收尾：探针不能留在 Alertmanager 里 =="
+resolve_probes >/dev/null
+left=$(count_probes)
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$left" = "0" ] && break
+  sleep 1
+  left=$(count_probes)
+done
+if [ "$left" = "0" ]; then
+  ok "探针已解除，Alertmanager 里没有残留"
+else
+  bad "还有 ${left} 条 ${PROBE_NAME} 没解除（AM 要等 resolve_timeout 到点才清，期间会补推一条 resolved）"
+  info "残留的探针：$(curl -s -m 3 "$AM/api/v2/alerts" | head -c 200)"
 fi
 
 echo
