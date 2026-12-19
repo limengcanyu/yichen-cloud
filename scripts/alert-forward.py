@@ -98,6 +98,13 @@ def feishu_sign(secret, timestamp):
     return base64.b64encode(digest).decode()
 
 
+def dingtalk_sign(secret, timestamp_ms):
+    """钉钉加签：stringToSign = timestamp + "\n" + secret，用它做 HmacSHA256 的消息，secret 当 key。"""
+    string_to_sign = "{}\n{}".format(timestamp_ms, secret)
+    digest = hmac.new(secret.encode(), string_to_sign.encode(), digestmod=hashlib.sha256).digest()
+    return base64.b64encode(digest).decode()
+
+
 def post_json(url, payload, timeout=5):
     body = json.dumps(payload, ensure_ascii=False).encode()
     req = urllib.request.Request(url, data=body, method="POST")
@@ -124,9 +131,15 @@ def deliver(payload):
 
     if ARGS.dingtalk:
         msg = build_dingtalk(payload)
+        url = ARGS.dingtalk
+        if ARGS.dingtalk_secret:
+            # 钉钉用毫秒时间戳；加签机器人没带 sign 时直接回 310000（keywords/sign 校验失败）
+            ts = str(int(time.time() * 1000))
+            sign = urllib.parse.quote(dingtalk_sign(ARGS.dingtalk_secret, ts), safe="")
+            url = f"{url}{'&' if '?' in url else '?'}timestamp={ts}&sign={sign}"
         if ARGS.dry_run:
             return "dingtalk", json.dumps(msg, ensure_ascii=False)[:200]
-        code, body = post_json(ARGS.dingtalk, msg)
+        code, body = post_json(url, msg)
         return "dingtalk", f"HTTP {code} {body[:120]}"
 
     return "none", "未配置 webhook"
@@ -191,6 +204,8 @@ def main():
                         help="飞书机器人开启了签名校验时填")
     parser.add_argument("--dingtalk", default=os.getenv("ALERT_DINGTALK_WEBHOOK", ""),
                         help="钉钉机器人 webhook，也可用环境变量 ALERT_DINGTALK_WEBHOOK")
+    parser.add_argument("--dingtalk-secret", default=os.getenv("ALERT_DINGTALK_SECRET", ""),
+                        help="钉钉机器人开启了加签时填（不加签的机器人不用）")
     parser.add_argument("--dry-run", action="store_true", help="只打印翻译结果，不真的发送")
     parser.add_argument("--verbose", action="store_true", help="把翻译后的文本打到控制台")
     ARGS = parser.parse_args()

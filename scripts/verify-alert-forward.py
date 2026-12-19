@@ -12,18 +12,21 @@
   "已送达"，它会心安理得地丢掉这条告警。
 
 这个脚本在本地起一个假机器人（:9200）和两个适配器（:9100 正常、:9101 指向死端口），
-五项断言：
+八项断言：
 
 A 适配器就绪：`GET /` 认得自己配了飞书渠道；
 B 两条告警一起推 → 只发一条消息，**两条都在**，文案无 `{{`/`None`，条数写对；
 C 签名：请求 URL 带 `timestamp` 与 `sign`，且 `sign` 与本地重算一致；
 D 恢复通知：`status=resolved` 的标题是「告警恢复」、图标 🟢，不是还挂着 🔴；
-E 投递失败：指向没人监听的端口时，适配器回 **502**（Alertmanager 据此重试，不静默丢）。
+E 投递失败：指向没人监听的端口时，适配器回 **502**（Alertmanager 据此重试，不静默丢）；
+F 钉钉分支：markdown 标题/分节/加粗都在，两条告警不丢；
+G 钉钉加签：毫秒时间戳 + sign 可重算（老版本压根没带 sign，配了加签的机器人回 310000）；
+H `--dry-run`：接口回 200 但机器人侧新增 0 条，别嘴上说 dry 手上照发。
 
 用法：
     python3 scripts/verify-alert-forward.py
 
-需要：9100、9101、9200 三个端口空闲。
+需要：9100~9103、9200、9202 六个端口空闲。
 """
 
 import base64
@@ -47,7 +50,11 @@ GOOD_PORT = int(os.environ.get("FORWARD_PORT", "9100"))
 DEAD_PORT = int(os.environ.get("FORWARD_DEAD_PORT", "9101"))
 BOT_PORT = int(os.environ.get("BOT_PORT", "9200"))
 DEAD_BOT_PORT = int(os.environ.get("DEAD_BOT_PORT", "9201"))
+DING_PORT = int(os.environ.get("DING_PORT", "9102"))
+DING_BOT_PORT = int(os.environ.get("DING_BOT_PORT", "9202"))
+DRY_PORT = int(os.environ.get("DRY_PORT", "9103"))
 SECRET = "yichen-test-secret"
+DING_SECRET = "ding-test-secret"
 
 results = []
 bot_hits = []  # 假机器人收到的请求：(path, body)
@@ -103,10 +110,9 @@ def http(method, url, body=None, timeout=10):
         return resp.status, resp.read().decode(errors="replace")
 
 
-def start_forward(port, webhook):
+def start_forward(port, *channel_args):
     proc = subprocess.Popen(
-        [sys.executable, FORWARD, "--port", str(port), "--feishu", webhook,
-         "--feishu-secret", SECRET],
+        [sys.executable, FORWARD, "--port", str(port)] + list(channel_args),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     children.append(proc)
     for _ in range(20):
@@ -139,6 +145,13 @@ def alert(name, application, summary, description=None, status="firing", **label
     return body
 
 
+def dingtalk_sign(secret, timestamp_ms):
+    """独立实现一遍，不复用被测代码：stringToSign = ts + "\\n" + secret，secret 当 key。"""
+    digest = hmac.new(secret.encode(), "{}\n{}".format(timestamp_ms, secret).encode(),
+                     digestmod=hashlib.sha256).digest()
+    return base64.b64encode(digest).decode()
+
+
 def last_text():
     """最后一次投递里飞书 text 消息的正文。"""
     if not bot_hits:
@@ -149,7 +162,8 @@ def last_text():
 
 def main():
     start_bot(BOT_PORT)
-    forward = start_forward(GOOD_PORT, "http://127.0.0.1:{}/hook".format(BOT_PORT))
+    forward = start_forward(GOOD_PORT, "--feishu", "http://127.0.0.1:{}/hook".format(BOT_PORT),
+                            "--feishu-secret", SECRET)
     if forward.poll() is not None:
         bad("A 适配器就绪", "9100 上的适配器起不来（端口被占？）")
         return finish()
@@ -217,7 +231,8 @@ def main():
 
     # E 投递失败必须报 502：回 200 的话 Alertmanager 以为送达，这条告警就没了
     # DEAD_BOT_PORT 上故意不起任何服务——连接被拒就是最真实的"机器人地址抽风"
-    dead_forward = start_forward(DEAD_PORT, "http://127.0.0.1:{}/hook".format(DEAD_BOT_PORT))
+    dead_forward = start_forward(DEAD_PORT, "--feishu", "http://127.0.0.1:{}/hook".format(DEAD_BOT_PORT),
+                                 "--feishu-secret", SECRET)
     if dead_forward.poll() is not None:
         bad("E 投递失败要报 502", "9101 上的适配器起不来")
     else:
@@ -231,6 +246,66 @@ def main():
             ok("E 投递失败要报 502", "适配器回 502 并写明原因（Alertmanager 会重试）")
         else:
             bad("E 投递失败要报 502", "回了 HTTP {}：{}".format(status, body[:80]))
+
+    # F 钉钉分支：markdown 才有换行与加粗，条目之间用 --- 分隔，两条都得在
+    start_bot(DING_BOT_PORT)
+    ding = start_forward(DING_PORT, "--dingtalk", "http://127.0.0.1:{}/hook".format(DING_BOT_PORT),
+                         "--dingtalk-secret", DING_SECRET)
+    if ding.poll() is not None:
+        bad("F 钉钉 markdown 文案", "{} 上的适配器起不来".format(DING_PORT))
+        return finish()
+    http("POST", "http://127.0.0.1:{}/alert".format(DING_PORT), two)
+    ding_path, ding_body = bot_hits[-1] if bot_hits else (None, {})
+    markdown = ding_body.get("markdown", {})
+    text = markdown.get("text", "")
+    problems = []
+    if ding_body.get("msgtype") != "markdown":
+        problems.append("msgtype={!r}".format(ding_body.get("msgtype")))
+    # 钉钉的 title 只用于会话列表预览，条数在正文的 `## 告警触发（2 条）` 里；
+    # 这里断言状态与项目名都在，别把"标题没写条数"当缺陷——那是我的断言写宽了。
+    if "告警触发" not in markdown.get("title", "") or "yichen-cloud" not in markdown.get("title", ""):
+        problems.append("title={!r}".format(markdown.get("title")))
+    for must in ("## 告警触发（2 条）", "YichenProbeForwardA", "YichenProbeForwardB", "---"):
+        if must not in text:
+            problems.append("正文里缺 {!r}".format(must))
+    if "**" not in text:
+        problems.append("没有加粗（钉钉是 markdown，应该有 **）")
+    if problems:
+        bad("F 钉钉 markdown 文案", "；".join(problems))
+    else:
+        ok("F 钉钉 markdown 文案", "msgtype=markdown，正文## 告警触发（2 条），两条都在且分节")
+
+    # G 钉钉加签：毫秒时间戳 + sign 可重算（老版本完全没带 sign，配了加签的机器人会回 310000）
+    if not ding_path:
+        bad("G 钉钉加签", "没有请求可查")
+    else:
+        params = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(ding_path).query))
+        ts, sign = params.get("timestamp"), params.get("sign")
+        expect = dingtalk_sign(DING_SECRET, ts) if ts else ""
+        if not ts or not sign:
+            bad("G 钉钉加签", "URL 里缺 timestamp/sign")
+        elif len(ts) != 13:
+            bad("G 钉钉加签", "timestamp 不是毫秒（{} 位）".format(len(ts)))
+        elif sign != expect:
+            bad("G 钉钉加签", "sign 对不上（期望 {!r} 实际 {!r}）".format(expect[:14], sign[:14]))
+        else:
+            ok("G 钉钉加签", "timestamp 13 位，sign 与 HmacSHA256(ts\\nsecret) 一致")
+
+    # H dry-run：接口照样回 200，但一个字节都不该发到机器人
+    before = len(bot_hits)
+    dry = start_forward(DRY_PORT, "--feishu", "http://127.0.0.1:{}/hook".format(BOT_PORT),
+                        "--feishu-secret", SECRET, "--dry-run")
+    if dry.poll() is not None:
+        bad("H dry-run 真的不发", "{} 上的适配器起不来".format(DRY_PORT))
+        return finish()
+    probe = payload("firing", [alert("YichenProbeDryRun", "yichen-user-service", "dry-run 探针")])
+    status, body = http("POST", "http://127.0.0.1:{}/alert".format(DRY_PORT), probe)
+    hit_dry = any("YichenProbeDryRun" in json.dumps(b, ensure_ascii=False) for _, b in bot_hits)
+    if status == 200 and '"feishu"' in body and len(bot_hits) == before and not hit_dry:
+        ok("H dry-run 真的不发", "回 200/delivered=feishu，机器人侧新增 0 条")
+    else:
+        bad("H dry-run 真的不发", "HTTP {}，机器人新增 {} 条，命中={}".format(
+            status, len(bot_hits) - before, hit_dry))
 
     return finish()
 
