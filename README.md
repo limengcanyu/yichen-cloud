@@ -67,7 +67,7 @@ yichen-cloud
 │   ├── verify-config-refresh.py   # 配置热刷新：改 Nacos 阈值不重启即生效（断言容器未重启）
 │   ├── verify-warmup.py           # 生产者预热：Kafka 停着能启动、恢复后第一笔事件不丢
 │   ├── verify-dlt.py              # 死信：两个消费者都进 <topic>.DLT、重放能把订单救回
-│   ├── verify-alert-rules.sh      # 告警：promtool 验规则表达式 + 探针验路由投递（接收端按 pid 核对、落盘自检）
+│   ├── verify-alert-rules.sh      # 告警：promtool 验规则表达式 + 探针验路由投递（接收端按 pid 核对、落盘自检、探针解除自检）
 │   ├── verify-trace.py            # 链路追踪：一次下单，五方服务必须同属一条 trace
 │   ├── verify-grafana.py          # 看板：数据源/面板/每条查询真的能出数（429 需真限流）
 │   ├── verify-cache.py            # 库存缓存：扣减/回补失效、并发一致性、击穿、穿透、订单自清理

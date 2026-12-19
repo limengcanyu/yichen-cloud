@@ -3,6 +3,60 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-19（第一百轮）：塞进去的探针，从来没人验过它清没清
+
+`verify-alert-rules.sh` 的 `cleanup` 里有一句解除探针的 POST，带 `|| true`。
+也就是说：**请求发没发成功、AM 认没认，从来没有人看过**。这轮先把它到底会怎样量出来，
+再把"解除"提成一条断言。
+
+### 先量：不清的探针会活多久
+
+往本地 Alertmanager（`resolve_timeout: 1m`）塞一条不带 `endsAt` 的探针，每 10 秒看一次：
+
+| 时刻 | `/api/v2/alerts` 里剩几条 | 它的 `endsAt` |
+| --- | --- | --- |
+| +10s ~ +50s | 1 | `startsAt + 60s` |
+| +60s 起 | 0 | — |
+
+也就是说 AM 会自己给补 `endsAt = now + resolve_timeout`，到点自动失效，**不是**一直挂着。
+但在这 1 分钟里，接收端会额外收到一条 `status=resolved` 的推送（`send_resolved: true`）——
+实测这一次跑下来接收端收到的是「1 条 firing + 到点失效产生的一条 resolved」。
+生产上 `resolve_timeout` 常配 5m，这个窗口只会更长。
+
+所以"没清干净"的真实后果不是"每小时重推"（这点我一开始在注释里写错了，按实测改掉了），
+而是：多一条噪声推送、下一次跑的前置检查会看到"上次没清"。
+
+### 改了哪些文件
+
+- `scripts/verify-alert-rules.sh`：
+  - 新增 `count_probes()` / `resolve_probes()`：从 `/api/v2/alerts` 里按 `alertname` 捞出所有
+    同名探针（**任何 instance**，不只本次那条），按它们的 `labels` 逐条解除
+  - 前置检查里先看有没有上次留下的探针，有就打印条数并清掉（`Ctrl-C`、超时被杀、
+    CI 取消都会留下这种）
+  - 新增第 3 节「收尾：探针不能留在 Alertmanager 里」：解除 → 轮询最多 10 秒 → 必须归零，
+    否则判红并把残留的 JSON 打出来。通过数从 5 变 6
+- `README.md`：脚本清单说明补"探针解除自检"
+
+### 实跑
+
+| 场景 | 结果 |
+| --- | --- |
+| 正常一轮 | 6/6，退出码 0，第 3 节 `✓ 探针已解除，Alertmanager 里没有残留` |
+| 先塞 2 条老探针（不同 instance）再跑 | 前置检查打 `· Alertmanager 里还挂着 2 条上次的 YichenRouteProbe（上次没收尾），先清掉`，收尾仍 6/6、退出码 0 |
+
+### 负向
+
+把 `resolve_probes()` 改成空操作（副本 `scripts/.neg-rules2.sh`，同样跑完就删）：
+
+```
+== 3. 收尾：探针不能留在 Alertmanager 里 ==
+  ✗ 还有 1 条 YichenRouteProbe 没解除（AM 要等 resolve_timeout 到点才清，期间会补推一条 resolved）
+结果：5 通过，1 失败
+```
+
+退出码 1。顺带把注释里那句"repeat_interval 1h、每小时重推"改成了实测结论——写错的技术断言
+比没写更糟，它会让下一个人按错误的因果去排查。
+
 ## 2026-12-19（第九十九轮）：shell 那边的"接管"和"已启动"，一句真话都没有
 
 上一轮结尾留的账：`verify-alert-rules.sh` 里"残留接收端就接管"这条分支，在本机从没实测过。

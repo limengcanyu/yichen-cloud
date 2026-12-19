@@ -4052,3 +4052,30 @@ description: "第一行\n\n---\n\n## 伪造标题\n> 另有 99 条超出上限�
 
 顺带一个 bash 细节：`2>/dev/null > "$OUT"` 里重定向是从左往右生效的。把 `2>/dev/null`
 写在后面时，`> "$OUT"` 失败的那条报错还没轮到被吞掉，就直接打到终端上抢戏了。
+
+## 塞进去的探针，要验它清干净了
+
+`verify-alert-rules.sh` 每次都会往 Alertmanager 塞一条 `YichenRouteProbe`。以前解除请求写在
+`cleanup` 里、带 `|| true`——**发没发成功、AM 认没认，没人看**。
+
+先量清楚"不清会怎样"（本地 `resolve_timeout: 1m`，塞一条不带 `endsAt` 的探针，每 10 秒查一次）：
+
+| 时刻 | `/api/v2/alerts` 剩几条 | `endsAt` |
+| --- | --- | --- |
+| +10s ~ +50s | 1 | `startsAt + 60s` |
+| +60s 起 | 0 | — |
+
+AM 会自己补 `endsAt = now + resolve_timeout`，到点失效；这 1 分钟里接收端会多收一条
+`resolved` 推送（`send_resolved: true`）。所以不清的直接后果是多一条噪声 + 下一次跑
+的前置检查看到"上次没清"，不是"每小时重推一遍"。
+
+现在的做法：
+
+- 前置检查从 `/api/v2/alerts` 里主动捞同名探针（**任何 instance**）并清掉，顺带打印条数；
+- 结尾加一节断言：解除 → 轮询最多 10 秒 → 必须归零，否则判红并打出残留 JSON。
+
+负向就是把 `resolve_probes()` 改成空操作：`5 通过 1 失败`，红的是「还有 1 条 YichenRouteProbe
+没解除」，退出码 1。
+
+一条经验：**写注释也要按实测写**。这轮第一版注释写的是"repeat_interval 1h，每小时重推一遍"，
+量完才发现探针活不过 `resolve_timeout`——错的因果比没有注释更坏，它会把下一个人带偏。
