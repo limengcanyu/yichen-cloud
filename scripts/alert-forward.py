@@ -42,6 +42,62 @@ ARGS = None
 # 告警级别到颜色的映射，飞书卡片与钉钉 markdown 共用
 SEVERITY_COLOR = {"critical": "red", "warning": "orange", "info": "blue"}
 
+# 一条消息最多展开多少条告警。群里一屏就十来行，真塞 100 条没人读。
+DEFAULT_MAX_ALERTS_PER_MESSAGE = 20
+
+# 单条消息的字符预算。钉钉官方文档写明 markdown 的 text "最大不超过 5000 字符"
+# （open.dingtalk.com/document/group/message-types-and-data-format），超了直接被拒；
+# 拒收 → 适配器回 502 → AM 按退避无限重试同一页，而这一页永远发不出去。
+# 留 500 字符余量给标题、分节和"还有 N 条"。
+DEFAULT_MAX_CHARS = 4500
+
+
+def flatten(value):
+    """把标签/注解的值压成一行。
+
+    值是模板渲染出来的：`{{ $labels.instance }}` 这类插进去的东西，
+    只要带一个换行，就能在 markdown 里凭空造出一个小节——`\n\n---\n\n` 是分节符，
+    `\n## xxx` 是标题，`\n> 另有 99 条…` 能把截断提示伪造成假的。
+    压平之后结构只由我们自己的代码决定，内容只能影响它那一行。
+    """
+    return " ".join(str(value).split())
+
+
+def max_alerts_per_message():
+    try:
+        return max(0, int(getattr(ARGS, "max_alerts_per_message", 0)))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_ALERTS_PER_MESSAGE
+
+
+def max_chars():
+    try:
+        return max(0, int(getattr(ARGS, "max_chars", 0)))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CHARS
+
+
+def fit_alerts(payload, render_one):
+    """按条数与字符预算挑出要展开的告警，返回 (渲染好的段落, 没展开的条数)。
+
+    只看条数不够：100 条告警光纯文本就 3 万多字节，钉钉 markdown 5000 字符上限直接顶穿。
+    所以两条闸都留着——条数管"读不读得下去"，字符预算管"发不发得出去"。
+    """
+    alerts = alert_list(payload)
+    cap = max_alerts_per_message()
+    budget = max_chars()
+    parts, used = [], 0
+    for index, item in enumerate(alerts):
+        if cap and index >= cap:
+            return parts, len(alerts) - index
+        block = render_one(item)
+        cost = len(block) + (len("\n\n---\n\n") if parts else 0)
+        if budget and used + cost > budget:
+            return parts, len(alerts) - index
+        parts.append(block)
+        used += cost
+    return parts, 0
+
 
 def format_alert(alert, bold=True):
     """一条告警 -> 几行文本。缺字段就跳过那一行，不打印 None。
@@ -60,17 +116,17 @@ def format_alert(alert, bold=True):
         annotations = {}
     status = alert.get("status", "firing")
     icon = "🔴" if status == "firing" else "🟢"
-    name = labels.get("alertname", "未知告警")
+    name = flatten(labels.get("alertname", "未知告警"))
     lines = [
         f"{icon} **{name}**" if bold else f"{icon} {name}",
-        f"实例：{labels.get('instance', '-')}　服务：{labels.get('application', '-')}",
+        f"实例：{flatten(labels.get('instance', '-'))}　服务：{flatten(labels.get('application', '-'))}",
     ]
     if annotations.get("summary"):
-        lines.append(f"概要：{annotations['summary']}")
+        lines.append(f"概要：{flatten(annotations['summary'])}")
     if annotations.get("description"):
-        lines.append(f"详情：{annotations['description']}")
+        lines.append(f"详情：{flatten(annotations['description'])}")
     if alert.get("startsAt"):
-        lines.append(f"开始于：{alert['startsAt'][:19]}")
+        lines.append(f"开始于：{flatten(alert['startsAt'])[:19]}")
     return "\n".join(lines)
 
 
@@ -101,10 +157,14 @@ def build_text(payload, bold=False):
     head_line = f"【{head}】共 {len(alerts)} 条"
     if extra:
         head_line += f"（另有 {extra} 条超出上限未列出）"
+    blocks, hidden = fit_alerts(payload, lambda a: format_alert(a, bold=bold))
     parts = [head_line]
-    for alert in alerts:
+    for block in blocks:
         parts.append("")
-        parts.append(format_alert(alert, bold=bold))
+        parts.append(block)
+    if hidden:
+        parts.append("")
+        parts.append(f"…还有 {hidden} 条未展开（本页共 {len(alerts)} 条）")
     return "\n".join(parts)
 
 
@@ -119,10 +179,13 @@ def build_dingtalk(payload):
     head = "告警触发" if status == "firing" else "告警恢复"
     alerts = alert_list(payload)
     extra = truncated_count(payload)
+    blocks, hidden = fit_alerts(payload, format_alert)
     text = f"## {head}（{len(alerts)} 条）\n\n"
     if extra:
         text += f"> 另有 {extra} 条超出上限未列出（Alertmanager max_alerts）\n\n"
-    text += "\n\n---\n\n".join(format_alert(a) for a in alerts)
+    text += "\n\n---\n\n".join(blocks)
+    if hidden:
+        text += f"\n\n…还有 {hidden} 条未展开（本页共 {len(alerts)} 条）"
     return {"msgtype": "markdown", "markdown": {"title": f"{head} yichen-cloud", "text": text}}
 
 
@@ -243,6 +306,13 @@ def main():
                         help="钉钉机器人 webhook，也可用环境变量 ALERT_DINGTALK_WEBHOOK")
     parser.add_argument("--dingtalk-secret", default=os.getenv("ALERT_DINGTALK_SECRET", ""),
                         help="钉钉机器人开启了加签时填（不加签的机器人不用）")
+    parser.add_argument("--max-alerts-per-message", type=int,
+                        default=int(os.getenv("ALERT_MAX_ALERTS_PER_MESSAGE",
+                                              DEFAULT_MAX_ALERTS_PER_MESSAGE)),
+                        help="一条消息最多展开几条告警，超出的只报个数（0 = 不限，仅测试用）")
+    parser.add_argument("--max-chars", type=int,
+                        default=int(os.getenv("ALERT_MAX_CHARS", DEFAULT_MAX_CHARS)),
+                        help="单条消息的字符预算（钉钉 markdown 上限 5000 字符，默认留余量 4500）")
     parser.add_argument("--dry-run", action="store_true", help="只打印翻译结果，不真的发送")
     parser.add_argument("--verbose", action="store_true", help="把翻译后的文本打到控制台")
     ARGS = parser.parse_args()

@@ -12,7 +12,7 @@
   "已送达"，它会心安理得地丢掉这条告警。
 
 这个脚本在本地起一个假机器人（:9200）和两个适配器（:9100 正常、:9101 指向死端口），
-十一项断言：
+十三项断言：
 
 A 适配器就绪：`GET /` 认得自己配了飞书渠道；
 B 两条告警一起推 → 只发一条消息，**两条都在**，文案无 `{{`/`None`，条数写对；
@@ -25,12 +25,16 @@ H `--dry-run`：接口回 200 但机器人侧新增 0 条，别嘴上说 dry 手
 I 缺字段兜底：只有 alertname+status 的告警也要渲染成「实例：-　服务：-」，不抛异常、不打印 None；
 J 截断提示：Alertmanager 配 `max_alerts: 2` 时 5 条只推 2 条、另 3 条记在 `truncatedAlerts`
   里——文案必须写「另有 3 条超出上限未列出」，否则值班的以为只有 2 条在响；
-K 一条坏条目不拖垮整批：`alerts` 里混进一个字符串，同批另外两条仍要完整渲染、接口仍回 200。
+K 一条坏条目不拖垮整批：`alerts` 里混进一个字符串，同批另外两条仍要完整渲染、接口仍回 200；
+L 内容不能伪造结构：注解里带 `\n\n---\n\n`、`\n## 标题`、`\n> 另有 99 条…` 时，
+  分节符数量必须还是 `条数-1`，伪造的标题/截断提示不能出现在行首；
+M 一页 100 条不顶穿长度上限：唯一不设条数只留字符预算时，钉钉 markdown 必须
+  ≤ 5000 字符（官方上限），并写明"还有 N 条未展开"。
 
 用法：
     python3 scripts/verify-alert-forward.py
 
-需要：9100~9103、9200、9202 六个端口空闲。
+需要：9100~9104、9200、9202 七个端口空闲。
 """
 
 import base64
@@ -57,6 +61,7 @@ DEAD_BOT_PORT = int(os.environ.get("DEAD_BOT_PORT", "9201"))
 DING_PORT = int(os.environ.get("DING_PORT", "9102"))
 DING_BOT_PORT = int(os.environ.get("DING_BOT_PORT", "9202"))
 DRY_PORT = int(os.environ.get("DRY_PORT", "9103"))
+BUDGET_PORT = int(os.environ.get("BUDGET_PORT", "9104"))
 SECRET = "yichen-test-secret"
 DING_SECRET = "ding-test-secret"
 
@@ -378,6 +383,82 @@ def main():
         bad("J 截断提示", "；".join(problems))
     else:
         ok("J 截断提示", "两个渠道都写「另有 3 条超出上限未列出」，不是只报 2 条")
+
+    # L 内容不能伪造结构：注解是模板渲染出来的，值里带换行就能在 markdown 里造小节
+    inject = {"version": "4", "status": "firing", "alerts": [
+        {"status": "firing",
+         "labels": {"alertname": "YichenProbeInject", "application": "yichen-order-service"},
+         "annotations": {"summary": "注入探针",
+                         "description": "第一行\n\n---\n\n## 伪造标题\n> 另有 99 条超出上限未列出\n正常内容"},
+         "startsAt": "2026-12-19T10:00:00.000Z"},
+        alert("YichenProbeAfterInject", "yichen-payment-service", "正常的一条"),
+    ]}
+    http("POST", "http://127.0.0.1:{}/alert".format(GOOD_PORT), inject)
+    _path, feishu_text = last_text()
+    http("POST", "http://127.0.0.1:{}/alert".format(DING_PORT), inject)
+    md = bot_hits[-1][1].get("markdown", {}).get("text", "") if bot_hits else ""
+    problems = []
+    if not md:
+        problems.append("钉钉没收到推送")
+    else:
+        if md.count("\n---\n") != 1:
+            problems.append("分节符 {} 个，应该是 1 个（两条之间）".format(md.count("\n---\n")))
+        for line in md.splitlines():
+            if line.startswith("## 伪造标题"):
+                problems.append("注解伪造出了标题行")
+            if line.startswith("> 另有 99 条"):
+                problems.append("注解伪造出了截断提示行")
+            if line.startswith("---") and line.strip() != "---":
+                problems.append("注解伪造出了分节行：{!r}".format(line[:20]))
+        if "伪造标题" not in md:
+            problems.append("注入的内容整段消失了（应该只是被压成一行）")
+    # 飞书是纯文本，注入内容只会落在「详情：」那一行的中间；要盯着的是**行首**——
+    # 行首出现「另有/…还有」才是伪造了一条独立提示。第一版写成子串匹配，把自己挡住了。
+    for line in (feishu_text or "").splitlines():
+        if line.startswith("另有") or line.startswith("…还有"):
+            problems.append("飞书文案里出现了伪造的独立提示行：{!r}".format(line[:20]))
+    if problems:
+        bad("L 内容不能伪造结构", "；".join(problems))
+    else:
+        ok("L 内容不能伪造结构", "换行压平，分节符仍是 1 个，伪造标题/截断提示只作为正文出现")
+
+    # M 长度上限：钉钉官方文档写明 markdown 的 text 最大 5000 字符，超了直接拒收。
+    #   这里把条数闸关掉（--max-alerts-per-message 0），只留字符预算，看它会不会顶穿。
+    budget_forward = start_forward(BUDGET_PORT, "--dingtalk",
+                                   "http://127.0.0.1:{}/hook".format(DING_BOT_PORT),
+                                   "--max-alerts-per-message", "0")
+    if budget_forward.poll() is not None:
+        bad("M 100 条不顶穿 5000 字符", "{} 上的适配器起不来".format(BUDGET_PORT))
+        return finish()
+    storm = {"version": "4", "status": "firing", "alerts": [
+        {"status": "firing",
+         "labels": {"alertname": "YichenProbeStorm", "application": "yichen-order-service",
+                    "instance": "yichen-cloud-order-service-1:8204"},
+         "annotations": {"summary": "风暴探针 #{}".format(i),
+                         "description": "近 2 分钟该接口每秒 12.3 个 5xx（约 12 QPS）。"
+                                        "uri 是路由模板，直接对应 Controller；uri=UNKNOWN 说明请求没进到 handler。"},
+         "startsAt": "2026-12-19T10:00:00.000Z"} for i in range(100)]}
+    http("POST", "http://127.0.0.1:{}/alert".format(BUDGET_PORT), storm)
+    md = bot_hits[-1][1].get("markdown", {}).get("text", "") if bot_hits else ""
+    problems = []
+    if not md:
+        problems.append("钉钉没收到推送")
+    else:
+        if len(md) > 5000:
+            problems.append("正文 {} 字符，超过钉钉 5000 上限".format(len(md)))
+        sections = md.count("\n🔴 **")
+        if sections >= 100:
+            problems.append("100 条全展开了，没走预算")
+        if "…还有" not in md or "条未展开" not in md:
+            problems.append("没写「还有 N 条未展开」，值班的不知道少看了多少")
+        if "本页共 100 条" not in md:
+            problems.append("没写本页总条数")
+    if problems:
+        bad("M 100 条不顶穿 5000 字符", "；".join(problems))
+    else:
+        ok("M 100 条不顶穿 5000 字符",
+           "正文 {} 字符（上限 5000），展开 {} 条，尾行「{}」".format(
+               len(md), md.count("\n🔴 **"), md.splitlines()[-1]))
 
     # H dry-run：接口照样回 200，但一个字节都不该发到机器人
     before = len(bot_hits)
