@@ -3895,3 +3895,30 @@ CI 里这类"上一步的副作用毒到下一步"只会显示成后一步失败
 - **探针不能重复**：标签完全一样的两条告警会被 Alertmanager 按指纹去重，
   于是一个"合并"的断言在只有一条告警时也会绿——探针要逐条写，不要用下标算
 - **探针的 alertname 要独立**：共用真实规则名会让几组探针落进同一个分组键，归因就乱了
+
+## 签名拼接：base64 里的 `+` 会被对端解成空格
+
+把 `sign`、`token` 这类 base64 串原样拼进 URL query 是个隐蔽的坑：`urllib.parse.parse_qsl`
+（以及大多数服务端的表单解析）按 `application/x-www-form-urlencoded` 处理，`+` 就是空格。
+本地自测时如果抽到的 base64 不含 `+`，一切正常；上了真机，每秒都在掷骰子。
+
+判定方式不是"看起来相等"：断言里把两边都 `repr()` 出来，或者直接比对解码后的字节。
+修法是发送侧 `quote(sign, safe="")`。
+
+## 投递失败必须回 502，这是契约不是风格
+
+适配器（`alert-forward.py`）是被 Alertmanager 当 webhook receiver 调的：它回 2xx，AM 就认为送达，
+不会重试，也不会再记一笔。所以"失败了也回 200"等于静默丢告警——接收端、日志、看板全都正常。
+
+`verify-alert-forward.py` 的 E 项专门验这一条：把适配器指向一个没人监听的端口，期望 HTTP 502。
+负向把它改成 200，只有这一项红。
+
+## 负向验证用副本，别改真文件
+
+`FORWARD=/tmp/fwd-neg1.py python3 scripts/verify-alert-forward.py` 这种入口比"原地改再改回来"安全，
+也不会碰到正在跑的适配器。**但重建副本要当心**：
+
+```python
+open(p, "w").write(open(p).read().replace(...))   # 错：先截断，读到空串
+src = open(p).read(); open(p, "w").write(src.replace(...))  # 对
+```
