@@ -749,8 +749,9 @@ Alertmanager 的 webhook 格式和飞书/钉钉机器人不兼容，中间必须
 ALERT_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx \
     scripts/alert-forward.py
 
-# 2. 钉钉
+# 2. 钉钉（机器人开了「加签」才需要 SECRET；不加签的只填 WEBHOOK）
 ALERT_DINGTALK_WEBHOOK=https://oapi.dingtalk.com/robot/send?access_token=xxx \
+ALERT_DINGTALK_SECRET=SEC开头的密钥 \
     scripts/alert-forward.py
 
 # 3. 只核对格式、不真的发到群里
@@ -3896,6 +3897,16 @@ CI 里这类"上一步的副作用毒到下一步"只会显示成后一步失败
   于是一个"合并"的断言在只有一条告警时也会绿——探针要逐条写，不要用下标算
 - **探针的 alertname 要独立**：共用真实规则名会让几组探针落进同一个分组键，归因就乱了
 
+## 两家机器人的签名不是一回事
+
+| | 时间戳 | stringToSign / key | 备注 |
+| --- | --- | --- | --- |
+| 飞书 | 秒 | key = `ts + "\n" + secret`，对**空串**做 HMAC | 参数名 `timestamp`/`sign` |
+| 钉钉 | **毫秒** | 消息 = `ts + "\n" + secret`，key = `secret` | 忘了带 sign 回 `310000` |
+
+两处都容易写反：钉钉的 secret 是 HMAC 的 **key**，不是消息的一部分；
+飞书恰好反过来（拼接串当 key、消息为空）。抄一份实现当断言（脚本里独立重算），
+比"看着像我抄对了"可靠。
 ## 签名拼接：base64 里的 `+` 会被对端解成空格
 
 把 `sign`、`token` 这类 base64 串原样拼进 URL query 是个隐蔽的坑：`urllib.parse.parse_qsl`
@@ -3912,6 +3923,13 @@ CI 里这类"上一步的副作用毒到下一步"只会显示成后一步失败
 
 `verify-alert-forward.py` 的 E 项专门验这一条：把适配器指向一个没人监听的端口，期望 HTTP 502。
 负向把它改成 200，只有这一项红。
+
+## `--dry-run` 要验"没发"，不是验"没崩"
+
+`--dry-run` 最容易写的断言是"接口回 200 就算通过"——可它和真的发出去在 HTTP 层长得一模一样。
+判据得放在**对端**：假机器人收到的条数在 dry-run 前后必须相同，且那条探针的规则名一次都没出现过。
+
+同理，"投递失败"也不能只看适配器崩不崩：要看它返回的状态码是不是 502（见上一节）。
 
 ## 负向验证用副本，别改真文件
 

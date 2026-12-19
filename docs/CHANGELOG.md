@@ -3,6 +3,45 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-19（第九十六轮）：钉钉那条路，从来没带过签名
+
+第九十五轮把适配器验到 5 项，但那 5 项全在飞书这条路上。钉钉分支、`--dry-run` 分支
+一次都没跑过——于是这轮一打开就发现：**`--dingtalk-secret` 这个参数根本不存在**，
+配了加签的钉钉机器人从来没收到过 `timestamp`/`sign`，实际使用会直接回 `310000`
+（keywords/sign 校验失败），而适配器只会把这条错误当普通响应打出来。
+
+### 改了哪些文件
+
+- `scripts/alert-forward.py`：
+  - 新增 `dingtalk_sign()`：钉钉的算法与飞书**反过来**——消息是 `ts + "\n" + secret`，
+    key 是 `secret` 本身（飞书是拼接串当 key、对空串做 HMAC）；时间戳要毫秒
+  - `deliver()` 里给钉钉补签，`sign` 同样 `quote` 后再拼（沿用第九十五轮那条教训）
+  - 新增 `--dingtalk-secret` / `ALERT_DINGTALK_SECRET`
+- `scripts/verify-alert-forward.py`：5 项 → 8 项
+  - F 钉钉 markdown：`msgtype=markdown`、标题带状态与项目名、正文 `## 告警触发（2 条）`、
+    两条告警都在、条目间有 `---`、有 `**` 加粗
+  - G 钉钉加签：`timestamp` 13 位（毫秒），`sign` 与脚本里**独立重算**的 HMAC 一致
+  - H `--dry-run`：接口回 200/delivered=feishu，但假机器人侧新增 **0** 条
+- `.github/workflows/build.yml`：该步改名（现在覆盖两家），超时仍 2 分钟
+- `README.md` / `docs/TESTING.md`：用法补 `ALERT_DINGTALK_SECRET`，补两节算法对照
+
+### 实跑
+
+`8/8`，连跑两次都是 8/8。两个新负向各自只红它该红的那项：
+
+| 手法（改 `/tmp` 副本） | 结果 |
+| --- | --- |
+| 钉钉不签名（`if ARGS.dingtalk_secret:` → `if False:`） | 7/8，**只有 G 红**：`URL 里缺 timestamp/sign` |
+| `--dry-run` 也照发（删掉 dry-run 的早退） | 7/8，**只有 H 红**：`HTTP 200，机器人新增 1 条，命中=True` |
+
+### 一处我自己写宽的断言
+
+F 第一版要求钉钉的 `title` 里带「（2 条）」，实测是 `告警触发 yichen-cloud`。
+条数在正文的 `## 告警触发（2 条）` 里，`title` 只用于会话列表预览——
+**这是断言写宽了，不是实现有问题**，改成断言"状态 + 项目名都在"，并在注释里写明为什么。
+
+---
+
 ## 2026-12-19（第九十五轮）：签名拼进 URL 时，`+` 变成了空格
 
 告警链路前两段已经有实跑证据（落盘条数、分页结果），最后一段——适配器把 Alertmanager 的 JSON
