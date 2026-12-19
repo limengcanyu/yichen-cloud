@@ -83,6 +83,29 @@ fi
 
 echo
 echo "== 2. 路由：Alertmanager → webhook 接收端 =="
+# 起了不等于起来了：端口被别人占着时，nohup 那个子进程会在 bind 时立刻死掉，
+# 而 curl 照样拿到 200（是上一个进程答的）。所以判据只有一个——端口上答话的 pid 是不是刚起的。
+start_sink() {
+  # 清空要看结果：路径写不进去时别让 bash 在这里先喊一嗓子，交给接收端报告原因
+  # 注意顺序：2>/dev/null 要写在 > "$OUT" 前面，否则 bash 报的是重定向本身失败、还没轮到重定向 stderr
+  : 2>/dev/null > "$OUT" || true
+  nohup python3 "$ROOT/scripts/alert-sink.py" --port "$SINK_PORT" --out "$OUT" \
+    >/tmp/yichen-alert-route-sink.log 2>&1 &
+  SINK_PID=$!
+  local got=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.5
+    got=$(curl -s -m 1 "http://127.0.0.1:$SINK_PORT" \
+      | python3 -c 'import sys,json;print(json.load(sys.stdin).get("pid",""))' 2>/dev/null || true)
+    if [ "$got" = "$SINK_PID" ]; then
+      ok "已启动接收端（pid ${SINK_PID}，写 ${OUT}）"
+      return 0
+    fi
+  done
+  bad "接收端没起来：起的 pid=${SINK_PID}，端口 ${SINK_PORT} 上答话的是 ${got:-（无人应答）}"
+  info "日志尾行：$(tail -1 /tmp/yichen-alert-route-sink.log 2>/dev/null | head -c 200)"
+  return 1
+}
 # 9099 上可能残留着上一次跑留下的实例，写的是别的文件。复用它会让断言看错地方，
 # 所以先问它写哪儿：不一致就报出来，别硬杀（本机杀进程可能被系统权限挡住，
 # 而 CI 是干净环境，不会走到这个分支）。
@@ -96,12 +119,15 @@ if [ -n "$existing" ]; then
     if ps -p "$ex_pid" -o command= 2>/dev/null | grep -q "alert-sink.py"; then
       kill -9 "$ex_pid" 2>/dev/null || true
       sleep 1
+      if kill -0 "$ex_pid" 2>/dev/null; then
+        bad "接管失败：老接收端（pid ${ex_pid}）还活着，端口没放出来"
+        info "这一轮不管后面收到没收到，结果都不可信；先 kill -9 ${ex_pid} 再重跑"
+        echo
+        echo "结果：$pass 通过，$fail 失败"
+        exit 1
+      fi
       info "上一个接收端（pid ${ex_pid}）没被清掉，已接管重启"
-      : > "$OUT"
-      nohup python3 "$ROOT/scripts/alert-sink.py" --port "$SINK_PORT" --out "$OUT" >/tmp/yichen-alert-route-sink.log 2>&1 &
-      SINK_PID=$!
-      sleep 1
-      ok "已启动接收端（pid ${SINK_PID}，写 ${OUT}）"
+      start_sink || exit 1
     else
       info "复用已有接收端（pid ${ex_pid}，写 ${OUT}）"
     fi
@@ -113,13 +139,7 @@ if [ -n "$existing" ]; then
     exit 1
   fi
 else
-  : > "$OUT"
-  nohup python3 "$ROOT/scripts/alert-sink.py" --port "$SINK_PORT" --out "$OUT" >/tmp/yichen-alert-route-sink.log 2>&1 &
-  SINK_PID=$!
-  sleep 1
-  curl -s -o /dev/null -m 2 "http://127.0.0.1:$SINK_PORT" \
-    || { bad "接收端没起来，看 /tmp/yichen-alert-route-sink.log"; exit 1; }
-  ok "已启动接收端（pid ${SINK_PID}，写 ${OUT}）"
+  start_sink || exit 1
 fi
 
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)

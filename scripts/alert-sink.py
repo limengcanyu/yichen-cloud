@@ -70,6 +70,16 @@ def main():
     parser.add_argument("--out", default="/tmp/yichen-alerts.jsonl")
     ARGS = parser.parse_args()
 
+    # 落盘路径先试一次再开监听。否则路径写不进去时它照样回 200，
+    # 调用方（verify-alert-rules.sh）要到几十秒后才发现"没收到"，
+    # 而那时的报错会指向 Alertmanager 的 receiver 配置——查错方向从一开始就是歪的。
+    try:
+        with open(ARGS.out, "a", encoding="utf-8"):
+            pass
+    except OSError as exc:
+        print(f"[sink] 无法写入 {ARGS.out}：{exc}", flush=True)
+        return 2
+
     server = ThreadingHTTPServer(("0.0.0.0", ARGS.port), Handler)
     print(f"[sink] 监听 :{ARGS.port}，告警写入 {ARGS.out}", flush=True)
     try:
