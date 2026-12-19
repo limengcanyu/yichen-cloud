@@ -19,6 +19,9 @@ SINK_PORT="${SINK_PORT:-9099}"
 OUT="${OUT:-/tmp/yichen-alerts.jsonl}"
 PROM_CONTAINER="${PROM_CONTAINER:-yichen-cloud-prometheus-1}"
 PROBE_NAME="YichenRouteProbe"
+# 收到的载荷里应该写着这个 receiver。deploy/alertmanager/alertmanager.yml 里 route.receiver
+# 指向谁，这里就得是谁——换了名字却没人改这里，说明断言该红了
+RECEIVER="${RECEIVER:-local-sink}"
 # 每次用不同的 instance：Alertmanager 按 fingerprint（labels 全集）去重，
 # 同一个指纹在 repeat_interval（1h）内只会推一次，复用 instance 会以为"路由坏了"
 PROBE_INSTANCE="probe-$(date +%s)-$$:0"
@@ -205,6 +208,61 @@ done
 
 if [ "$seen" = "1" ]; then
   ok "接收端收到了这条告警（路由 + webhook 地址都通）"
+
+  # 收到不等于收对了：落盘那份载荷得能说明"走的哪条路由、进了哪个组"。
+  # 只 grep 一下 instance 的话，route.receiver 指到别的 receiver、group_by 被改坏，
+  # 这条断言照样绿——而群消息会从"一次故障一页"退回到各种揉在一起。
+  shape=$(OUTFILE="$OUT" PROBE="$PROBE_INSTANCE" NAME="$PROBE_NAME" WANT="$RECEIVER" python3 -c '
+import json, os, sys
+out, probe = os.environ["OUTFILE"], os.environ["PROBE"]
+name, want = os.environ["NAME"], os.environ["WANT"]
+record = None
+try:
+    with open(out, encoding="utf-8") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            alerts = item.get("payload", {}).get("alerts") or []
+            if any((a.get("labels") or {}).get("instance") == probe for a in alerts):
+                record = item
+except OSError as exc:
+    print("读不到落盘文件：%s" % exc)
+    raise SystemExit(0)
+if record is None:
+    print("落盘文件里找不到带 instance=%s 的记录" % probe)
+    raise SystemExit(0)
+payload = record["payload"]
+problems = []
+if payload.get("receiver") != want:
+    problems.append("receiver=%r，route.receiver 应该是 %r" % (payload.get("receiver"), want))
+label = payload.get("groupLabels") or {}
+if label.get("alertname") != name:
+    problems.append("groupLabels.alertname=%r" % label.get("alertname"))
+if label.get("instance") != probe:
+    problems.append("groupLabels.instance 不是本次探针（group_by 里丢键了？）")
+# groupKey 的真实形态是 `{}:{alertname="X", instance="Y"}`：前半段是路由匹配器的哈希，
+# receiver 不在里面（它是独立字段）。第一版把 receiver 也塞进这个判据，健康的配置照样红。
+key = payload.get("groupKey") or ""
+for pair in ("alertname=\"%s\"" % name, "instance=\"%s\"" % probe):
+    if pair not in key:
+        problems.append("groupKey 里缺 %s（group_by 与 groupLabels 对不上）" % pair)
+mine = [a for a in payload["alerts"] if (a.get("labels") or {}).get("instance") == probe]
+if not mine:
+    problems.append("alerts 里没有本次探针")
+elif mine[0].get("status") != "firing":
+    problems.append("探针的 status=%r，应该是 firing" % mine[0].get("status"))
+print("；".join(problems) if problems else "")
+' 2>&1)
+  if [ -z "$shape" ]; then
+    ok "载荷形态对得上（receiver=${RECEIVER}、按 instance 分组、status=firing）"
+  else
+    bad "载荷形态不对：${shape}"
+  fi
 else
   bad "等了 ${ROUTE_TIMEOUT}s 没收到，检查 deploy/alertmanager/alertmanager.yml 的 receiver 地址"
   info "Alertmanager 当前告警：$(curl -s "$AM/api/v2/alerts" | head -c 200)"
