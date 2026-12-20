@@ -90,7 +90,7 @@ tests:
               application: order-service
             exp_annotations:
               summary: "order-service 堆内存使用率超过 85%"
-              description: "持续 10 分钟高于 85%，检查是否有大对象或内存泄漏（当前 -Xmx384m）。"
+              description: "持续 10 分钟高于 85%，检查是否有大对象或内存泄漏（堆上限见部署时的 JAVA_OPTS：本地 320m、CI 256m，写死在告警里迟早对不上）。"
 
   # 反向断言：一切正常时这四条都不能触发。
   # 少了这一段，"阈值符号写反"（> 写成 <）同样会让测试变绿。
