@@ -831,6 +831,44 @@ else
   bad "还有 ${left} 条 ${BOT_PROBE} 挂在 Alertmanager 里，会按 repeat_interval 重推"
 fi
 
+# 恢复页要能看出"响了多久"：解除页和触发页正文原本一模一样，只有标题差两个字，
+# 长列表里很容易被当成"又响了"。本轮解除的那几页（bot 路由）走的正是真实 AM 载荷，
+# 它们的 endsAt 是真值，正好验持续时长算得出来。
+# 「持续：」和标题不在同一行（一条告警占好几行），得按"页"看：
+# 从 `【告警恢复】` 那行起、到下一个 `[forward]` 行止，这一块里必须有 `持续：N 秒/分/小时/天`。
+span_line=""
+for _ in $(seq 1 20); do
+  span_line=$(SPAN_LOG="$ADAPTER_LOG" python3 -c '
+import os, re, sys
+try:
+    lines = open(os.environ["SPAN_LOG"], encoding="utf-8", errors="replace").read().splitlines()
+except OSError:
+    sys.exit(0)
+head, spans, inside = "", [], False
+for line in lines:
+    if line.startswith("【"):
+        head, inside = line, line.startswith("【告警恢复】")
+        continue
+    if line.startswith("[forward]"):
+        inside = False
+        continue
+    m = re.match(r"^持续：(.+)$", line.strip())
+    if inside and m and re.match(r"^\d+ (秒|分|小时|天)", m.group(1)):
+        spans.append("{} / {}".format(head, line.strip()))
+print(spans[-1] if spans else "")
+' 2>/dev/null || true)
+  [ -n "$span_line" ] && break
+  sleep 1
+done
+if [ -n "$span_line" ]; then
+  # 探针走的是 POST /api/v2/alerts，AM 会把 startsAt 也写成解除的那一刻，所以这里必然是
+  # "0 秒"——它验的是"这一行写出来了、格式对"，真实时长（几分钟）由真规则的 backfill 提供，
+  # 格式分段由 verify-alert-forward.py 的 O 项覆盖。
+  ok "恢复页写出了持续时长（${span_line}）"
+else
+  bad "恢复页里没有「持续：N 秒/分/小时/天」——值班的人只能自己去减 startsAt 和 endsAt"
+fi
+
 echo
 echo "结果：$pass 通过，$fail 失败"
 [ "$fail" -eq 0 ]
