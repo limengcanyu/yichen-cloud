@@ -4299,3 +4299,51 @@ POST 的三条**故意不执行**：重开死信、触发退款重试、恢复�
 `nohup … >"$ADAPTER_LOG"` 起的，**fd 的写偏移还停在老位置**，截断后它继续往老偏移写，
 文件前 2KB 全是 NUL —— `grep` 判定为二进制、`grep -c` 直接回 0，两条断言一起红，看着像
 "AM 没截断"。改成记字节数 + `tail -c +$((LOG_MARK+1))` 才干净。
+
+## 两页同时推过来时，日志会被并行 print 拼成一行
+
+第 7 节塞两条 `YichenPageProbe`（`application` 不同 → AM 拆两页），期望适配器各发一条消息。
+第一次跑直接红在 `应该收到 2 次 firing、每次 1 条，实际 1 次`，可日志里明明有两页的内容：
+
+```text
+[forward] 19:31:36 收到 firing 1 条[forward] 19:31:36 收到 firing 1 条
+```
+
+`ThreadingHTTPServer` 下两页是两个并行的 handler，一次 `print` 是"写正文"+"写换行"**两次
+`write`**，撞在一起就成了上面这样：两页挤一行，第二条的标题也被拼进了第一条的正文尾部
+（`…yichen-order-ser[forward] 19:31:36 收到 firing 1 条`）。**按行数断言的人会以为丢了一页**，
+日志本身也没法拿来看。修法是给 stdout 加一把锁、整条（含换行）一次写出去：
+
+```python
+SAY_LOCK = threading.Lock()
+def say(text):
+    with SAY_LOCK:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+```
+
+这不是"为了测试而改日志"：真出事的时候，值班的人就是靠这几行判断哪一页发没发出去。
+
+## 一页属于谁：把 `groupLabels` 写进标题
+
+分组键是 `[alertname, application, instance]`，同一条规则在两个服务上响，AM 就拆两页。
+适配器对每页各发一条消息——可两条消息的头行原本都是 `【告警触发】共 1 条`，**长得一模一样**：
+
+- 看不出它们是同一次故障的两页，还是两次互不相干的故障；
+- 看不出哪一页对应哪个服务，想回滚得回 AM 里翻 `groupLabels`。
+
+第 7 节要求头行写上分组键（`alertname` 跳过，它跟正文第一行重复；值截到 40 字符）：
+
+```text
+【告警触发】共 1 条 · application=yichen-order-service · instance=page-1797766411-92064-order
+【告警触发】共 1 条 · application=yichen-payment-service · instance=page-1797766411-92064-pay
+```
+
+顺序上是"条数 → 截断提示 → 分组身份"：`共 N 条（另有 X 条超出上限未列出）` 这段前缀是既有断言
+的判据，分组身份只能挂在它后面。
+
+断言 18 → 20 项，实跑 20/20、退出码 0，91 秒；适配器单测同步加了 N 项（13 → 14 项）。
+
+负向：让 `group_tag()` 直接 `return ""`（标题退回 `【告警触发】共 1 条`）→ 只红
+`✗ 分页标题不对：没有一条头行指向 order 那页的 instance；没有一条头行指向 payment 那页的 instance；`，
+19 通过 1 失败。
