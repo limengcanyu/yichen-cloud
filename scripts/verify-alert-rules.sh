@@ -22,6 +22,7 @@ PROBE_NAME="YichenRouteProbe"
 # 收到的载荷里应该写着这个 receiver。deploy/alertmanager/alertmanager.yml 里 route.receiver
 # 指向谁，这里就得是谁——换了名字却没人改这里，说明断言该红了
 RECEIVER="${RECEIVER:-local-sink}"
+RULES="${RULES:-$ROOT/deploy/prometheus/rules.yml}"
 # 每次用不同的 instance：Alertmanager 按 fingerprint（labels 全集）去重，
 # 同一个指纹在 repeat_interval（1h）内只会推一次，复用 instance 会以为"路由坏了"
 PROBE_INSTANCE="probe-$(date +%s)-$$:0"
@@ -62,7 +63,7 @@ trap cleanup EXIT
 # 这 1 分钟里接收端会额外收到一条 status=resolved 的推送（send_resolved: true）。
 # 生产上 resolve_timeout 常配 5m，窗口更长。所以"解除"要和"塞入"一样算一次断言：
 # 请求发了不等于 AM 认了，而残留的探针会让下一次跑的前置检查看到"上次没清"。
-count_probes() {
+count_by_name() {
   curl -s -m 3 "$AM/api/v2/alerts" | python3 -c '
 import json, sys
 name = sys.argv[1]
@@ -72,8 +73,9 @@ except Exception:
     print("?")
     raise SystemExit(0)
 print(sum(1 for a in alerts if (a.get("labels") or {}).get("alertname") == name))
-' "$PROBE_NAME" 2>/dev/null || echo "?"
+' "$1" 2>/dev/null || echo "?"
 }
+count_probes() { count_by_name "$PROBE_NAME"; }
 
 resolve_probes() {
   curl -s -m 5 "$AM/api/v2/alerts" | PROBE="$PROBE_NAME" AMURL="$AM" python3 -c '
@@ -131,6 +133,47 @@ if docker exec -u 0 "$PROM_CONTAINER" /bin/promtool test rules /tmp/rules_test.y
 else
   bad "promtool 测试失败：$(head -c 300 /tmp/yichen-promtool.log | tr '\n' ' ')"
   sed 's/^/    /' /tmp/yichen-promtool.log | head -30
+fi
+
+# promtool 只验"触没触发"，不验"触发之后带什么标签"。
+# 分组是 [alertname, application, instance]，缺 application 的告警会被塞进 application="" 那
+# 一页：两个服务的同类告警合成一条，谁慢、谁积压，全糊在一起。
+lint=$(RULESFILE="$RULES" python3 -c '
+import os, re, sys
+import yaml
+
+path = os.environ["RULESFILE"]
+try:
+    doc = yaml.safe_load(open(path, encoding="utf-8"))
+except OSError as exc:
+    print("读不到 %s：%s" % (path, exc))
+    raise SystemExit(0)
+bad = []
+for group in doc.get("groups") or []:
+    for rule in group.get("rules") or []:
+        name = rule.get("alert")
+        if not name:
+            continue
+        expr = " ".join(str(rule.get("expr", "")).split())
+        # 不能只认 "by (application"：`by (le, application, uri)` 这种排在后面的也是对的。
+        # 第一版就是这么写的，改好的规则照样被它判红——判据要按"标签列表里有没有
+        # application"来判，不是按字符串长得像不像。
+        by_groups = re.findall(r"by\s*\(([^)]*)\)", expr)
+        if any("application" in [t.strip() for t in g.split(",")] for g in by_groups):
+            continue
+        # 唯一允许不带 application 的：按 instance 抓 up==0 的，它自带 instance
+        if expr.startswith("up{") and "instance" not in expr:
+            continue
+        bad.append("%s：%s" % (name, expr[:70]))
+if bad:
+    print("；".join(bad))
+else:
+    print("")
+' 2>&1)
+if [ -z "$lint" ]; then
+  ok "每条规则都带 application 标签（否则会挤进 application=\"\" 那一页）"
+else
+  bad "这些规则的表达式丢了 application：${lint}"
 fi
 
 echo
@@ -271,7 +314,103 @@ else
 fi
 
 echo
-echo "== 3. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
+echo "== 3. 真实规则：一条告警带 application 时，两个服务应该是两页 =="
+# 上面那两节塞的都是自造探针（Probe 只有 instance）。可线上真正会响的 18 条规则走的是
+# sum by (application)，它们到 AM 手里到底按什么分页，一直没人验过。
+REAL_RULE="${REAL_RULE:-YichenJvmHeapHigh}"
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[{\"labels\":{\"alertname\":\"$REAL_RULE\",\"application\":\"order-service\",\"severity\":\"warning\"},\"annotations\":{\"summary\":\"分组形态检查\"},\"startsAt\":\"$now\"},{\"labels\":{\"alertname\":\"$REAL_RULE\",\"application\":\"payment-service\",\"severity\":\"warning\"},\"annotations\":{\"summary\":\"分组形态检查\"},\"startsAt\":\"$now\"}]"
+info "已塞入两条同名 ${REAL_RULE}（order-service / payment-service），等 group_wait 10s 分两页推"
+
+pages=0
+for ((i = 0; i < ROUTE_TIMEOUT; i += 3)); do
+  pages=$(OUTFILE="$OUT" NAME="$REAL_RULE" python3 -c '
+import json, os
+out, name = os.environ["OUTFILE"], os.environ["NAME"]
+groups = set()
+try:
+    with open(out, encoding="utf-8") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            payload = item.get("payload") or {}
+            for alert in payload.get("alerts") or []:
+                labels = alert.get("labels") or {}
+                if labels.get("alertname") == name and alert.get("status") == "firing":
+                    groups.add(payload.get("groupKey") or "")
+except OSError:
+    pass
+print(len(groups))
+' 2>/dev/null || echo 0)
+  [ "$pages" -ge 2 ] 2>/dev/null && break
+  sleep 3
+done
+
+report=$(OUTFILE="$OUT" NAME="$REAL_RULE" WANT="$RECEIVER" python3 -c '
+import json, os
+out, name, want = os.environ["OUTFILE"], os.environ["NAME"], os.environ["WANT"]
+apps, keys, problems = {}, set(), []
+try:
+    with open(out, encoding="utf-8") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            payload = item.get("payload") or {}
+            mine = [a for a in (payload.get("alerts") or [])
+                    if (a.get("labels") or {}).get("alertname") == name and a.get("status") == "firing"]
+            if not mine:
+                continue
+            if payload.get("receiver") != want:
+                problems.append("receiver=%r" % payload.get("receiver"))
+            keys.add(payload.get("groupKey") or "")
+            app = (payload.get("groupLabels") or {}).get("application")
+            apps.setdefault(app, 0)
+            apps[app] += len(mine)
+            if len(mine) != 1:
+                problems.append("一页里挤了 %d 条 %s（application=%r）" % (len(mine), name, app))
+except OSError as exc:
+    print("读不到落盘文件：%s" % exc)
+    raise SystemExit(0)
+if set(apps) != {"order-service", "payment-service"}:
+    problems.append("分页里的 application=%r，期望两个服务各一页" % sorted(apps))
+if len(keys) != 2:
+    problems.append("groupKey 只有 %d 个不同值" % len(keys))
+print("；".join(problems) if problems else "")
+' 2>&1)
+if [ -z "$report" ]; then
+  ok "${REAL_RULE} 按 application 分成两页（groupKey 不同、每页一条、receiver=${RECEIVER}）"
+else
+  bad "真实规则的分页不对：${report}"
+fi
+
+# 自造的这两条不能留在 AM 里：它们跟真规则同名，留一天就污染一天
+curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[{\"labels\":{\"alertname\":\"$REAL_RULE\",\"application\":\"order-service\",\"severity\":\"warning\"},\"endsAt\":\"2020-01-01T00:00:00Z\"},{\"labels\":{\"alertname\":\"$REAL_RULE\",\"application\":\"payment-service\",\"severity\":\"warning\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]"
+left=$(count_by_name "$REAL_RULE")
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  [ "$left" = "0" ] && break
+  sleep 1
+  left=$(count_by_name "$REAL_RULE")
+done
+if [ "$left" = "0" ]; then
+  ok "两条自造的 ${REAL_RULE} 已解除，没留在 Alertmanager 里"
+else
+  bad "还有 ${left} 条自造的 ${REAL_RULE} 没清掉——它和真规则同名，会干扰真实告警"
+fi
+
+echo
+echo "== 4. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
 t_resolve=$(date +%s)
 resolve_probes >/dev/null
 left=$(count_probes)
@@ -289,18 +428,13 @@ fi
 
 # 从 AM 里消失 ≠ 群里收到"已恢复"。send_resolved 一旦被改成 false，
 # 故障恢复通知就静默消失，而上面那条断言照样绿——所以解除的那条载荷本身得验。
-elapsed=$(( $(date +%s) - t_resolve ))
-while [ "$elapsed" -lt "$RESOLVED_TIMEOUT" ]; do
-  # 落盘是 json.dumps 默认分隔符，写出来是 `"status": "resolved"`（冒号后带空格）。
-  # 第一版写死 `"status":"resolved"`，grep 永远不中，空转了整个超时——
-  # 断言最后还是绿的，因为后面 python 又读了一遍文件，只是"93s 内"这个数字漏了底
-  if grep -qE '"status"[[:space:]]*:[[:space:]]*"resolved"' "$OUT" 2>/dev/null; then
-    break
-  fi
-  sleep 3
-  elapsed=$(( $(date +%s) - t_resolve ))
-done
-report=$(OUTFILE="$OUT" PROBE="$PROBE_INSTANCE" WANT="$RECEIVER" python3 -c '
+#
+# 判据必须"只看本次探针"：第一版是 `grep -q '"status": "resolved"' "$OUT"`，
+# 整份文件里出现任何一条 resolved 就算到——第三节那两条自造规则的解除通知正好会撞进来，
+# 于是等待提前结束、紧接着的校验又因为"探针没有 resolved"判红，红得莫名其妙。
+elapsed=0
+while :; do
+  report=$(OUTFILE="$OUT" PROBE="$PROBE_INSTANCE" WANT="$RECEIVER" python3 -c '
 import json, os
 out, probe, want = os.environ["OUTFILE"], os.environ["PROBE"], os.environ["WANT"]
 rows = []
@@ -337,6 +471,11 @@ else:
         problems.append("resolved 的 endsAt=%r 是空值或零时刻" % ends)
 print("；".join(problems) if problems else "")
 ' 2>&1)
+  [ -z "$report" ] && break
+  elapsed=$(( $(date +%s) - t_resolve ))
+  [ "$elapsed" -ge "$RESOLVED_TIMEOUT" ] && break
+  sleep 3
+done
 if [ -z "$report" ]; then
   ok "解除通知也推到了（status=resolved、endsAt 有值、receiver=${RECEIVER}，${elapsed}s 内）"
 else
