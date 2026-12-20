@@ -26,6 +26,8 @@ RECEIVER="${RECEIVER:-local-sink}"
 # 同一个指纹在 repeat_interval（1h）内只会推一次，复用 instance 会以为"路由坏了"
 PROBE_INSTANCE="probe-$(date +%s)-$$:0"
 ROUTE_TIMEOUT="${ROUTE_TIMEOUT:-50}"
+# 解除之后那条 resolved 推送：AM 要等 group_interval（本地 30s）才发，留足余量
+RESOLVED_TIMEOUT="${RESOLVED_TIMEOUT:-90}"
 
 pass=0
 fail=0
@@ -269,7 +271,8 @@ else
 fi
 
 echo
-echo "== 3. 收尾：探针不能留在 Alertmanager 里 =="
+echo "== 3. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
+t_resolve=$(date +%s)
 resolve_probes >/dev/null
 left=$(count_probes)
 for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -282,6 +285,62 @@ if [ "$left" = "0" ]; then
 else
   bad "还有 ${left} 条 ${PROBE_NAME} 没解除（AM 要等 resolve_timeout 到点才清，期间会补推一条 resolved）"
   info "残留的探针：$(curl -s -m 3 "$AM/api/v2/alerts" | head -c 200)"
+fi
+
+# 从 AM 里消失 ≠ 群里收到"已恢复"。send_resolved 一旦被改成 false，
+# 故障恢复通知就静默消失，而上面那条断言照样绿——所以解除的那条载荷本身得验。
+elapsed=$(( $(date +%s) - t_resolve ))
+while [ "$elapsed" -lt "$RESOLVED_TIMEOUT" ]; do
+  # 落盘是 json.dumps 默认分隔符，写出来是 `"status": "resolved"`（冒号后带空格）。
+  # 第一版写死 `"status":"resolved"`，grep 永远不中，空转了整个超时——
+  # 断言最后还是绿的，因为后面 python 又读了一遍文件，只是"93s 内"这个数字漏了底
+  if grep -qE '"status"[[:space:]]*:[[:space:]]*"resolved"' "$OUT" 2>/dev/null; then
+    break
+  fi
+  sleep 3
+  elapsed=$(( $(date +%s) - t_resolve ))
+done
+report=$(OUTFILE="$OUT" PROBE="$PROBE_INSTANCE" WANT="$RECEIVER" python3 -c '
+import json, os
+out, probe, want = os.environ["OUTFILE"], os.environ["PROBE"], os.environ["WANT"]
+rows = []
+try:
+    with open(out, encoding="utf-8") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            for alert in (item.get("payload", {}).get("alerts") or []):
+                if (alert.get("labels") or {}).get("instance") == probe:
+                    rows.append((item["payload"], alert))
+except OSError as exc:
+    print("读不到落盘文件：%s" % exc)
+    raise SystemExit(0)
+resolved = [(p, a) for p, a in rows if a.get("status") == "resolved"]
+problems = []
+if not rows:
+    problems.append("落盘里没有本次探针的任何通知")
+elif not resolved:
+    problems.append("只有 firing（%d 条），没有任何 resolved——send_resolved 被关了？" % len(rows))
+else:
+    payload, alert = resolved[0]
+    if payload.get("receiver") != want:
+        problems.append("resolved 的 receiver=%r" % payload.get("receiver"))
+    if payload.get("status") != "resolved":
+        problems.append("载荷顶层 status=%r，单条 alert 是 resolved、整批却不是" % payload.get("status"))
+    ends = alert.get("endsAt") or ""
+    if not ends or ends.startswith("0001-01-01"):
+        problems.append("resolved 的 endsAt=%r 是空值或零时刻" % ends)
+print("；".join(problems) if problems else "")
+' 2>&1)
+if [ -z "$report" ]; then
+  ok "解除通知也推到了（status=resolved、endsAt 有值、receiver=${RECEIVER}，${elapsed}s 内）"
+else
+  bad "解除通知不对：${report}"
 fi
 
 echo
