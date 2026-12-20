@@ -15,6 +15,23 @@ route:
   group_wait: 10s
   group_interval: 30s
   repeat_interval: 1h
+  routes:
+    # 两条子路由是必须的：子路由一旦命中，父路由自己的 receiver 就不再收这份告警了
+    # （continue 只影响"要不要继续看后面的兄弟路由"，不会回落到父路由），
+    # 所以"两个 receiver 各一份"只能显式写成两条。
+    #
+    # 验证用分支：带 bot="true" 的告警，额外送一份给群机器人适配器（scripts/alert-forward.py）
+    - matchers: ['bot="true"']
+      receiver: group-bot
+      continue: true
+      group_wait: 5s
+      group_interval: 30s
+    # 其余告警照旧推到宿主机上的接收端（本地验证用）。
+    # 必须写"能匹配所有告警"的 catch-all：`bot!="true"` 在 alert 真的带 bot="true" 时不匹配，
+    # 于是带 bot 的那条只会给 group-bot —— 想要"两份"就得有一条谁都能接住的路由。
+    # 每条告警都有 alertname，所以用它当 catch-all。
+    - matchers: ['alertname=~".+"']
+      receiver: local-sink
 
 receivers:
   - name: local-sink
@@ -28,12 +45,13 @@ receivers:
   #   ALERT_FEISHU_WEBHOOK=https://open.feishu.cn/open-apis/bot/v2/hook/xxx \
   #       scripts/alert-forward.py            # 监听 :9100/alert
   #
-  # 然后启用下面这段，并把 route.receiver 改成 group-bot：
+  # 下面这段已经启用，挂在 routes 里的 bot="true" 分支上（第 5 节真推一条验它；
+  # 上线时改成 route.receiver: group-bot）：
   #
-  # - name: group-bot
-  #   webhook_configs:
-  #     - url: http://host.docker.internal:9100/alert
-  #       send_resolved: true
+  - name: group-bot
+    webhook_configs:
+      - url: http://host.docker.internal:9100/alert
+        send_resolved: true
   #
   # 投递失败时适配器返回 502，Alertmanager 会按默认策略重试，不会静默丢告警。
   #
