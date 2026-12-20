@@ -3,6 +3,25 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-20（第一百零四轮）：告警里让人去看的那个接口，从来没人打开过
+
+19 条规则的注解里散着 9 个 `GET/POST /internal/...`，是事故当下唯一的线索。这些路径从没被打过：
+改名、挪服务、鉴权把整个 `/internal` 挡掉，配置都看着对，出事那天才发现是 404。
+
+第 4 节从注解里抽出 `(方法, 路径)` 逐条真打：GET 带内部凭证真调、要求 200 且 `"code":200`；
+POST **故意不执行**（重开死信、触发退款重试、恢复定时任务都会改真实状态），改用 `OPTIONS` 看
+`Allow: POST` 验路由存在，再不带凭证 `POST` 一次要求 401。断言 11 → 12 项。
+
+实跑：12/12、退出码 0，9 个入口全部可达（GET 走 :8204/:8205/:8203，POST 全部 401）。
+
+负向：`stuck?maxAttempts=5` → `stuckk?maxAttempts=5` → 只红一条，其余 11 条照绿。
+
+**自己踩到的三个**：① 抽取正则漏中文句号，`{orderNo}。` 把 `。` 一起吞进路径，而 `{orderNo}`
+是自由变量，`probe。` 照样 200——假绿，字符类补 `。` 才对；② `/etc/prometheus/rules.yml` 是 `:ro`
+单文件 bind mount，`docker cp` 报 `device or resource busy`、容器内 `cat >` 报 `Read-only file system`，
+改规则只有一条路：改宿主文件 + `kill -HUP 1`；③ 注解里写着"当前 -Xmx384m"，可 compose 是 320m、
+CI 是 256m，三处对不上——已改成按 `JAVA_OPTS` 描述，`rules_test.yml` 的期望文案同步。
+
 ## 2026-12-20（第一百零三轮）：18 条按 application 分页的告警，有两条根本没这个标签
 
 分组键是 `[alertname, application, instance]`，19 条规则里 18 条靠 `sum by (application)` 出标签。

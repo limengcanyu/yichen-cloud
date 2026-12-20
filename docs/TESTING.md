@@ -4173,3 +4173,40 @@ promtool 的 `exp_labels` 只在写了断言的地方才校验，而 19 条里�
 2. 解除通知的等待条件第一版是 `grep -q '"status": "resolved"' "$OUT"`——**整份文件**里出现任何
    一条 resolved 就算数，第 3 节那两条自造规则的解除通知正好撞进来，等待提前结束、紧接着的校验
    又因为"探针没有 resolved"判红。改成把校验函数本身当轮询条件：只看本次探针的记录。
+
+## 告警里写给运维的入口，得真的能打开
+
+19 条规则的注解里散着 9 个 `GET/POST /internal/...`——那是事故当下唯一的线索（哪个接口看毒单、
+哪个接口重开事件）。这些路径从没人打过：接口改名、挪到别的服务、鉴权把整个 `/internal` 挡掉，
+配置看着都对，出事那天才发现 404。
+
+第 4 节从 `rules.yml` 的注解里把 `(方法, 路径)` 抽出来，逐条真打：
+
+| 入口 | 验法 | 结果 |
+| --- | --- | --- |
+| `GET /internal/orders/stock-release/stuck?maxAttempts=5` | 带 `X-Internal-Key` 真打，要求 200 且 `"code":200` | :8204 200 |
+| `GET /internal/refunds/unsettled` | 同上 | :8205 200 |
+| `GET /internal/orders/events/dead` | 同上 | :8204 200 |
+| `GET /internal/orders/events/summary` | 同上 | :8204 200 |
+| `GET /internal/inventory/logs/{orderNo}` | 占位符换成 `probe` 再打 | :8203 200 |
+| `POST /internal/orders/events/reopen` | **不真打**：`OPTIONS` 看 `Allow: POST`，再不带凭证 `POST` 一次要求 401 | :8204 路由在、401 |
+| `POST /internal/refunds/retry/run` | 同上 | :8205 路由在、401 |
+| `POST /internal/payments/query/job/resume` | 同上 | :8205 路由在、401 |
+| `POST /internal/orders/stock-release/retry` | 同上 | :8204 路由在、401 |
+
+POST 的三条**故意不执行**：重开死信、触发退款重试、恢复定时任务都会改真实状态，验路由存在性够
+了——`OPTIONS` 对不存在的路径回 404、对存在的回 200 + `Allow`，比"不带 key 反正 401"可靠
+（这个服务的安全过滤器在路由之前就把所有 `/internal/**` 挡成 401，光看 401 区分不出路径对不对）。
+
+负向：把 `stuck?maxAttempts=5` 写成 `stuckk?maxAttempts=5` → 只红一条
+`✗ 告警指向的入口打不开：GET /internal/orders/stock-release/stuckk?maxAttempts=5 在 5 个服务端口上都打不开；`，11 通过 1 失败。
+
+**自己踩到的三个**：
+
+1. 抽取正则漏了中文句号：`…/internal/inventory/logs/{orderNo}。` 把 `。` 一起吞进路径，而
+   `{orderNo}` 是自由变量，`probe。` 照样被路由接住回 200——**假绿**。正则字符类补上 `。` 才干净。
+2. `/etc/prometheus/rules.yml` 是 **`:ro` 单文件 bind mount**：`docker cp` 报
+   `device or resource busy`、容器里 `cat >` 报 `Read-only file system`。改规则的正确姿势一直只有
+   一个——**改宿主文件，再 `kill -HUP 1`**（挂载点会看到宿主的新内容）。
+3. 顺带发现注解里写着"当前 -Xmx384m"，可 compose 是 `-Xmx320m`、CI 是 `-Xmx256m`——**三处对不上**。
+   已改成"堆上限见部署时的 JAVA_OPTS：本地 320m、CI 256m"，并把 `rules_test.yml` 的期望文案一起改。
