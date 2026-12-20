@@ -31,6 +31,7 @@ import hmac
 import json
 import os
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -148,6 +149,26 @@ def alert_list(payload):
     return alerts if isinstance(alerts, list) else []
 
 
+def group_tag(payload):
+    """这一页属于谁：AM 的 groupLabels 就是分组键，写进标题里。
+
+    同一次故障按 application 拆成两页时，两条消息原本都只写「共 1 条」——值班的人
+    看不出它们是同一件事的两页、还是两次不同的故障，也看不出哪一页对应哪个服务。
+    """
+    labels = payload.get("groupLabels")
+    if not isinstance(labels, dict):
+        return ""
+    parts = []
+    for key in sorted(labels):
+        if key == "alertname":
+            continue
+        value = flatten(labels[key]).strip()
+        if not value or value == "-":
+            continue
+        parts.append("{}={}".format(key, value[:40]))
+    return " · ".join(parts)
+
+
 def build_text(payload, bold=False):
     """整个 webhook -> 一段纯文本（飞书 text 消息与 dry-run 都用它）"""
     status = payload.get("status", "firing")
@@ -157,6 +178,9 @@ def build_text(payload, bold=False):
     head_line = f"【{head}】共 {len(alerts)} 条"
     if extra:
         head_line += f"（另有 {extra} 条超出上限未列出）"
+    tag = group_tag(payload)
+    if tag:
+        head_line += f" · {tag}"
     blocks, hidden = fit_alerts(payload, lambda a: format_alert(a, bold=bold))
     parts = [head_line]
     for block in blocks:
@@ -180,7 +204,11 @@ def build_dingtalk(payload):
     alerts = alert_list(payload)
     extra = truncated_count(payload)
     blocks, hidden = fit_alerts(payload, format_alert)
-    text = f"## {head}（{len(alerts)} 条）\n\n"
+    tag = group_tag(payload)
+    text = f"## {head}（{len(alerts)} 条）"
+    if tag:
+        text += f" · {tag}"
+    text += "\n\n"
     if extra:
         text += f"> 另有 {extra} 条超出上限未列出（Alertmanager max_alerts）\n\n"
     text += "\n\n---\n\n".join(blocks)
@@ -243,6 +271,20 @@ def deliver(payload):
     return "none", "未配置 webhook"
 
 
+# AM 会同时推好几页（一页一个请求），ThreadingHTTPServer 下几个 handler 并行 print：
+# 一次 print 是"写正文"+"写换行"两次 write，撞一起就成了
+# `收到 firing 1 条[forward] 19:31:36 收到 firing 1 条`——两页挤一行，
+# 按行数断言的人会以为丢了一页，日志本身也没法读。
+SAY_LOCK = threading.Lock()
+
+
+def say(text):
+    """整条日志一次写出去（含换行），并发时不会和别人拼在一行。"""
+    with SAY_LOCK:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+
+
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.path.startswith("/alert"):
@@ -252,25 +294,25 @@ class Handler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            print(f"[forward] 非法 JSON：{exc}", flush=True)
+            say(f"[forward] 非法 JSON：{exc}")
             self.send_error(400, "invalid json")
             return
 
         text = build_text(payload)
         extra = truncated_count(payload)
-        print(f"[forward] {datetime.now().strftime('%H:%M:%S')} 收到 {payload.get('status')} "
-              f"{len(alert_list(payload))} 条"
-              + (f"（另有 {extra} 条被 Alertmanager 截断）" if extra else ""), flush=True)
+        say(f"[forward] {datetime.now().strftime('%H:%M:%S')} 收到 {payload.get('status')} "
+            f"{len(alert_list(payload))} 条"
+            + (f"（另有 {extra} 条被 Alertmanager 截断）" if extra else ""))
         if ARGS.dry_run or ARGS.verbose:
-            print(text, flush=True)
+            say(text)
 
         try:
             channel, result = deliver(payload)
-            print(f"[forward] 已投递 {channel}: {result}", flush=True)
+            say(f"[forward] 已投递 {channel}: {result}")
             body = {"delivered": channel, "result": result}
             code = 200
         except Exception as exc:  # 投递失败要让 Alertmanager 知道，它才好重试
-            print(f"[forward] 投递失败：{exc}", flush=True)
+            say(f"[forward] 投递失败：{exc}")
             body = {"delivered": None, "error": str(exc)}
             code = 502
 

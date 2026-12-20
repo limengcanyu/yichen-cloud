@@ -476,6 +476,30 @@ def main():
         bad("H dry-run 真的不发", "HTTP {}，机器人新增 {} 条，命中={}".format(
             status, len(bot_hits) - before, hit_dry))
 
+    # N 一页属于谁：groupLabels 就是 AM 的分组键，标题里得能看出是哪一页
+    tagged = payload("firing", [alert("YichenProbeGrouped", "yichen-order-service",
+                                      "同一次故障的第一页")])
+    tagged["groupLabels"] = {"alertname": "YichenProbeGrouped",
+                             "application": "yichen-order-service",
+                             "instance": "10.0.0.7:8204"}
+    status, body = http("POST", "http://127.0.0.1:{}/alert".format(GOOD_PORT), tagged)
+    path, text = last_text()
+    problems = []
+    if status != 200 or text is None:
+        problems.append("适配器回了 HTTP {}，机器人侧 {}".format(
+            status, "收到" if text else "没有推送"))
+    else:
+        head = text.splitlines()[0]
+        for must in ("application=yichen-order-service", "instance=10.0.0.7:8204", "·"):
+            if must not in head:
+                problems.append("标题里缺 {!r}（实际 {!r}）".format(must, head))
+        if "alertname=" in head:
+            problems.append("标题里把 alertname 也拼上了，和上一行的告警名重复")
+    if problems:
+        bad("N 标题看得出是哪一页", "；".join(problems))
+    else:
+        ok("N 标题看得出是哪一页", "头行「{}」".format(text.splitlines()[0]))
+
     return finish()
 
 
