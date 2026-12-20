@@ -27,6 +27,11 @@ INTERNAL_KEY="${INTERNAL_KEY:-yichen-internal-dev-key}"
 ADAPTER_PORT="${ADAPTER_PORT:-9100}"
 ADAPTER_LOG="${ADAPTER_LOG:-/tmp/yichen-adapter.log}"
 BOT_PROBE="YichenBotProbe"
+# 截断探针：两条同组告警 + 临时 max_alerts: 1，验 AM 自己在载荷里写的 truncatedAlerts
+TRUNC_PROBE="YichenTruncProbe"
+TRUNC_INSTANCE="trunc-$(date +%s)-$$:0"
+AM_CONF="${AM_CONF:-$ROOT/deploy/alertmanager/alertmanager.yml}"
+AM_CONF_BAK="/tmp/yichen-am-maxalerts.bak.yml"
 # 每次用不同的 instance：Alertmanager 按 fingerprint（labels 全集）去重，
 # 同一个指纹在 repeat_interval（1h）内只会推一次，复用 instance 会以为"路由坏了"
 PROBE_INSTANCE="probe-$(date +%s)-$$:0"
@@ -55,10 +60,20 @@ cleanup() {
     -d "[{\"labels\":{\"alertname\":\"$PROBE_NAME\",\"instance\":\"$PROBE_INSTANCE\",\"severity\":\"info\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
   curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
     -d "[{\"labels\":{\"alertname\":\"$BOT_PROBE\",\"instance\":\"$BOT_INSTANCE\",\"bot\":\"true\",\"severity\":\"info\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
+  curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+    -d "[{\"labels\":{\"alertname\":\"$TRUNC_PROBE\",\"application\":\"yichen-order-service\",\"instance\":\"$TRUNC_INSTANCE\",\"bot\":\"true\",\"pod\":\"probe-a\",\"severity\":\"warning\"},\"endsAt\":\"2020-01-01T00:00:00Z\"},{\"labels\":{\"alertname\":\"$TRUNC_PROBE\",\"application\":\"yichen-order-service\",\"instance\":\"$TRUNC_INSTANCE\",\"bot\":\"true\",\"pod\":\"probe-b\",\"severity\":\"warning\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
   if [ -n "$ADAPTER_PID" ]; then
     kill "$ADAPTER_PID" 2>/dev/null || true
     sleep 0.5
     kill -9 "$ADAPTER_PID" 2>/dev/null || true
+  fi
+  # 第 6 节会临时给 group-bot 加 max_alerts，中途失败也必须还原：
+  # 留着的后果不是"多一条配置"，而是群里每一次都只发 1 条、其余静默
+  if [ -f "$AM_CONF_BAK" ]; then
+    cp "$AM_CONF_BAK" "$AM_CONF"
+    rm -f "$AM_CONF_BAK"
+    curl -s -o /dev/null -X POST "$AM/-/reload" || true
+    printf '  · 已还原 Alertmanager 配置（%s）并热加载\n' "$AM_CONF"
   fi
   if [ -n "$SINK_PID" ]; then
     # TERM 对小脚本不一定生效（实测 kill 之后端口还占着，下一次跑就变成"复用"），直接 KILL
@@ -561,7 +576,99 @@ else
 fi
 
 echo
-echo "== 6. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
+echo "== 6. 一页被 max_alerts 截掉一半时，群文案里得说清少了多少 =="
+# 适配器的 truncated_count() 读的是载荷里的 truncatedAlerts。这个字段到今天为止只在
+# verify-alert-forward.py 的手写 JSON 里出现过——真实 AM 写成什么、放在哪一层、是整数
+# 还是字符串，没人验过。字段名一旦读错，它静默返回 0：群里照常收到一页，被截掉的那
+# 几条谁也不提，而值班的人以为"一页就这些"。
+#
+# 做法：临时给 group-bot 的 webhook 加 max_alerts: 1，塞两条分组键相同、pod 不同的告警
+# （pod 只影响 fingerprint，不影响分组），AM 就会把两条压成一页、只带 1 条、其余计数。
+cp "$AM_CONF" "$AM_CONF_BAK"
+AM_CONF="$AM_CONF" python3 - <<'AMCONF'
+import os
+p = os.environ["AM_CONF"]
+s = open(p, encoding="utf-8").read()
+old = "      - url: http://host.docker.internal:9100/alert\n        send_resolved: true\n"
+if old not in s:
+    raise SystemExit("group-bot 的 webhook 段没找到，max_alerts 加不上去")
+open(p, "w", encoding="utf-8").write(s.replace(old, old + "        max_alerts: 1\n", 1))
+AMCONF
+curl -s -o /dev/null -X POST "$AM/-/reload"
+loaded=""
+for _ in $(seq 1 15); do
+  loaded=$(curl -s -m 3 "$AM/api/v2/status" | grep -c "max_alerts: 1" || true)
+  [ "$loaded" != "0" ] && break
+  sleep 1
+done
+if [ "$loaded" != "0" ]; then
+  info "已临时给 group-bot 加上 max_alerts: 1 并热加载"
+else
+  bad "max_alerts: 1 没热加载进去，这一节验不了（看 api/v2/status 的 config.original）"
+fi
+
+trunc_alert() {
+  printf '{"labels":{"alertname":"%s","application":"yichen-order-service","instance":"%s","bot":"true","pod":"%s","severity":"warning"},"annotations":{"summary":"截断探针-%s-%s"}}' \
+    "$TRUNC_PROBE" "$TRUNC_INSTANCE" "$1" "$1" "$TRUNC_INSTANCE"
+}
+trunc_resolve() {
+  printf '{"labels":{"alertname":"%s","application":"yichen-order-service","instance":"%s","bot":"true","pod":"%s","severity":"warning"},"endsAt":"2020-01-01T00:00:00Z"}' \
+    "$TRUNC_PROBE" "$TRUNC_INSTANCE" "$1"
+}
+t_trunc=$(date +%s)
+# 不能用 `: > "$ADAPTER_LOG"` 清空：适配器是用 `>` 起的，fd 的写偏移还停在老位置，
+# 截断之后它继续往老偏移写，文件前面全是 NUL，grep 会当成二进制、一条都匹配不到。
+# 记下当前字节数，只在"这之后新增的部分"里找。
+LOG_MARK=$(wc -c < "$ADAPTER_LOG" 2>/dev/null | tr -d ' ')
+LOG_MARK=${LOG_MARK:-0}
+adapter_since() { tail -c +$((LOG_MARK + 1)) "$ADAPTER_LOG" 2>/dev/null; }
+curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[$(trunc_alert probe-a),$(trunc_alert probe-b)]"
+info "已塞入两条同组 ${TRUNC_PROBE}（pod=probe-a/probe-b），等 group_wait 5s + 截断后推送"
+
+seen=""
+for _ in $(seq 1 30); do
+  # 必须限定 firing：上一轮遗留的 resolved 通知同样带"被 Alertmanager 截断"这几个字
+  seen=$(adapter_since | grep -c "收到 firing 1 条（另有 1 条被 Alertmanager 截断）" || true)
+  [ "$seen" != "0" ] && break
+  sleep 1
+done
+if [ "$seen" != "0" ]; then
+  line=$(adapter_since | grep "收到 firing 1 条（另有 1 条被 Alertmanager 截断）" | tail -1)
+  ok "适配器读到了真实的 truncatedAlerts（$(($(date +%s) - t_trunc))s：${line#*收到 }）"
+else
+  bad "适配器没读到 truncatedAlerts——真实 AM 把它写在这个字段里，读不到就等于群里永久少报"
+fi
+
+if adapter_since | grep -q "共 1 条（另有 1 条超出上限未列出）" \
+   && adapter_since | grep -q "截断探针-probe-a-${TRUNC_INSTANCE}" \
+   && ! adapter_since | grep -q "截断探针-probe-b-${TRUNC_INSTANCE}"; then
+  ok "群文案写清了「共 1 条（另有 1 条超出上限未列出）」，被截掉的 probe-b 没混进来"
+else
+  bad "群文案没对上：要求「共 1 条（另有 1 条超出上限未列出）」且不出现 probe-b，实际 $(adapter_since | grep -c "共 1 条" || true) 处「共 1 条」"
+fi
+
+# 这一节改的是正式配置文件，验完立刻还原：留着它 = 以后每页都只发 1 条、其余静默
+cp "$AM_CONF_BAK" "$AM_CONF"
+rm -f "$AM_CONF_BAK"
+curl -s -o /dev/null -X POST "$AM/-/reload"
+left_alerts=""
+for _ in $(seq 1 15); do
+  # 只能比 "max_alerts: 1"：config.original 是重新序列化的，默认值 max_alerts: 0 也会打出来
+  left_alerts=$(curl -s -m 3 "$AM/api/v2/status" | grep -c "max_alerts: 1" || true)
+  [ "$left_alerts" = "0" ] && break
+  sleep 1
+done
+if [ "$left_alerts" = "0" ]; then
+  ok "还原干净：生效配置里只剩默认的 max_alerts: 0（AM 会把默认值也序列化出来）"
+else
+  bad "改完没还原：生效配置里还留着 max_alerts，以后每页都只发 1 条"
+fi
+# 解除放在还原之后：resolved 页走同一路由，别让它也吃一次截断
+curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[$(trunc_resolve probe-a),$(trunc_resolve probe-b)]" || true
+
+echo "== 7. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
 t_resolve=$(date +%s)
 resolve_probes >/dev/null
 left=$(count_probes)
