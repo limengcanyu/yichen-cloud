@@ -4132,3 +4132,44 @@ AM 会自己补 `endsAt = now + resolve_timeout`，到点失效；这 1 分钟�
 
 还有一条顺带捡到的：`firing` 记录的 `endsAt` 是 `0001-01-01T00:00:00Z`（AM 的零时刻），
 所以"endsAt 有值"这种判据只在 `resolved` 上才有意义。
+
+## promtool 只管"触没触发"，不管"触发之后带什么标签"
+
+19 条规则里有 18 条靠 `sum by (application)` 出标签，`group_by` 也是
+`[alertname, application, instance]`。可**没有任何一处验过：这些规则真的会带出 `application`**。
+promtool 的 `exp_labels` 只在写了断言的地方才校验，而 19 条里有 2 条压根没有用例。
+
+一查就找到两条：
+
+| 规则 | 原表达式 | 后果 |
+| --- | --- | --- |
+| `YichenOrderSlow` | `histogram_quantile(0.95, sum by (le) (…))` | 连 `application` 一起被 `by` 掉了，`uri` 也没留；哪个服务慢说不出来，只会挤进 `application=""` 那一页 |
+| `YichenRateLimited` | `sum by (route) (…)` | 同上，只剩路由 |
+
+改法：`sum by (le, application, uri)` / `sum by (application, route)`，注解里用
+`{{ $labels.application }}`、`{{ $labels.uri }}` 写清是谁；并给 `YichenOrderSlow` 补上第一条
+用例（order-service 的 `/orders` P95≈4.8s 要报、payment-service 同样 10 QPS 但不报、流量停了要
+自己解除）。用例组从 24 组涨到 25 组。
+
+护栏分两层：
+
+- **静态 lint**（第 1 节）：解析 `rules.yml`，每条规则的表达式里必须有一个 `by (...)` 标签列表
+  含 `application`；唯一例外是抓 `up{...} == 0` 的那条（它带 `instance`，本来就按实例分页）。
+- **端到端**（第 3 节）：塞两条同名真规则 `YichenJvmHeapHigh`，application 分别是
+  `order-service` / `payment-service`，要求**两页**：`groupKey` 不同、每页一条、`receiver` 正确；
+  随后把这两条解除，并断言它们没留在 AM 里（它们和真规则同名，留下来就是污染）。
+
+两个负向：
+
+- `RULES=/tmp/rules-noapp.yml`（把 `by (le, application, uri)` 改回 `by (le)`）→ 只红 lint 一条：
+  `✗ 这些规则的表达式丢了 application：YichenOrderSlow：…`；
+- `group_by` 去掉 `application`（`[alertname, instance]`）→ 只红第 3 节：
+  `✗ 真实规则的分页不对：一页里挤了 2 条 YichenJvmHeapHigh（application=None）；分页里的 application=[None]，期望两个服务各一页；groupKey 只有 1 个不同值`。
+
+**自己写错的两个**：
+
+1. lint 第一版写的是 `if "by (application" in expr`——字符串匹配，`by (le, application, uri)`
+   里 application 排在后面，**改好的规则照样判红**。改成用正则取出每个 `by (...)` 的标签列表再判成员。
+2. 解除通知的等待条件第一版是 `grep -q '"status": "resolved"' "$OUT"`——**整份文件**里出现任何
+   一条 resolved 就算数，第 3 节那两条自造规则的解除通知正好撞进来，等待提前结束、紧接着的校验
+   又因为"探针没有 resolved"判红。改成把校验函数本身当轮询条件：只看本次探针的记录。

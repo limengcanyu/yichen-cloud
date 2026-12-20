@@ -3,6 +3,39 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-20（第一百零三轮）：18 条按 application 分页的告警，有两条根本没这个标签
+
+分组键是 `[alertname, application, instance]`，19 条规则里 18 条靠 `sum by (application)` 出标签。
+可**从没有人验过这些规则真的带出 `application`**：promtool 只在写了 `exp_labels` 的地方较真，
+而 19 条规则里有 2 条没有任何用例。
+
+一查就找到两条：
+
+- `YichenOrderSlow`：`histogram_quantile(0.95, sum by (le) (...))`——`application` 和 `uri` 一起被
+  `by` 掉了。哪个服务慢、哪个接口慢，全说不出来，只会挤进 `application=""` 那一页。
+- `YichenRateLimited`：`sum by (route)`——同上，只剩路由。
+
+修：`sum by (le, application, uri)`、`sum by (application, route)`，注解改成
+`{{ $labels.application }}` / `{{ $labels.uri }}` 指名道姓；给 `YichenOrderSlow` 补第一条用例
+（order-service 的 `/orders` P95≈4.8s 要报、payment-service 同样 10 QPS 不报、流量停下自己解除），
+用例组 24 → 25。
+
+护栏两层：第 1 节加静态 lint（每条规则的 `by (...)` 标签列表里必须有 `application`，唯一例外是
+抓 `up{...} == 0` 的那条）；第 3 节加端到端——塞两条同名真规则 `YichenJvmHeapHigh`（order-service /
+payment-service），要求分两页、每页一条、`groupKey` 不同，随后解除并断言没留在 AM 里。断言 8 → 11 项。
+
+实跑：11/11、退出码 0、46 秒。
+
+负向（各只红一条）：
+- `RULES=/tmp/rules-noapp.yml` 把 `by (le, application, uri)` 改回 `by (le)` → 只红 lint；
+- `group_by` 去掉 `application` → 只红第 3 节，报
+  `一页里挤了 2 条 YichenJvmHeapHigh（application=None）…groupKey 只有 1 个不同值`。
+
+**自己写错的两个**：lint 第一版用 `"by (application" in expr` 做字符串匹配，`by (le, application, uri)`
+里 application 排在后面，改好的规则照样判红；解除通知的等待第一版用 `grep` 搜**整份文件**里的
+resolved，被第 3 节那两条自造规则的解除通知撞进来，等待提前结束、校验立刻判红。前者改成按标签列表
+判成员，后者改成把校验函数本身当轮询条件（只看本次探针）。
+
 ## 2026-12-20（第一百零二轮）：探针从 AM 里消失了，可群里没收到"已恢复"
 
 第一百轮把"探针清干净"钉住了，但那只是 **Alertmanager 自己的账**。`send_resolved` 一旦被
