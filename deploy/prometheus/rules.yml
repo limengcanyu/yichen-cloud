@@ -52,7 +52,7 @@ groups:
       # 就由 Sentinel 的 fallback 写回），告警说不出被限的是哪条路由。这条 counter 由网关的
       # CountingBlockRequestHandler 自报家门，route 就是 routeId，见 docs/design/gateway-429-identity.md
       - alert: YichenRateLimited
-        expr: sum by (route) (rate(yichen_gateway_rate_limited_total{job="yichen-services"}[5m])) > 0.5
+        expr: sum by (application, route) (rate(yichen_gateway_rate_limited_total{job="yichen-services"}[5m])) > 0.5
         for: 5m
         labels:
           severity: warning
@@ -77,14 +77,14 @@ groups:
       - alert: YichenOrderSlow
         expr: |
           histogram_quantile(0.95,
-            sum by (le) (rate(http_server_requests_seconds_bucket{job="yichen-services", uri=~"/orders.*"}[5m]))
+            sum by (le, application, uri) (rate(http_server_requests_seconds_bucket{job="yichen-services", uri=~"/orders.*"}[5m]))
           ) > 1
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "下单接口 P95 超过 1s"
-          description: "近 5 分钟 P95 = {{ $value }}s，检查库存扣减与支付建单的耗时（网关会剥掉 /api 前缀，故按 /orders 匹配）。"
+          summary: "{{ $labels.application }} 下单接口 P95 超过 1s"
+          description: "{{ $labels.application }} 的 {{ $labels.uri }} 近 5 分钟 P95 = {{ $value }}s，检查库存扣减与支付建单的耗时（网关会剥掉 /api 前缀，故按 /orders 匹配）。"
 
   # 业务积压：这类不是"服务挂了"，而是"有单卡住了没人管"。
   # 日志会被刷走，清单要人主动拉，只有指标能持续喊人。

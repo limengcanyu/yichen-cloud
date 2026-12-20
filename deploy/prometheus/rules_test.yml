@@ -57,10 +57,10 @@ tests:
   - interval: 1m
     input_series:
       # 每分钟 120 个 429 = 每秒 2 个，超过 0.5 的阈值；标签来自网关自己的 counter
-      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",route="yichen-auth"}'
+      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",application="gateway",route="yichen-auth"}'
         values: '0+120x20'
       # 另一条路由只被限了 6 个/分钟 = 0.1/秒，不该报
-      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",route="yichen-order-service"}'
+      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",application="gateway",route="yichen-order-service"}'
         values: '0+6x20'
     alert_rule_test:
       - eval_time: 10m
@@ -68,6 +68,7 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
+              application: gateway
               route: yichen-auth
             exp_annotations:
               summary: "网关路由 yichen-auth 持续触发限流"
@@ -101,7 +102,7 @@ tests:
         values: '0x40'
       - series: 'http_server_requests_seconds_count{job="yichen-services",status="200",application="order-service"}'
         values: '0+100x40'
-      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",route="yichen-order-service"}'
+      - series: 'yichen_gateway_rate_limited_total{job="yichen-services",application="gateway",route="yichen-order-service"}'
         values: '0x40'
       - series: 'jvm_memory_used_bytes{job="yichen-services",area="heap",application="order-service"}'
         values: '100x40'
@@ -508,4 +509,35 @@ tests:
       # auth 的 1.5/秒 虽然超阈值，但 uri=UNKNOWN 说不出接口，按设计交给占比规则，这里必须静默
       - eval_time: 20m
         alertname: YichenHttp5xxByUri
+        exp_alerts: []
+
+  # ---------- 27. 下单接口 P95：按服务、接口分开说 ----------
+  - interval: 1m
+    input_series:
+      # order-service 的 /orders：le=1.0 一直是 0，le=5.0 每秒涨 10 个 → P95 落在 (1,5] 桶，约 4.8s
+      - series: 'http_server_requests_seconds_bucket{job="yichen-services",application="order-service",uri="/orders",le="1.0"}'
+        values: '0x20'
+      - series: 'http_server_requests_seconds_bucket{job="yichen-services",application="order-service",uri="/orders",le="5.0"}'
+        values: '0+600x20'
+      - series: 'http_server_requests_seconds_bucket{job="yichen-services",application="order-service",uri="/orders",le="+Inf"}'
+        values: '0+600x20'
+      # payment-service 同样 10 QPS，但全部落在 0.5s 桶里，P95 远低于阈值，不许报
+      - series: 'http_server_requests_seconds_bucket{job="yichen-services",application="payment-service",uri="/orders/query",le="0.5"}'
+        values: '0+600x20'
+      - series: 'http_server_requests_seconds_bucket{job="yichen-services",application="payment-service",uri="/orders/query",le="+Inf"}'
+        values: '0+600x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YichenOrderSlow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              application: order-service
+              uri: /orders
+            exp_annotations:
+              summary: "order-service 下单接口 P95 超过 1s"
+              description: "order-service 的 /orders 近 5 分钟 P95 = 4.8s，检查库存扣减与支付建单的耗时（网关会剥掉 /api 前缀，故按 /orders 匹配）。"
+      # 流量停下来之后要自己解除
+      - eval_time: 24m
+        alertname: YichenOrderSlow
         exp_alerts: []
