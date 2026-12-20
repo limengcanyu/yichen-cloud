@@ -4347,3 +4347,40 @@ def say(text):
 负向：让 `group_tag()` 直接 `return ""`（标题退回 `【告警触发】共 1 条`）→ 只红
 `✗ 分页标题不对：没有一条头行指向 order 那页的 instance；没有一条头行指向 payment 那页的 instance；`，
 19 通过 1 失败。
+
+## 恢复页要能看出"响了多久"，但 API 造出来的探针永远算出 0 秒
+
+解除页和触发页正文原本一模一样（只差标题两个字和 🟢），长列表里很容易被当成"又响了"。
+给每条 resolved 的告警补一行 `持续：4 分 12 秒`（`startsAt` → `endsAt`，支持 秒/分/小时/天 四档）。
+
+三处不能凭直觉写：
+
+1. **firing 的 `endsAt` 不是结束时间**，而是"再评估一次的时刻"（AM 给的是评估时刻 + `resolve_timeout`，
+   永远在未来）。拿它算会写出 `持续：1 分` 这种假时长——所以只对 `status=resolved` 的条目算。
+2. **`endsAt` 早于 `startsAt` 也算不出来**（AM 补 `resolve_timeout` 的边界、手工塞的探针都会这样）。
+   这种宁可不写，也不要写一个负数——值班的人会按这个数判断影响面。
+3. **`POST /api/v2/alerts` 带 `endsAt` 时，AM 会把 `startsAt` 也写成那一刻**。实测落盘里
+   `startsAt == endsAt == 2020-01-01T00:00:00Z`，于是探针的恢复页必然是 `持续：0 秒`。
+   塞一个"5 分钟前的 `startsAt`"也没用，AM 就是重新写记录。**真实时长只有真规则给得出**
+   （`YichenJvmHeapHigh` 那类由评估生成的告警）。
+
+所以断言分两层：`verify-alert-forward.py` 的 O 项用合成载荷验**格式分段**（`4 分 12 秒`、firing 不写、
+`endsAt` 早于 `startsAt` 不写）；第 8 节用本轮真实的解除页验**这一行真的写出来了、格式对**
+（值必然是 `0 秒`，不硬要求非零）。
+
+断言 20 → 21 项（适配器单测 14 → 15 项），实跑 21/21、退出码 0，93 秒。
+
+负向：让 `duration_text()` 直接 `return ""` → 只红
+`✗ 恢复页里没有「持续：N 秒/分/小时/天」——值班的人只能自己去减 startsAt 和 endsAt`，20 通过 1 失败。
+
+## 接收端也有同一个"并行 print 拼一行"的毛病
+
+上一轮给适配器的 stdout 加了锁，这一轮在第 8 节边上翻接收端的日志，看到一模一样的形态：
+
+```text
+[sink] resolved YichenJvmHeapHigh payment-service[sink] resolved YichenBotProbe bot-…:0
+```
+
+`alert-sink.py` 也是 `ThreadingHTTPServer`，同样每个告警一条 `print`——两页同时到就拼在一行。
+按行 grep 的人会以为少了一条。已改成同样的 `SAY_LOCK`（`say()` 整条含换行一次写出去），
+跑完 `grep -c "resolved.*\[sink\]"` 为 0。

@@ -67,7 +67,7 @@ yichen-cloud
 │   ├── verify-config-refresh.py   # 配置热刷新：改 Nacos 阈值不重启即生效（断言容器未重启）
 │   ├── verify-warmup.py           # 生产者预热：Kafka 停着能启动、恢复后第一笔事件不丢
 │   ├── verify-dlt.py              # 死信：两个消费者都进 <topic>.DLT、重放能把订单救回
-│   ├── verify-alert-rules.sh      # 告警：20 项——表达式 + 标签 lint + 路由投递 + 载荷形态 + 真实规则分页 + 运维入口能打开 + 解除通知 + 适配器吃 AM 真载荷 + truncatedAlerts + 分页标题
+│   ├── verify-alert-rules.sh      # 告警：21 项——表达式 + 标签 lint + 路由投递 + 载荷形态 + 真实规则分页 + 运维入口能打开 + 解除通知 + 适配器吃 AM 真载荷 + truncatedAlerts + 分页标题 + 恢复页时长
 │   ├── verify-trace.py            # 链路追踪：一次下单，五方服务必须同属一条 trace
 │   ├── verify-grafana.py          # 看板：数据源/面板/每条查询真的能出数（429 需真限流）
 │   ├── verify-cache.py            # 库存缓存：扣减/回补失效、并发一致性、击穿、穿透、订单自清理
@@ -102,7 +102,7 @@ yichen-cloud
 │   ├── verify-reconcile-schedule.py # 库存对账真的在跑：线程 / 窗口内计数再涨 / 每轮日志 / 水位推到探针（6 项）
 │   ├── verify-scheduler-alerts.py # 调度停摆告警：规则已加载 / 计数器在涨 / 窗口与节拍匹配（5 项）
 │   ├── verify-alert-grouping.py  # 告警分组：同服务同规则合页 / 两服务两页 / 两规则两页（6 项）
-│   ├── verify-alert-forward.py   # 群机器人适配器：飞书/钉钉文案 · 两种加签 · 截断提示 · 缺字段兜底 · 注入压平 · 5000 字符预算 · 失败 502 · dry-run · 标题带分组（14 项）
+│   ├── verify-alert-forward.py   # 群机器人适配器：飞书/钉钉文案 · 两种加签 · 截断提示 · 缺字段兜底 · 注入压平 · 5000 字符预算 · 失败 502 · dry-run · 标题带分组 · 恢复页持续时长（15 项）
 │   ├── verify-metric-coverage.py # 指标覆盖审计：每个 yichen_ 指标都有规则或白名单理由（6 项）
 │   ├── verify-container-health.py # 容器体检：退出 / OOM / 自动重启 / 堆参数写反（5 项）
 │   ├── verify-alert-delivery.py   # 告警链路：触发 → AM 分组 → webhook 收到 → 恢复后解除（5 项）
@@ -322,7 +322,7 @@ python3 scripts/verify-config-refresh.py                     # 配置热刷新�
 python3 scripts/verify-warmup.py                             # 生产者预热：Kafka 停着能起、恢复后首条事件不丢
 python3 scripts/verify-sales.py                              # 商品销量：按件数累加、重投不重复累加
 python3 scripts/verify-dlt.py                                # 死信：进 DLT / 重放救回 / 重放不删消息
-bash    scripts/verify-alert-rules.sh                        # 告警：表达式+标签lint+路由+载荷+分页+运维入口+适配器真载荷+截断+分页（20 项，约 90 秒）
+bash    scripts/verify-alert-rules.sh                        # 告警：表达式+标签lint+路由+载荷+分页+运维入口+适配器真载荷+截断+分页+恢复时长（21 项，约 95 秒）
 python3 scripts/verify-trace.py                              # 链路追踪：五方服务同属一条 trace（2 秒）
 python3 scripts/verify-grafana.py                            # Grafana 看板：面板真的有数（35 秒）
 python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性 + 自清理（50 秒）
@@ -337,7 +337,7 @@ python3 scripts/verify-scheduler-alerts.py                    # 停摆告警不�
 python3 scripts/verify-metric-coverage.py                     # 指标覆盖审计：源码声明 / 线上有样本 / 规则引用 / 白名单四者对得上（6 项，秒级）
 python3 scripts/verify-container-health.py                    # 容器体检：退出 / OOM / 自动重启 / 堆参数 + 内存水位（10 秒）
 python3 scripts/verify-alert-grouping.py                     # 告警分组：一次故障一页、两个服务两页（约 1 分钟，走 AM API 塞探针）
-python3 scripts/verify-alert-forward.py                      # 群机器人适配器：飞书/钉钉文案、加签、截断提示、注入压平、5000 字符预算、失败 502、dry-run、标题带分组（10 秒，14 项）
+python3 scripts/verify-alert-forward.py                      # 群机器人适配器：飞书/钉钉文案、加签、截断提示、注入压平、5000 字符预算、失败 502、dry-run、标题带分组、恢复页持续时长（10 秒，15 项）
 python3 scripts/verify-alert-delivery.py                     # 告警链路真推送到接收端：触发 ~90 秒 + 解除 ~35 秒（5 项，会停 inventory）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
