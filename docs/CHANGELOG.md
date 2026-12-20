@@ -3,6 +3,30 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-20（第一百零二轮）：探针从 AM 里消失了，可群里没收到"已恢复"
+
+第一百轮把"探针清干净"钉住了，但那只是 **Alertmanager 自己的账**。`send_resolved` 一旦被
+改成 `false`，故障恢复通知就静默消失：AM 里照样归零、上一轮的断言照样绿、群里永远等不到
+那条"已恢复"。
+
+先量时序（本地 `group_interval: 30s`）：`firing` 落盘后整 30 秒，`resolved` 到。
+
+修：第三节加一条断言——解除后轮询落盘文件（`RESOLVED_TIMEOUT` 默认 90 秒），要求出现本次
+探针的 `resolved` 记录，并验 `receiver`、载荷**顶层 `status`**、`endsAt` 非空且不是零时刻
+（`0001-01-01T00:00:00Z` 是 AM 对"没有解除时间"的占位，`firing` 记录里就是它）。断言 7 → 8 项。
+
+实跑：8/8、退出码 0，整轮 50 秒，那句打
+`✓ 解除通知也推到了（status=resolved、endsAt 有值、receiver=local-sink，28s 内）`。
+
+负向：`send_resolved: true → false` 热加载 → `7 通过 1 失败`，红的是
+`✗ 解除通知不对：只有 firing（1 条），没有任何 resolved——send_resolved 被关了？`、退出码 1；
+还原后复跑 8/8（`diff -q` 确认文件与备份一致）。
+
+**自己写错的一次**：轮询写的是 `grep -q '"status":"resolved"'`，可落盘走 `json.dumps` 默认
+分隔符，真实形态是 `"status": "resolved"`（冒号后带空格），grep 永远不中。断言最后仍绿，
+因为后面的 python 又读了一遍文件——只是白等满 90 秒，日志里"93s 内"这个数字才漏的底。
+改成 `grep -qE '"status"[[:space:]]*:[[:space:]]*"resolved"'` 后 28 秒返回。
+
 ## 2026-12-19（第一百零一轮）：告警送到了，但它"长什么样"没人验
 
 `verify-alert-rules.sh` 第二节的断言只有一句 `grep -q "$PROBE_INSTANCE" "$OUT"`：探针的

@@ -4108,3 +4108,27 @@ AM 会自己补 `endsAt = now + resolve_timeout`，到点失效；这 1 分钟�
 实测 `groupKey` 的真实形态是 `{}:{alertname="YichenRouteProbe", instance="probe-…"}`，
 前半段是路由匹配器的哈希，**receiver 不在里面**（它是独立字段）。断言要按数据的真实形态写，
 不能按"我以为它长这样"写。
+
+## 「从 AM 里消失」不等于「群里收到已恢复」
+
+上一节保证探针解除后 Alertmanager 里归零。可是**归零只是 AM 自己的账**：`send_resolved`
+一旦被改成 `false`，群里永远不会收到"已恢复"，而上一条断言照样绿。实测时序（本地
+`group_interval: 30s`）：`firing` 落盘后 30 秒，`resolved` 那条到。
+
+现在的第三节多一条断言：解除后轮询落盘文件（最多 `RESOLVED_TIMEOUT`，默认 90 秒），
+要求出现本次探针的 `resolved` 记录，并验 `receiver`、**载荷顶层 `status`**、以及 `endsAt`
+不是空值 / 零时刻（`0001-01-01…` 是 AM 对"没解除时间"的占位）。
+
+负向：`send_resolved: true → false` 热加载 → `7 通过 1 失败`，红的是
+`✗ 解除通知不对：只有 firing（1 条），没有任何 resolved——send_resolved 被关了？`，退出码 1；
+还原后复跑 8/8。
+
+**自己写错的一次（这轮的第二次）**：轮询用的是 `grep -q '"status":"resolved"'`，而落盘是
+`json.dumps` 默认分隔符，实际写出来是 `"status": "resolved"`——**冒号后有一个空格**，grep
+永远不中。表现很阴：断言最后的 python 校验又读了一遍文件、结论是对的，只是等满了整个
+90 秒超时，日志里那句"93s 内"才把这个空转暴露出来。改成
+`grep -qE '"status"[[:space:]]*:[[:space:]]*"resolved"'` 后 28 秒就返回。
+**拿字符串去匹配 JSON，得按真实序列化形态写**，或者干脆用解析器。
+
+还有一条顺带捡到的：`firing` 记录的 `endsAt` 是 `0001-01-01T00:00:00Z`（AM 的零时刻），
+所以"endsAt 有值"这种判据只在 `resolved` 上才有意义。
