@@ -24,6 +24,9 @@ PROBE_NAME="YichenRouteProbe"
 RECEIVER="${RECEIVER:-local-sink}"
 RULES="${RULES:-$ROOT/deploy/prometheus/rules.yml}"
 INTERNAL_KEY="${INTERNAL_KEY:-yichen-internal-dev-key}"
+ADAPTER_PORT="${ADAPTER_PORT:-9100}"
+ADAPTER_LOG="${ADAPTER_LOG:-/tmp/yichen-adapter.log}"
+BOT_PROBE="YichenBotProbe"
 # 每次用不同的 instance：Alertmanager 按 fingerprint（labels 全集）去重，
 # 同一个指纹在 repeat_interval（1h）内只会推一次，复用 instance 会以为"路由坏了"
 PROBE_INSTANCE="probe-$(date +%s)-$$:0"
@@ -50,6 +53,13 @@ cleanup() {
   # 探针告警必须解除，否则 Alertmanager 会按 repeat_interval 每小时重推一次
   curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
     -d "[{\"labels\":{\"alertname\":\"$PROBE_NAME\",\"instance\":\"$PROBE_INSTANCE\",\"severity\":\"info\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
+  curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+    -d "[{\"labels\":{\"alertname\":\"$BOT_PROBE\",\"instance\":\"$BOT_INSTANCE\",\"bot\":\"true\",\"severity\":\"info\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
+  if [ -n "$ADAPTER_PID" ]; then
+    kill "$ADAPTER_PID" 2>/dev/null || true
+    sleep 0.5
+    kill -9 "$ADAPTER_PID" 2>/dev/null || true
+  fi
   if [ -n "$SINK_PID" ]; then
     # TERM 对小脚本不一定生效（实测 kill 之后端口还占着，下一次跑就变成"复用"），直接 KILL
     kill "$SINK_PID" 2>/dev/null || true
@@ -483,7 +493,75 @@ else
 fi
 
 echo
-echo "== 5. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
+echo "== 5. 适配器吃的是不是 Alertmanager 真推过来的那份载荷 =="
+# verify-alert-forward.py 用假机器人喂手写的 JSON，验的是"翻译逻辑"。
+# 可真到了线上，适配器手里那份 JSON 是 AM 自己序列化的——字段名、空值、截断字段
+# 都可能不一样。这里让 AM 真推一条过来（route 里 bot="true" 的 continue 分支）。
+start_adapter() {
+  local busy
+  busy=$(lsof -nP -iTCP:"$ADAPTER_PORT" -sTCP:LISTEN -t 2>/dev/null || true)
+  [ -n "$busy" ] && kill -9 "$busy" 2>/dev/null
+  : > "$ADAPTER_LOG" 2>/dev/null || true
+  # --dry-run：只翻译不发群，验证的是"能不能读懂 AM 的载荷"，不是再验一遍投递
+  nohup python3 "$ROOT/scripts/alert-forward.py" --port "$ADAPTER_PORT" --dry-run --verbose \
+    --feishu http://127.0.0.1:9/none >"$ADAPTER_LOG" 2>&1 &
+  ADAPTER_PID=$!
+  local cur=""
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 0.5
+    cur=$(lsof -nP -iTCP:"$ADAPTER_PORT" -sTCP:LISTEN -t 2>/dev/null || true)
+    [ "$cur" = "$ADAPTER_PID" ] && return 0
+  done
+  return 1
+}
+if start_adapter; then
+  BOT_INSTANCE="bot-$(date +%s)-$$:0"
+  info "适配器已起来（pid ${ADAPTER_PID}，:${ADAPTER_PORT}，--dry-run 只翻译）"
+  now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+    -d "[{\"labels\":{\"alertname\":\"$BOT_PROBE\",\"instance\":\"$BOT_INSTANCE\",\"bot\":\"true\",\"severity\":\"info\"},\"annotations\":{\"summary\":\"适配器载荷检查\"},\"startsAt\":\"$now\"}]"
+  got=0
+  for ((i = 0; i < ROUTE_TIMEOUT; i += 2)); do
+    if grep -q "$BOT_INSTANCE" "$ADAPTER_LOG" 2>/dev/null; then
+      got=1
+      break
+    fi
+    sleep 2
+  done
+  if [ "$got" = "1" ] && grep -q '收到 firing 1 条' "$ADAPTER_LOG" 2>/dev/null \
+    && grep -q '适配器载荷检查' "$ADAPTER_LOG" 2>/dev/null \
+    && grep -q '已投递 feishu' "$ADAPTER_LOG" 2>/dev/null; then
+    ok "适配器读懂了 AM 真推的载荷（收到 firing 1 条 · 正文含 summary · 已翻译并投递 feishu）"
+  else
+    bad "适配器没吃到或没读懂 AM 的载荷（日志尾 3 行：$(tail -3 "$ADAPTER_LOG" 2>/dev/null | tr '\n' ' ' | head -c 240)）"
+  fi
+  # continue: true 的意义就在这里：同一条告警，本地 sink 也得收到一份。
+  # 父路由的 group_wait 是 10s，比分支那 5s 晚——不等着测就是自己写出的假红
+  sink_got=0
+  for ((i = 0; i < ROUTE_TIMEOUT; i += 2)); do
+    if grep -q "$BOT_INSTANCE" "$OUT" 2>/dev/null; then
+      sink_got=1
+      break
+    fi
+    sleep 2
+  done
+  if [ "$sink_got" = "1" ]; then
+    ok "continue 生效：同一条告警本地接收端也收到了（两个 receiver 各一份）"
+  else
+    bad "本地接收端没收到带 bot=\"true\" 的告警——路由写成 continue: false 了？"
+  fi
+  # 解除要发出去、还要被两个 receiver 各收一份，AM 才肯把它摘掉——下面的第 6 节
+  # 反正要等 ~30s 的 resolved 通知，那时候再来核对它真的没了，不额外花时间。
+  curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+    -d "[{\"labels\":{\"alertname\":\"$BOT_PROBE\",\"instance\":\"$BOT_INSTANCE\",\"bot\":\"true\",\"severity\":\"info\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]"
+  info "已解除 ${BOT_PROBE}，留到第 6 节一起核对它真的被摘掉"
+else
+  bad "适配器没起来（:${ADAPTER_PORT} 上答话的 pid 不是刚起的 ${ADAPTER_PID}）"
+  info "日志尾行：$(tail -1 "$ADAPTER_LOG" 2>/dev/null | head -c 200)"
+fi
+
+echo
+echo "== 6. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
 t_resolve=$(date +%s)
 resolve_probes >/dev/null
 left=$(count_probes)
@@ -553,6 +631,20 @@ if [ -z "$report" ]; then
   ok "解除通知也推到了（status=resolved、endsAt 有值、receiver=${RECEIVER}，${elapsed}s 内）"
 else
   bad "解除通知不对：${report}"
+fi
+
+# 顺手把第 5 节那条也核掉：它要在两个 receiver 上都发完 resolved 才被摘掉，这时候刚好到点
+left=$(count_by_name "$BOT_PROBE")
+t_left=$(date +%s)
+for _ in $(seq 1 30); do
+  [ "$left" = "0" ] && break
+  sleep 1
+  left=$(count_by_name "$BOT_PROBE")
+done
+if [ "$left" = "0" ]; then
+  ok "${BOT_PROBE} 也已摘掉（含等 resolved 通知的那 $(($(date +%s) - t_left))s）"
+else
+  bad "还有 ${left} 条 ${BOT_PROBE} 挂在 Alertmanager 里，会按 repeat_interval 重推"
 fi
 
 echo
