@@ -32,6 +32,8 @@ TRUNC_PROBE="YichenTruncProbe"
 TRUNC_INSTANCE="trunc-$(date +%s)-$$:0"
 AM_CONF="${AM_CONF:-$ROOT/deploy/alertmanager/alertmanager.yml}"
 AM_CONF_BAK="/tmp/yichen-am-maxalerts.bak.yml"
+# 分页探针：同一条规则在两个服务上响，AM 拆两页，验适配器两页的标题能不能各自对上谁
+PAGE_PROBE="YichenPageProbe"
 # 每次用不同的 instance：Alertmanager 按 fingerprint（labels 全集）去重，
 # 同一个指纹在 repeat_interval（1h）内只会推一次，复用 instance 会以为"路由坏了"
 PROBE_INSTANCE="probe-$(date +%s)-$$:0"
@@ -62,6 +64,25 @@ cleanup() {
     -d "[{\"labels\":{\"alertname\":\"$BOT_PROBE\",\"instance\":\"$BOT_INSTANCE\",\"bot\":\"true\",\"severity\":\"info\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
   curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
     -d "[{\"labels\":{\"alertname\":\"$TRUNC_PROBE\",\"application\":\"yichen-order-service\",\"instance\":\"$TRUNC_INSTANCE\",\"bot\":\"true\",\"pod\":\"probe-a\",\"severity\":\"warning\"},\"endsAt\":\"2020-01-01T00:00:00Z\"},{\"labels\":{\"alertname\":\"$TRUNC_PROBE\",\"application\":\"yichen-order-service\",\"instance\":\"$TRUNC_INSTANCE\",\"bot\":\"true\",\"pod\":\"probe-b\",\"severity\":\"warning\"},\"endsAt\":\"2020-01-01T00:00:00Z\"}]" || true
+  # 分页探针有两条（两个 instance），解除要按 AM 里实际挂着的 labels 逐条来
+  curl -s -m 5 "$AM/api/v2/alerts" | AMURL="$AM" NAME="$PAGE_PROBE" python3 -c '
+import json, os, sys, urllib.request
+am, name = os.environ["AMURL"], os.environ["NAME"]
+try:
+    alerts = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+mine = [a for a in alerts if (a.get("labels") or {}).get("alertname") == name]
+if not mine:
+    sys.exit(0)
+body = json.dumps([{"labels": a["labels"], "endsAt": "2020-01-01T00:00:00Z"} for a in mine]).encode()
+req = urllib.request.Request(am + "/api/v2/alerts", data=body, method="POST")
+req.add_header("Content-Type", "application/json")
+try:
+    urllib.request.urlopen(req, timeout=5).read()
+except Exception:
+    pass
+' 2>/dev/null || true
   if [ -n "$ADAPTER_PID" ]; then
     kill "$ADAPTER_PID" 2>/dev/null || true
     sleep 0.5
@@ -668,7 +689,63 @@ fi
 curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
   -d "[$(trunc_resolve probe-a),$(trunc_resolve probe-b)]" || true
 
-echo "== 7. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
+echo "== 7. 同一次故障拆成两页时，两条消息各自标明自己是哪一页 =="
+# 分组键是 [alertname, application, instance]，同一条规则在两个服务上响，AM 会拆成两页。
+# 适配器对每页各发一条消息——但以前两条消息的头行都是`【告警触发】共 1 条`，长得一模一样：
+# 值班的人既看不出它们是同一件事的两页，也看不出哪页对应哪个服务，回滚时只能去翻 AM。
+PAGE_ORDER_INSTANCE="page-$(date +%s)-$$-order"
+PAGE_PAY_INSTANCE="page-$(date +%s)-$$-pay"
+page_alert() {
+  printf '{"labels":{"alertname":"%s","application":"%s","instance":"%s","bot":"true","severity":"warning"},"annotations":{"summary":"分页探针 %s"}}' \
+    "$PAGE_PROBE" "$1" "$2" "$1"
+}
+page_resolve() {
+  printf '{"labels":{"alertname":"%s","application":"%s","instance":"%s","bot":"true","severity":"warning"},"endsAt":"2020-01-01T00:00:00Z"}' \
+    "$PAGE_PROBE" "$1" "$2"
+}
+PAGE_MARK=$(wc -c < "$ADAPTER_LOG" 2>/dev/null | tr -d ' ')
+PAGE_MARK=${PAGE_MARK:-0}
+page_since() { tail -c +$((PAGE_MARK + 1)) "$ADAPTER_LOG" 2>/dev/null; }
+
+t_page=$(date +%s)
+curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[$(page_alert yichen-order-service "$PAGE_ORDER_INSTANCE"),$(page_alert yichen-payment-service "$PAGE_PAY_INSTANCE")]"
+info "已塞入两条 ${PAGE_PROBE}（order / payment 各一条，分组键不同 → 两页）"
+
+pages=""
+for _ in $(seq 1 30); do
+  pages=$(page_since | grep -c "收到 firing 1 条") || true
+  [ "${pages:-0}" -ge 2 ] && break
+  sleep 1
+done
+if [ "${pages:-0}" -eq 2 ]; then
+  ok "两页各发了一条（${pages} 次 firing，每次 1 条，$(($(date +%s) - t_page))s；没被合成一条、也没丢一页）"
+else
+  bad "应该收到 2 次 firing、每次 1 条，实际 ${pages:-0} 次——AM 拆成两页了，适配器这边却没各发一条"
+fi
+
+# 每页的头行必须只带自己的 application：串页比不带更糟，会把值班的人指到另一个服务
+order_head=$(page_since | grep "^【告警触发】" | grep "$PAGE_ORDER_INSTANCE" || true)
+pay_head=$(page_since | grep "^【告警触发】" | grep "$PAGE_PAY_INSTANCE" || true)
+crossed=$(page_since | grep "^【告警触发】" | grep "$PAGE_ORDER_INSTANCE" | grep -c "yichen-payment-service" || true)
+report=""
+[ -z "$order_head" ] && report="${report}没有一条头行指向 order 那页的 instance；"
+[ -z "$pay_head" ] && report="${report}没有一条头行指向 payment 那页的 instance；"
+[ -n "$order_head" ] && [ "$(printf '%s' "$order_head" | grep -c 'application=yichen-order-service' || true)" = "0" ] \
+  && report="${report}order 那页的标题里没写 application；"
+[ -n "$pay_head" ] && [ "$(printf '%s' "$pay_head" | grep -c 'application=yichen-payment-service' || true)" = "0" ] \
+  && report="${report}payment 那页的标题里没写 application；"
+[ "${crossed:-0}" != "0" ] && report="${report}order 那页的标题里串进了 payment 的 application；"
+if [ -z "$report" ]; then
+  ok "每页标题只带自己的 application（order 页：${order_head#【告警触发】}／payment 页：${pay_head#【告警触发】}）"
+else
+  bad "分页标题不对：${report}"
+fi
+
+curl -s -o /dev/null -X POST "$AM/api/v2/alerts" -H 'Content-Type: application/json' \
+  -d "[$(page_resolve yichen-order-service "$PAGE_ORDER_INSTANCE"),$(page_resolve yichen-payment-service "$PAGE_PAY_INSTANCE")]" || true
+
+echo "== 8. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
 t_resolve=$(date +%s)
 resolve_probes >/dev/null
 left=$(count_probes)
