@@ -3,6 +3,36 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-20（第一百零五轮）：适配器验的是手写载荷，不是 Alertmanager 发的
+
+`scripts/verify-alert-forward.py` 13 项全绿——飞书签名、钉钉加签、截断、注入压平、字符预算都验了。
+可它喂给适配器的 JSON 是**手写的**：结构由人脑里的"AM 大概发什么"决定。真实 AM 多带
+`receiver`/`groupLabels`/`groupKey`/`status`/`externalURL`/`truncatedAlerts`，`annotations` 的键
+也是规则里怎么写就怎么来。字段名一旦对不上，适配器 `KeyError` 静默跳过，群里一条都没有。
+
+这一轮让 AM **真推一条**到适配器：`alertmanager.yml` 启用 `group-bot` receiver（`http://host.docker.internal:9100/alert`、
+`send_resolved: true`），在 `routes` 下加两条子路由——`bot="true"` → `group-bot`（`continue: true`、
+`group_wait: 5s`）、`alertname=~".+"` → `local-sink` 兜底。脚本第 5 节起一个 `--dry-run --verbose`
+的适配器（只翻译、不发群），塞一条带 `bot="true"` 的 `YichenBotProbe`，断言日志里有"收到 firing 1 条"、
+有 summary 正文、有"已投递 feishu"，再断言本地接收端**也**收到同一份。断言 12 → 15 项。
+
+实跑：15/15、退出码 0、**48 秒**。
+
+负向两条：① `continue: true` → `false` → 只红 `✗ 本地接收端没收到带 bot="true" 的告警——路由写成
+continue: false 了？`，14 通过 1 失败；② `group-bot` 的 url 改到死端口 `:9109` → 只红
+`✗ 适配器没吃到或没读懂 AM 的载荷（日志尾 3 行：…）`，14 通过 1 失败。
+
+**AM 语义实测（配置时最容易想错的）**：子路由命中后**父路由自己的 receiver 就不收了**，`continue`
+只影响"继续看后面的兄弟路由"，不会回落到父路由——两条链路各收一份，必须靠子路由 `continue: true`
+加一条 catch-all；负向匹配 `bot!="true"` 也接不住带 `bot="true"` 的告警（负向匹配器匹配"标签不存在"，
+不匹配"标签有值但不是 true"），catch-all 用 `alertname=~".+"` 才对。
+
+**自己踩到的三个**：① 在第 5 节里写"解除后 10 秒内状态变 resolved"——AM 按 `group_interval` 的节拍
+（30s 一拍）处理告警，状态翻得比 curl 慢，实测红在 `状态还是 active`；改成第 5 节只解除、第 6 节
+等 resolved 通知时顺手核对摘除，不加时间（走两条路由的告警要 ~50s 才摘掉）；② `cleanup` 忘了
+`kill -9` 适配器，它会占着 :9100，下一轮第 5 节直接起不来；③ 子路由 `group_wait: 5s`、父路由 10s，
+"两边都收到"的等待窗口得按慢的那条给，否则稳定假红。
+
 ## 2026-12-20（第一百零四轮）：告警里让人去看的那个接口，从来没人打开过
 
 19 条规则的注解里散着 9 个 `GET/POST /internal/...`，是事故当下唯一的线索。这些路径从没被打过：

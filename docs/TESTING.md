@@ -4210,3 +4210,56 @@ POST 的三条**故意不执行**：重开死信、触发退款重试、恢复�
    一个——**改宿主文件，再 `kill -HUP 1`**（挂载点会看到宿主的新内容）。
 3. 顺带发现注解里写着"当前 -Xmx384m"，可 compose 是 `-Xmx320m`、CI 是 `-Xmx256m`——**三处对不上**。
    已改成"堆上限见部署时的 JAVA_OPTS：本地 320m、CI 256m"，并把 `rules_test.yml` 的期望文案一起改。
+
+## 适配器读的那份载荷，得是 Alertmanager 真推过来的
+
+`verify-alert-forward.py` 的 13 项全绿，可它喂进去的 JSON 是**手写的**：`{"alerts": [{"labels": …,
+"annotations": {"summary": …}}]}`。这套结构是人脑里的 AM 载荷，不是 AM 真发出来的那份。真实 AM 会
+多带 `receiver`、`groupLabels`、`groupKey`、`status`、`externalURL`、`truncatedAlerts`，
+`annotations` 的键也是"规则里怎么写就怎么来"——`{{ $labels.uri }}` 渲染完是 `/orders` 还是
+`/orders/{orderNo}` 全看标签。字段名一旦对不上，适配器读到 `KeyError` 就静默跳过，群里一条也没有。
+
+所以第 5 节换成"让 AM 真推一条到适配器"：
+
+```text
+塞 YichenBotProbe（labels 带 bot="true" + instance）
+  → AM 按 routes 里的 bot="true" 子路由推到 :9100
+  → 适配器 --dry-run --verbose：只翻译、只打日志、不发群
+  → 断言日志里有"收到 firing 1 条"、有 summary 正文、有"已投递 feishu"
+```
+
+断言 12 → 15 项，实跑 15/15、退出码 0，48 秒。
+
+### 子路由一旦命中，父路由的 receiver 就不收了
+
+这是配这条链路时最反直觉的一处。`route.receiver: local-sink` 是所有告警的兜底，可只要某条子路由
+命中，**父路由自己的 receiver 就不再收这份告警**——`continue: true` 只表示"继续看后面的兄弟路由"，
+不是"回头也给父路由发一份"。所以：
+
+- 想两条链路各收一份，子路由要显式 `continue: true`，且最后得有一条 **catch-all**
+  （`matchers: ['alertname=~".+"']` → `local-sink`）把"没走 bot 分支"的告警接回去；
+- 负向匹配（`bot!="true"`）看着更自然，但 AM 的负向匹配器**匹配"标签不存在"、不匹配"标签有值但不是
+  true"**——带 `bot="true"` 的告警在这里就是不匹配，catch-all 用 `alertname=~".+"` 才稳。
+
+第 5 节的第二条断言就是验这个：适配器收到之后，**本地接收端也必须收到同一份**。负向 `continue: false`
+→ 只红一条 `✗ 本地接收端没收到带 bot="true" 的告警——路由写成 continue: false 了？`，14 通过 1 失败。
+
+### 摘除不是"解除"的同义词
+
+`YichenBotProbe` 走两条路由，AM 要等 **resolved 通知在两个 receiver 上都发完**才把它从
+`/api/v2/alerts` 摘掉，实测 ~50s。第 5 节不在这儿等，解除完打个 `· 已解除 … 留到第 6 节`；
+第 6 节本来就要等 ~30s 的 resolved 通知，顺手在同一时刻核对它真的没了——不额外花时间。
+
+（一开始在第 5 节里写"解除后 10 秒内状态变 resolved"是错的：AM 是**按 group_interval 的节拍**处理
+告警的，30s 一拍，状态翻得比 curl 慢得多，实测直接红在 `状态还是 active`。）
+
+### 自己踩到的
+
+1. 适配器没吃到东西时的日志尾只有 `[forward] 监听 :9100，渠道 feishu（dry-run）`——一行都没进来，
+   和"进来了但没读懂"是两种故障。负向 `group-bot` 的 url 改成死端口 `:9109` 就是这种：
+   只红 `✗ 适配器没吃到或没读懂 AM 的载荷（日志尾 3 行：…）`，14 通过 1 失败。
+2. `cleanup` 里要额外 `kill -9` 适配器：它和接收端一样是 `nohup python3 &` 起来的，`kill`（TERM）
+   对小 python 脚本不生效，不补 `-9` 会留下占 :9100 的孤儿，下一轮第 5 节就起不来。
+3. 在子路由里写 `group_wait: 5s`、父路由保持 10s 之后，"同一条告警进了两个 receiver"这件事
+   **两边的时序不一样**：适配器 5s 就到，本地接收端要等到 10s。断言"两边都收到"时，等待窗口要按
+   慢的那条给（`ROUTE_TIMEOUT`），否则会稳定地假红一次。

@@ -67,7 +67,7 @@ yichen-cloud
 │   ├── verify-config-refresh.py   # 配置热刷新：改 Nacos 阈值不重启即生效（断言容器未重启）
 │   ├── verify-warmup.py           # 生产者预热：Kafka 停着能启动、恢复后第一笔事件不丢
 │   ├── verify-dlt.py              # 死信：两个消费者都进 <topic>.DLT、重放能把订单救回
-│   ├── verify-alert-rules.sh      # 告警：12 项——表达式 + 标签 lint + 路由投递 + 载荷形态 + 真实规则分页 + 运维入口能打开 + 解除通知
+│   ├── verify-alert-rules.sh      # 告警：15 项——表达式 + 标签 lint + 路由投递 + 载荷形态 + 真实规则分页 + 运维入口能打开 + 解除通知 + 适配器吃 AM 真载荷
 │   ├── verify-trace.py            # 链路追踪：一次下单，五方服务必须同属一条 trace
 │   ├── verify-grafana.py          # 看板：数据源/面板/每条查询真的能出数（429 需真限流）
 │   ├── verify-cache.py            # 库存缓存：扣减/回补失效、并发一致性、击穿、穿透、订单自清理
@@ -322,7 +322,7 @@ python3 scripts/verify-config-refresh.py                     # 配置热刷新�
 python3 scripts/verify-warmup.py                             # 生产者预热：Kafka 停着能起、恢复后首条事件不丢
 python3 scripts/verify-sales.py                              # 商品销量：按件数累加、重投不重复累加
 python3 scripts/verify-dlt.py                                # 死信：进 DLT / 重放救回 / 重放不删消息
-bash    scripts/verify-alert-rules.sh                        # 告警：表达式+标签lint+路由+载荷+分页+运维入口（12 项，约 50 秒）
+bash    scripts/verify-alert-rules.sh                        # 告警：表达式+标签lint+路由+载荷+分页+运维入口+适配器真载荷（15 项，约 50 秒）
 python3 scripts/verify-trace.py                              # 链路追踪：五方服务同属一条 trace（2 秒）
 python3 scripts/verify-grafana.py                            # Grafana 看板：面板真的有数（35 秒）
 python3 scripts/verify-cache.py                              # 库存缓存：扣减/回补失效 + 并发一致性 + 自清理（50 秒）
