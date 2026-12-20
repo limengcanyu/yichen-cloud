@@ -500,6 +500,30 @@ def main():
     else:
         ok("N 标题看得出是哪一页", "头行「{}」".format(text.splitlines()[0]))
 
+    # O 恢复页要写出"持续了多久"，触发页不能拿未来的 endsAt 算出假时长
+    recovered = alert("YichenProbeRecovered", "yichen-order-service", "已经恢复了",
+                      status="resolved")
+    recovered["startsAt"] = "2026-12-20T09:30:00.000Z"
+    recovered["endsAt"] = "2026-12-20T09:34:12.000Z"
+    http("POST", "http://127.0.0.1:{}/alert".format(GOOD_PORT), payload("resolved", [recovered]))
+    _, resolved_text = last_text()
+    firing_like = alert("YichenProbeStillFiring", "yichen-order-service", "还在响")
+    firing_like["startsAt"] = "2026-12-20T09:30:00.000Z"
+    firing_like["endsAt"] = "2026-12-20T09:31:00.000Z"  # AM 给 firing 的就是评估时刻 + resolve_timeout
+    http("POST", "http://127.0.0.1:{}/alert".format(GOOD_PORT), payload("firing", [firing_like]))
+    _, firing_text = last_text()
+    problems = []
+    if not resolved_text or "持续：4 分 12 秒" not in resolved_text:
+        problems.append("恢复页里没有「持续：4 分 12 秒」（实际 {!r}）".format(
+            (resolved_text or "").splitlines()[-1:]))
+    if firing_text and "持续：" in firing_text:
+        problems.append("触发页也写了「持续：」，那是拿未来的 endsAt 算出来的假时长")
+    if problems:
+        bad("O 恢复页写持续时长、触发页不写", "；".join(problems))
+    else:
+        ok("O 恢复页写持续时长、触发页不写", "恢复页尾行「{}」，触发页无「持续：」".format(
+            resolved_text.splitlines()[-1]))
+
     return finish()
 
 

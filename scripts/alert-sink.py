@@ -14,10 +14,22 @@ import argparse
 import json
 import os
 import sys
+import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ARGS = None
+
+
+# 适配器那边踩过的坑：ThreadingHTTPServer 下 print 的"正文 + 换行"是两次 write，
+# 两页同时进来就会拼成 `[sink] resolved A[sink] resolved B`，按行看的人以为少了一条。
+SAY_LOCK = threading.Lock()
+
+
+def say(text):
+    with SAY_LOCK:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -30,7 +42,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError as exc:
-            print(f"[sink] 收到非法 JSON：{exc}", flush=True)
+            say(f"[sink] 收到非法 JSON：{exc}")
             self.send_error(400, "invalid json")
             return
 
@@ -41,11 +53,10 @@ class Handler(BaseHTTPRequestHandler):
         # 打印人眼可读的一行摘要，方便边跑边看
         for alert in payload.get("alerts", []):
             labels = alert.get("labels", {})
-            print(
+            say(
                 f"[sink] {alert.get('status', '?'):8s} "
                 f"{labels.get('alertname', '?')} "
                 f"{labels.get('instance') or labels.get('application', '')}",
-                flush=True,
             )
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -77,7 +88,7 @@ def main():
         with open(ARGS.out, "a", encoding="utf-8"):
             pass
     except OSError as exc:
-        print(f"[sink] 无法写入 {ARGS.out}：{exc}", flush=True)
+        say(f"[sink] 无法写入 {ARGS.out}：{exc}")
         return 2
 
     server = ThreadingHTTPServer(("0.0.0.0", ARGS.port), Handler)

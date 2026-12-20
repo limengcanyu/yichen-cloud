@@ -100,6 +100,49 @@ def fit_alerts(payload, render_one):
     return parts, 0
 
 
+def _parse_ts(value):
+    """AM 的时间是 RFC3339（带 Z、可能带纳秒）。解析不了就回 None，绝不抛。"""
+    text = flatten(value or "").strip()
+    if not text or text.startswith("0001-01-01"):
+        return None
+    for fmt, size in (("%Y-%m-%dT%H:%M:%S", 19), ("%Y-%m-%dT%H:%M", 16)):
+        try:
+            return datetime.strptime(text[:size], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def duration_text(alert):
+    """故障持续了多久：resolved 时才写。
+
+    firing 的 endsAt 是零值（0001-01-01），拿它算会得出"持续 -2025 天"这种数；
+    ended 早于 started（AM 补的 resolve_timeout 边界、手工塞探针）也算不出来。
+    这两种情况宁可不写，也不要写一个错的时间——值班的人会按这个数判断影响面。
+    """
+    # 只看 resolved：firing 的 endsAt 不是"结束时间"，而是"再评估一次的时刻"（AM 给的是
+    # 评估时刻 + resolve_timeout，永远在未来），拿它算会写出"持续：1 分"这种假时长。
+    if flatten(alert.get("status") or "").strip().lower() != "resolved":
+        return ""
+    started = _parse_ts(alert.get("startsAt"))
+    ended = _parse_ts(alert.get("endsAt"))
+    if not started or not ended:
+        return ""
+    seconds = int((ended - started).total_seconds())
+    if seconds < 0:
+        return ""
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    if days:
+        return f"{days} 天 {hours} 小时" if hours else f"{days} 天"
+    if hours:
+        return f"{hours} 小时 {minutes} 分" if minutes else f"{hours} 小时"
+    if minutes:
+        return f"{minutes} 分 {secs} 秒" if secs else f"{minutes} 分"
+    return f"{secs} 秒"
+
+
 def format_alert(alert, bold=True):
     """一条告警 -> 几行文本。缺字段就跳过那一行，不打印 None。
 
@@ -128,6 +171,9 @@ def format_alert(alert, bold=True):
         lines.append(f"详情：{flatten(annotations['description'])}")
     if alert.get("startsAt"):
         lines.append(f"开始于：{flatten(alert['startsAt'])[:19]}")
+    span = duration_text(alert)
+    if span:
+        lines.append(f"持续：{span}")
     return "\n".join(lines)
 
 
