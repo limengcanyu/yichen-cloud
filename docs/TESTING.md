@@ -4263,3 +4263,39 @@ POST 的三条**故意不执行**：重开死信、触发退款重试、恢复�
 3. 在子路由里写 `group_wait: 5s`、父路由保持 10s 之后，"同一条告警进了两个 receiver"这件事
    **两边的时序不一样**：适配器 5s 就到，本地接收端要等到 10s。断言"两边都收到"时，等待窗口要按
    慢的那条给（`ROUTE_TIMEOUT`），否则会稳定地假红一次。
+
+## `truncatedAlerts` 只在真被截断时才出现，手写 JSON 证明不了它
+
+适配器里 `truncated_count()` 读 `payload["truncatedAlerts"]`，`verify-alert-forward.py` 也有一条用例
+喂着 `{"truncatedAlerts": 2}` 验它——可那个字段同样是**手写**的。真实 AM 只在"这一页被
+`max_alerts` 截过"时才写它，平时根本没有；字段名读错（`truncated_alerts`、`truncated`）时函数
+静默返回 0：群里照常收到一页，被截掉的那几条谁也不提，而值班的人以为"一页就这些"。
+
+第 6 节的做法是把"被截断"这件事**造出来**：
+
+1. 备份 `deploy/alertmanager/alertmanager.yml`，给 `group-bot` 的 `webhook_config` 临时加
+   `max_alerts: 1`，热加载，并要求 `config.original` 里真出现 `max_alerts: 1`；
+2. 塞两条**分组键相同、只有 `pod` 不同**的 `YichenTruncProbe`（`pod` 只影响 fingerprint，
+   不进分组键）→ AM 把它们压成一页、只带 1 条、其余计数；
+3. 断言适配器日志里有 `收到 firing 1 条（另有 1 条被 Alertmanager 截断）`，
+   且群文案是 `共 1 条（另有 1 条超出上限未列出）`、被截掉的 `probe-b` 的概要没混进来；
+4. 立刻还原配置、热加载，再断言生效配置里**只剩默认的 `max_alerts: 0`**。
+
+断言 15 → 18 项，实跑 18/18、退出码 0，77~99 秒（多了两次热加载和 ~6 秒等截断页）。
+
+### 判据里最容易假绿的两处
+
+- **`config.original` 会把默认值也序列化出来**：还原后 grep `max_alerts` 永远命中——
+  命中的是 `max_alerts: 0`。判据只能比 `max_alerts: 1`。
+- **上一轮遗留的 resolved 通知会晚到**：AM 在没人收的时候会重试投递，脚本一起来就把旧通知灌进
+  新日志。第一次跑它就撞上了——`✓ 适配器读到了真实的 truncatedAlerts（0s：resolved 1 条（另有 1 条
+  被 Alertmanager 截断））`，0 秒、状态还是 resolved，**这一轮的 firing 还没发出来**。所以判据必须
+  限定 `收到 firing 1 条（…）`，并且文案断言要带本次运行特有的 `instance`（塞进 `summary`，
+  形如 `截断探针-probe-a-trunc-1797760004-75375:0`）。
+
+### 自己踩到的：`grep` 把稀疏文件当二进制
+
+为了"只看这之后的新内容"，第一版在 POST 之前写了 `: > "$ADAPTER_LOG"`。适配器是用
+`nohup … >"$ADAPTER_LOG"` 起的，**fd 的写偏移还停在老位置**，截断后它继续往老偏移写，
+文件前 2KB 全是 NUL —— `grep` 判定为二进制、`grep -c` 直接回 0，两条断言一起红，看着像
+"AM 没截断"。改成记字节数 + `tail -c +$((LOG_MARK+1))` 才干净。

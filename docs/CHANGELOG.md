@@ -3,6 +3,32 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-20（第一百零六轮）：`truncatedAlerts` 一直只在手写 JSON 里出现过
+
+适配器的 `truncated_count()` 读载荷里的 `truncatedAlerts`，`verify-alert-forward.py` 里也有一条用例
+喂着 `{"truncatedAlerts": 2}`——可那个字段同样是**手写**的。真实 AM 只在"这一页被 `max_alerts`
+截过"时才写它，平时根本没有；字段名读错（`truncated_alerts`、`truncated`）时它静默返回 0：
+群里照常收到一页，被截掉的那几条谁也不提，值班的人以为"一页就这些"。
+
+这一轮把"被截断"造出来：第 6 节备份 `alertmanager.yml`，给 `group-bot` 的 webhook 临时加
+`max_alerts: 1`、热加载，塞两条**分组键相同、只有 `pod` 不同**的 `YichenTruncProbe`（`pod` 只影响
+fingerprint、不进分组键），AM 压成一页只带 1 条、其余计数；断言适配器日志有
+`收到 firing 1 条（另有 1 条被 Alertmanager 截断）`、群文案是 `共 1 条（另有 1 条超出上限未列出）`、
+被截掉的 `probe-b` 没混进来；最后还原配置并断言生效配置里只剩默认的 `max_alerts: 0`。
+断言 15 → 18 项，实跑 18/18、退出码 0、**77~99 秒**。
+
+负向两条：① `max_alerts` 改成 `2`（两条都放得下，谈不上截断）→ 只红前两条，还原那条照绿，
+16 通过 2 失败；② 把 `max_alerts: 1` **故意留在正式配置里**、脚本改的是 `/tmp` 副本 → 只红
+`✗ 改完没还原：生效配置里还留着 max_alerts，以后每页都只发 1 条`，17 通过 1 失败。
+
+**自己踩到的三个**：① 还原判据 grep `max_alerts` 永远命中——`config.original` 会把默认的
+`max_alerts: 0` 也序列化出来，只能比 `max_alerts: 1`；② 上一轮遗留的 resolved 通知会晚到
+（AM 在没人收时重试投递），第一次跑直接在上面判绿、`0s`、状态还是 resolved，而这一轮的 firing
+根本没发——判据必须限定 `收到 firing 1 条（…）`，文案断言还要带本次运行特有的 instance
+（塞进 `summary`）；③ 想在 POST 前 `: > "$ADAPTER_LOG"` 清空重来，但适配器是用 `>` 起的、写偏移
+停在老位置，截断后继续往老偏移写，前面 2KB 全是 NUL，`grep` 当二进制、`grep -c` 回 0，两条断言
+一起红——改成记字节数 + `tail -c +$((LOG_MARK+1))`。
+
 ## 2026-12-20（第一百零五轮）：适配器验的是手写载荷，不是 Alertmanager 发的
 
 `scripts/verify-alert-forward.py` 13 项全绿——飞书签名、钉钉加签、截断、注入压平、字符预算都验了。
