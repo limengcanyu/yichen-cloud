@@ -23,6 +23,7 @@ PROBE_NAME="YichenRouteProbe"
 # 指向谁，这里就得是谁——换了名字却没人改这里，说明断言该红了
 RECEIVER="${RECEIVER:-local-sink}"
 RULES="${RULES:-$ROOT/deploy/prometheus/rules.yml}"
+INTERNAL_KEY="${INTERNAL_KEY:-yichen-internal-dev-key}"
 # 每次用不同的 instance：Alertmanager 按 fingerprint（labels 全集）去重，
 # 同一个指纹在 repeat_interval（1h）内只会推一次，复用 instance 会以为"路由坏了"
 PROBE_INSTANCE="probe-$(date +%s)-$$:0"
@@ -410,7 +411,79 @@ else
 fi
 
 echo
-echo "== 4. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
+echo "== 4. 告警文案里写给运维的入口，得真的能打开 =="
+# 注解里那些 "人工入口：GET /internal/..." 是事故当下的唯一线索。
+# 路径改了名、接口挪到别的服务、鉴权把整个 /internal 挡掉——配置看着都对，
+# 只有真打一次才知道打不开。POST 的入口不能真打（会改数据），用 OPTIONS 验路由存在，
+# 再验一次"不带内部凭证必须 401"，证明它没裸奔。
+entries=$(RULESFILE="$RULES" python3 -c '
+import os, re
+import yaml
+
+doc = yaml.safe_load(open(os.environ["RULESFILE"], encoding="utf-8"))
+seen = []
+for group in doc.get("groups") or []:
+    for rule in group.get("rules") or []:
+        for text in (rule.get("annotations") or {}).values():
+            for m in re.finditer(r"\b(GET|POST)\s+(/internal/[^\s、，,。）)\"”]+)", str(text)):
+                key = (m.group(1), m.group(2))
+                if key not in seen:
+                    seen.append(key)
+for method, path in seen:
+    print(method, path)
+' 2>&1)
+if [ -z "$entries" ]; then
+  bad "从规则注解里没抽到任何 /internal 入口，抽取逻辑自己坏了"
+else
+  entry_bad=""
+  while read -r method path; do
+    [ -z "$method" ] && continue
+    real=${path//\{orderNo\}/probe}
+    hit=""
+    if [ "$method" = "GET" ]; then
+      for port in 8204 8205 8203 8202 8201; do
+        code=$(curl -s -m 5 -o /tmp/yichen-runbook.json -w '%{http_code}' \
+          -H "X-Internal-Key: $INTERNAL_KEY" "http://127.0.0.1:$port$real" 2>/dev/null || echo 000)
+        if [ "$code" = "200" ] && grep -q '"code":200' /tmp/yichen-runbook.json 2>/dev/null; then
+          hit="$port"
+          break
+        fi
+      done
+      if [ -n "$hit" ]; then
+        info "$method $real → :$hit 200"
+      else
+        entry_bad="${entry_bad}${method} ${real} 在 5 个服务端口上都打不开；"
+      fi
+    else
+      for port in 8204 8205 8203 8202 8201; do
+        allow=$(curl -s -m 5 -o /dev/null -D - -X OPTIONS \
+          -H "X-Internal-Key: $INTERNAL_KEY" "http://127.0.0.1:$port$real" 2>/dev/null | tr -d '\r' | grep -i '^allow:' || true)
+        case "$allow" in
+          *POST*) hit="$port"
+                  break ;;
+        esac
+      done
+      if [ -z "$hit" ]; then
+        entry_bad="${entry_bad}${method} ${real} 没有任何服务提供这个路由；"
+        continue
+      fi
+      unauth=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' -d '{}' \
+        "http://127.0.0.1:$hit$real" 2>/dev/null || echo 000)
+      case "$unauth" in
+        401|403) info "$method $real → :$hit 路由在（OPTIONS Allow: POST），不带凭证 ${unauth}" ;;
+        *) entry_bad="${entry_bad}${method} ${real} 不带内部凭证居然回了 ${unauth}；" ;;
+      esac
+    fi
+  done <<< "$entries"
+  if [ -z "$entry_bad" ]; then
+    ok "注解里提到的 $(echo "$entries" | grep -c .) 个运维入口都打得开（GET 真打、POST 验路由与鉴权）"
+  else
+    bad "告警指向的入口打不开：${entry_bad}"
+  fi
+fi
+
+echo
+echo "== 5. 收尾：探针不能留在 Alertmanager 里，解除通知也要真的推出去 =="
 t_resolve=$(date +%s)
 resolve_probes >/dev/null
 left=$(count_probes)
