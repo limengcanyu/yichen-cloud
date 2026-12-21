@@ -266,11 +266,15 @@ def adapter_block(marker, must_have):
 
 
 def span_seconds(text):
-    """把「持续：3 分 12 秒」翻成秒。"""
+    """把「持续：3 分 12 秒（从开始响算起，不含判定等待）」翻成秒。
+
+    口径说明里刻意不放数字（适配器那边写了原因），但这里仍只取「（」之前那段——
+    以后谁往说明里加个数字，也不该被算进时长里。
+    """
     match = re.search(r"^持续：(.+)$", text, re.M)
     if not match:
         return None
-    parts = re.findall(r"(\d+)\s*(天|小时|分|秒)", match.group(1))
+    parts = re.findall(r"(\d+)\s*(天|小时|分|秒)", match.group(1).split("（")[0])
     if not parts:
         return None
     unit = {"天": 86400, "小时": 3600, "分": 60, "秒": 1}
@@ -359,10 +363,16 @@ def main():
         time.sleep(3)
     span = span_seconds(text) if text else None
     if text and span is not None and span > 0:
-        ok("D 解除页写出了真实持续时长",
-           "{} 秒：{}".format(span, re.search(r"^持续：(.+)$", text, re.M).group(0)))
+        # 数字对还不够：真实规则算的是 endsAt - startsAt，startsAt 是 for 满足后才算的，
+        # 所以这个数天然比现场停机时长短。没有口径说明，值班的人只会觉得它算错了。
+        if "不含判定等待" in text:
+            ok("D 解除页写出了真实持续时长（带口径）",
+               "{} 秒：{}".format(span, re.search(r"^持续：(.+)$", text, re.M).group(0)))
+        else:
+            bad("D 解除页写出了真实持续时长（带口径）",
+                "有数字（{} 秒）但没写「不含判定等待」，值班的人会拿它和停机时长硬对".format(span))
     else:
-        bad("D 解除页写出了真实持续时长",
+        bad("D 解除页写出了真实持续时长（带口径）",
             "适配器日志里没找到带「持续：」的 {} 解除页（文本 {!r}）".format(RULE, text[-160:]))
 
     # 比对的是"我们亲眼看到它在响"的窗口（AM 里从有到无），不是停机时长：

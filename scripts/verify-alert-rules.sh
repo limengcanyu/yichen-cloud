@@ -836,6 +836,9 @@ fi
 # 它们的 endsAt 是真值，正好验持续时长算得出来。
 # 「持续：」和标题不在同一行（一条告警占好几行），得按"页"看：
 # 从 `【告警恢复】` 那行起、到下一个 `[forward]` 行止，这一块里必须有 `持续：N 秒/分/小时/天`。
+# 光有数字不算完：这里算的是 `endsAt - startsAt`，而真实规则的 `startsAt` 是 `for` 满足后才算的，
+# 报出来比现场看到的故障短（第一百零九轮实测停机 75 秒、算出 45 秒）。不带口径说明，
+# 值班的人只会觉得这个数不对——所以口径那几个字也一起验。
 span_line=""
 for _ in $(seq 1 20); do
   span_line=$(SPAN_LOG="$ADAPTER_LOG" python3 -c '
@@ -867,6 +870,12 @@ if [ -n "$span_line" ]; then
   ok "恢复页写出了持续时长（${span_line}）"
 else
   bad "恢复页里没有「持续：N 秒/分/小时/天」——值班的人只能自己去减 startsAt 和 endsAt"
+fi
+
+if [ -n "$span_line" ] && printf '%s' "$span_line" | grep -q "不含判定等待"; then
+  ok "持续时长带了口径说明——不会有人拿它和现场停机时长硬对"
+else
+  bad "「持续」后面没有「不含判定等待」——这个数比现场看到的故障短，不说清就会被当成算错了"
 fi
 
 echo
