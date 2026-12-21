@@ -552,6 +552,13 @@ jobs:
         timeout-minutes: 4
         run: python3 scripts/verify-alert-delivery-retry.py
 
+      # 群里那句「开始于」原来是 Alertmanager 的 UTC 原串（07:06:23 = 本地 15:06:23），
+      # 和同一页上的日志时间差 8 小时。这一步钉住：必须换算 + 标注时区，
+      # 而且 TZ=UTC 起进程也不许漂（CI runner 本身就是 UTC，不钉住就本地绿、CI 变样）。
+      - name: 群文案的「开始于」是几点（UTC 原串 → 北京时间 + 标注 · 进程时区不许影响输出）
+        timeout-minutes: 2
+        run: python3 scripts/verify-alert-time-format.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

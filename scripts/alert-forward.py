@@ -35,7 +35,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ARGS = None
@@ -147,6 +147,35 @@ def duration_text(alert):
     return f"{secs} 秒"
 
 
+# 第一百一十七轮：文案里的"开始于"原本直接抄 `startsAt` 前 19 个字符——那是 Alertmanager
+# 给的 UTC 时钟，带 T、不带时区。值班的人在北京看着 `开始于：2026-12-21T07:06:23`，
+# 其实是 15:06:23，差了整整 8 小时，按它算影响面全错。
+# 时区必须写死成偏移量，不能靠 `astimezone()` 跟进程本地时区走：
+# 本机是 CST、CI runner 是 UTC，跟本地走就会"本地绿、CI 绿出来的字不一样"。
+TZ_OFFSET_HOURS = int(os.getenv("ALERT_TZ_OFFSET", "8"))
+
+
+def display_tz():
+    return timezone(timedelta(hours=TZ_OFFSET_HOURS))
+
+
+def started_text(alert):
+    """把 startsAt（UTC）换成本地时间，并写明是哪个时区。
+
+    解析不了就原样附上，并标注"时区未识别"——宁可让人看出这是没换算过的，
+    也不要装成换算过的时间。
+    """
+    raw = flatten((alert or {}).get("startsAt") or "").strip()
+    if not raw:
+        return ""
+    parsed = _parse_ts(raw)
+    if parsed is None:
+        return f"开始于：{raw[:19]}（时区未识别）"
+    local = parsed.replace(tzinfo=timezone.utc).astimezone(display_tz())
+    label = "北京时间" if TZ_OFFSET_HOURS == 8 else "UTC+{}".format(TZ_OFFSET_HOURS)
+    return "开始于：{}（{}）".format(local.strftime("%Y-%m-%d %H:%M:%S"), label)
+
+
 # 口径说明：跟着「持续：」那一行走，放在群消息里。刻意不含数字——
 # verify-alert-span.py / verify-alert-rules.sh 都按 "持续：" 后面第一个数值段解析，
 # 说明里再出现数字会被算进时长。
@@ -179,8 +208,9 @@ def format_alert(alert, bold=True):
         lines.append(f"概要：{flatten(annotations['summary'])}")
     if annotations.get("description"):
         lines.append(f"详情：{flatten(annotations['description'])}")
-    if alert.get("startsAt"):
-        lines.append(f"开始于：{flatten(alert['startsAt'])[:19]}")
+    started = started_text(alert)
+    if started:
+        lines.append(started)
     span = duration_text(alert)
     if span:
         lines.append(f"持续：{span}{SPAN_NOTE}")
