@@ -376,36 +376,80 @@ def post_json(url, payload, timeout=5):
         return resp.status, resp.read().decode(errors="replace")
 
 
+class DeliveryError(Exception):
+    """有渠道没投出去（HTTP 非 2xx，或 2xx 但业务码不是 0）。handler 据此回 502。"""
+
+
+def signed_url(channel, url):
+    """加签。飞书秒级、钉钉毫秒级；两者都要求 sign 整体 URL 转义。"""
+    if channel == "feishu" and ARGS.feishu_secret:
+        ts = str(int(time.time()))
+        # sign 是 base64，里面常有 + / =：原样拼进 query 时 + 会被对端解成空格，
+        # 签名校验必然失败（飞书回 19021 sign match fail）。必须整体转义。
+        sign = urllib.parse.quote(feishu_sign(ARGS.feishu_secret, ts), safe="")
+        return f"{url}{'&' if '?' in url else '?'}timestamp={ts}&sign={sign}"
+    if channel == "dingtalk" and ARGS.dingtalk_secret:
+        # 钉钉用毫秒时间戳；加签机器人没带 sign 时直接回 310000（keywords/sign 校验失败）
+        ts = str(int(time.time() * 1000))
+        sign = urllib.parse.quote(dingtalk_sign(ARGS.dingtalk_secret, ts), safe="")
+        return f"{url}{'&' if '?' in url else '?'}timestamp={ts}&sign={sign}"
+    return url
+
+
+def channel_ok(channel, body):
+    """群机器人回 200 也可能是失败：飞书 code=19021（签名错）、钉钉 errcode=130101（被限流）。
+
+    只看 HTTP 状态会把"渠道拒收"记成成功，Alertmanager 于是不重试，告警静默蒸发。
+    """
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return True  # 老机器人回纯文本 ok，认成功
+    if not isinstance(data, dict):
+        return True
+    if channel == "feishu":
+        for key in ("code", "StatusCode"):
+            if key in data:
+                return str(data[key]).strip() == "0"
+        return True
+    if channel == "dingtalk":
+        return str(data.get("errcode", 0)).strip() == "0"
+    return True
+
+
 def deliver(payload):
-    """按配置的渠道发送，返回 (渠道, 结果摘要)"""
+    """把一页告警发给所有配置的渠道，返回 (渠道串, 结果摘要)。
+
+    配了几个渠道就发几个——早先这里每个分支都 return，配了 feishu+dingtalk 时钉钉
+    一条也收不到，而启动日志照样打印"渠道 feishu, dingtalk"。
+    任一渠道失败就抛 DeliveryError，让 Alertmanager 重试；代价是已成功的渠道会重复收到，
+    宁可重复不可丢，重复的那条带同样的 startsAt，肉眼可辨。
+    """
+    targets = []
     if ARGS.feishu:
-        msg = build_feishu(payload)
-        url = ARGS.feishu
-        if ARGS.feishu_secret:
-            ts = str(int(time.time()))
-            # sign 是 base64，里面常有 + / =：原样拼进 query 时 + 会被对端解成空格，
-            # 签名校验必然失败（飞书回 19021 sign match fail）。必须整体转义。
-            sign = urllib.parse.quote(feishu_sign(ARGS.feishu_secret, ts), safe="")
-            url = f"{url}{'&' if '?' in url else '?'}timestamp={ts}&sign={sign}"
-        if ARGS.dry_run:
-            return "feishu", json.dumps(msg, ensure_ascii=False)[:200]
-        code, body = post_json(url, msg)
-        return "feishu", f"HTTP {code} {body[:120]}"
-
+        targets.append(("feishu", ARGS.feishu, build_feishu(payload)))
     if ARGS.dingtalk:
-        msg = build_dingtalk(payload)
-        url = ARGS.dingtalk
-        if ARGS.dingtalk_secret:
-            # 钉钉用毫秒时间戳；加签机器人没带 sign 时直接回 310000（keywords/sign 校验失败）
-            ts = str(int(time.time() * 1000))
-            sign = urllib.parse.quote(dingtalk_sign(ARGS.dingtalk_secret, ts), safe="")
-            url = f"{url}{'&' if '?' in url else '?'}timestamp={ts}&sign={sign}"
-        if ARGS.dry_run:
-            return "dingtalk", json.dumps(msg, ensure_ascii=False)[:200]
-        code, body = post_json(url, msg)
-        return "dingtalk", f"HTTP {code} {body[:120]}"
+        targets.append(("dingtalk", ARGS.dingtalk, build_dingtalk(payload)))
+    names = ",".join(name for name, _url, _msg in targets)
+    if not targets:
+        return "none", "未配置 webhook"
+    if ARGS.dry_run:
+        return names, json.dumps(targets[0][2], ensure_ascii=False)[:200]
 
-    return "none", "未配置 webhook"
+    done, failed = [], []
+    for name, url, msg in targets:
+        try:
+            code, body = post_json(signed_url(name, url), msg)
+        except Exception as exc:  # HTTPError(4xx/5xx)、超时、连接被拒都算失败
+            failed.append(f"{name}: {exc}")
+            continue
+        if channel_ok(name, body):
+            done.append(name)
+        else:
+            failed.append(f"{name}: HTTP {code} 业务码非 0 {body[:100]}")
+    if failed:
+        raise DeliveryError("；".join(failed) + f"（已成功：{','.join(done) or '无'}）")
+    return names, "HTTP 200 业务码 0"
 
 
 # AM 会同时推好几页（一页一个请求），ThreadingHTTPServer 下几个 handler 并行 print：
@@ -448,6 +492,10 @@ class Handler(BaseHTTPRequestHandler):
             say(f"[forward] 已投递 {channel}: {result}")
             body = {"delivered": channel, "result": result}
             code = 200
+        except DeliveryError as exc:  # 业务码非 0 也算失败，要让 Alertmanager 重试
+            say(f"[forward] 投递失败（渠道拒收）：{exc}")
+            body = {"delivered": None, "error": str(exc)}
+            code = 502
         except Exception as exc:  # 投递失败要让 Alertmanager 知道，它才好重试
             say(f"[forward] 投递失败：{exc}")
             body = {"delivered": None, "error": str(exc)}
