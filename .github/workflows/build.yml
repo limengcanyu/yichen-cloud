@@ -566,6 +566,12 @@ jobs:
         timeout-minutes: 2
         run: python3 scripts/verify-alert-message-budget.py
 
+      # 适配器对 AM 的回话：配两个渠道必须发两个，渠道回 200 但业务码非 0 必须回 502，
+      # 否则 AM 记成功、不重试，告警静默蒸发。两个假机器人 + 一个适配器，5s 内跑完，给 3 分钟。
+      - name: 适配器怎么回 Alertmanager（双渠道都发 · 业务码非 0 判失败 · 部分失败回 502）
+        timeout-minutes: 3
+        run: python3 scripts/verify-alert-forward-delivery.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

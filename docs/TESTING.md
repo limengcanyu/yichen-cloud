@@ -5112,3 +5112,112 @@ if len(tag) > TAG_MAX_CHARS:            # 默认 120
 
 还原后 8/8。同时回归了既有的 15 项适配器断言（含"100 条不顶穿 5000 字符"）与
 第一百一十七轮的 7 项时区断言，都还是全绿——改渲染最容易顺手改坏别处。
+
+## 配了两个渠道，为什么钉钉一条也没收到
+
+先说这条链路上一段已经成立的事实：Alertmanager 只在**拿到非 2xx** 时才认为投递失败并重试
+（见《接收端不在的那几十秒，告警去哪了》）。那么适配器 `alert-forward.py` 回什么，就是
+"告警能不能活到人眼前"的唯一开关。
+
+### 两个坑
+
+**坑一：`deliver()` 每个分支都 `return`。** 飞书分支结尾 `return "feishu", ...`，钉钉分支
+在它后面，配了两个渠道时永远走不到。启动日志和 `GET /` 却都照实报两个——所以"看起来配好了"
+这件事本身不可信。
+
+验证方式很直白：起两个假机器人，各记自己收到的 POST，适配器两个都配上，推一页。
+
+```
+飞书侧收到 1 条；钉钉侧收到 0 条
+[forward] 监听 :9100，渠道 feishu, dingtalk
+[forward] 已投递 feishu: HTTP 200 {"code":0}
+```
+
+**坑二：只看 HTTP 码，不看业务码。** `urllib` 的 `urlopen` 对非 2xx 抛 `HTTPError`，所以
+HTTP 层失败天然会被 `except` 抓住——但群机器人的业务失败**几乎都是 200**：
+
+| 场景 | HTTP | body |
+| --- | --- | --- |
+| 飞书签名错 | 200 | `{"code":19021,"msg":"sign match fail"}` |
+| 飞书 webhook 被删 | 200 | `{"code":19001}` |
+| 钉钉群被限流 | 200 | `{"errcode":130101,"errmsg":"send too fast"}` |
+| 钉钉关键词不匹配 | 200 | `{"errcode":310000}` |
+
+实测签名错的情形：
+
+```
+飞书回 200 但 code=19021（签名错）→ 适配器回 200
+[forward] 已投递 feishu: HTTP 200 {"code":19021,"msg":"sign match fail"}
+```
+
+日志里白纸黑字写着 `sign match fail`，判据却是"成功"。AM 于是把它从 notification log 里
+划掉，`repeat_interval: 1h` 之内不再试——这一小时内所有告警静默消失，而且是**最难查的那种
+消失**：AM 说它投了，适配器说它投了，群里没有。
+
+### 改完之后的样子
+
+`deliver()` 变成"收集所有配置的渠道 → 逐个发 → 汇总"：
+
+```python
+targets = [("feishu", ...), ("dingtalk", ...)]   # 配几个装几个
+for name, url, msg in targets:
+    code, body = post_json(signed_url(name, url), msg)   # 非 2xx 抛异常 → failed
+    if channel_ok(name, body): done.append(name)         # 2xx 再看业务码
+    else: failed.append(...)
+if failed:
+    raise DeliveryError("；".join(failed) + "（已成功：" + ... + "）")
+```
+
+`channel_ok` 的判定表要背下来：
+
+- 飞书：`code` 或 `StatusCode` 是 `"0"` → 成功；字段不存在 → 成功
+- 钉钉：`errcode` 是 `"0"` → 成功；字段不存在 → 成功
+- body 不是 JSON（老机器人回纯文本 `ok`）→ 成功
+
+最后一条是刻意的：**判别函数宁可漏判，不可误判**。误判会让 AM 无限重试一条其实已经发出去
+的页，把群刷爆；漏判只回到"原来那样"。
+
+### 九项怎么验
+
+`scripts/verify-alert-forward-delivery.py`（9 项，本地 5.6 秒）。核心部件是一个可配响应
+的假机器人：`Bot(port, code, body)`，把收到的请求体存进 `hits`。`run_case(...)` 一次起一对
+机器人 + 一个适配器，推一页，读完数据全拆。
+
+| 项 | 输入 | 期望 |
+| --- | --- | --- |
+| A | 两个渠道都健康 | 200，两侧各 1 条，`delivered=feishu,dingtalk` |
+| B | 同上 | 飞书 `msg_type=text`、钉钉 `msgtype=markdown`，正文都含告警名 + `order-service:8204` |
+| C | 飞书 200 + `code=19021` | 502，错误里有 `19021` |
+| D | 钉钉 200 + `errcode=130101` | 502，错误里有 `130101` |
+| E | 飞书 500 | 502 |
+| F | 飞书 200 正常、钉钉 500 | 502，错误里有 `已成功：feishu`，且飞书侧确实收到 1 条 |
+| G | 飞书回纯文本 `ok` | 200（不许判红） |
+| H | `--dry-run` 双渠道 | 200，两侧 0 条，`delivered` 仍报两个 |
+| I | 纯函数 | 3 个拒收体判 False、4 个成功体判 True |
+
+F 项是这个脚本的真正目的：它把"部分失败"这个中间态钉住——**回 502、但要说清楚谁已经收到
+了**。AM 会重试，飞书会重复收到一页，这是已知代价，写在 CHANGELOG 的取舍段里。
+
+### 反证
+
+| 改法 | 结果 | 红了哪几项 |
+| --- | --- | --- |
+| `channel_ok` 开头 `return True`（= 旧实现只看 2xx） | 6/9 | C、D、I |
+| `deliver()` 里 `targets = targets[:1]`（= 旧实现只发第一个） | 4/9 | A、B、F、H |
+| 还原 | 9/9 | — |
+
+两段反证分别复刻了旧实现的两个特征，所以"9/9 通过"不是靠断言宽松换来的。
+
+同时回归了共享同一份投递/渲染的三套：`verify-alert-forward.py` 15/15、
+`verify-alert-time-format.py` 7/7、`verify-alert-message-budget.py` 8/8。
+
+### 怎么跑
+
+```bash
+python3 scripts/verify-alert-forward-delivery.py
+```
+
+要 9110（适配器）、9210（飞书假机器人）、9211（钉钉假机器人）三个端口空闲；端口被占时脚本
+第一行就说出来、直接退出，不会自己去杀别人的进程。不需要 Docker、不需要 AM、不动任何容器。
+
+CI 里排在「一条消息到底多长」之后，`timeout-minutes: 3`（本地 5.6 秒，CI 约 4~5 秒）。
