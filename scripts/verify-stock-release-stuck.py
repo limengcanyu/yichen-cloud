@@ -18,10 +18,13 @@
     python3 scripts/verify-stock-release-stuck.py
 """
 
+import argparse
 import json
 import os
 import subprocess
 import sys
+import time
+import traceback
 import urllib.error
 import urllib.request
 
@@ -30,6 +33,10 @@ INTERNAL_KEY = os.environ.get("INTERNAL_KEY", "yichen-internal-dev-key")
 COMPOSE = os.environ.get("COMPOSE", "docker compose -f deploy/docker-compose.yml").split()
 
 ORDER_SCHEMA = "yichen_order"
+# 第一百一十六轮：CI 上这一步曾以 1 秒的速度红过一次，而 job 日志匿名读不到（403），
+# 只能靠"脚本自己说清楚哪里断了"。服务名做成可覆盖，是为了负向能假装 MySQL 不存在。
+MYSQL_SERVICE = os.environ.get("MYSQL_SERVICE", "mysql")
+MYSQL_WAIT = 20
 PREFIX = "OD-SR-"
 BASE_ID = 9070000000000000000
 # 与 OrderTimeoutCloseJob.MAX_RELEASE_ATTEMPTS 一致；脚本里硬编码是刻意的：
@@ -51,16 +58,45 @@ def bad(name, detail=""):
     print("[FAIL] {} — {}".format(name, detail))
 
 
+def compose_out(*args, timeout=60):
+    r = subprocess.run([*COMPOSE, *args], capture_output=True, text=True, timeout=timeout)
+    return (r.stdout + r.stderr).strip()
+
+
 def sql(statement, schema=ORDER_SCHEMA):
     r = subprocess.run(
-        [*COMPOSE, "exec", "-T", "mysql", "mysql", "-uroot", "-pyichen123456", "-N", "-B", schema, "-e", statement],
+        [*COMPOSE, "exec", "-T", MYSQL_SERVICE, "mysql", "-uroot", "-pyichen123456", "-N", "-B",
+         schema, "-e", statement],
         capture_output=True,
         text=True,
         timeout=120,
     )
     if r.returncode != 0:
-        raise RuntimeError("SQL 失败: " + r.stderr.strip())
+        # 只写 "SQL 失败" 的报错，在一秒就红的时候等于什么都没说：
+        # 到底是连不上、表不存在，还是语句写错了？把语句头一段和 stderr 一起抛出来。
+        head = " ".join(statement.split())[:90]
+        raise RuntimeError("SQL 失败 [{}] -> {} | stderr: {}".format(
+            head, r.returncode, r.stderr.strip()[:400]))
     return r.stdout.strip()
+
+
+def mysql_alive():
+    """MySQL 连不上时，把"容器在不在、最近日志说了什么"一起打出来。"""
+    for _ in range(MYSQL_WAIT):
+        r = subprocess.run(
+            [*COMPOSE, "exec", "-T", MYSQL_SERVICE, "mysql", "-uroot", "-pyichen123456", "-N", "-B", "-e", "SELECT 1"],
+            capture_output=True, text=True, timeout=60,
+        )
+        if r.returncode == 0 and r.stdout.strip() == "1":
+            return True, ""
+        last = r.stderr.strip()[:200]
+        if "no such service" in last:
+            break  # 服务名都写错了，再等也没用
+        time.sleep(1)
+    dump = []
+    dump.append("ps: " + compose_out("ps", MYSQL_SERVICE)[:600])
+    dump.append("logs: " + compose_out("logs", "--tail", "40", MYSQL_SERVICE)[-1500:])
+    return False, "{} | {}".format(last, " || ".join(dump))
 
 
 def internal(method, path):
@@ -128,6 +164,12 @@ def state(order_nos):
 
 
 def main():
+    alive, why = mysql_alive()
+    if not alive:
+        bad("A0 MySQL 可达", "{} 秒内连不上 mysql 服务 `{}`；{}".format(MYSQL_WAIT, MYSQL_SERVICE, why))
+        return 1
+    ok("A0 MySQL 可达", "SELECT 1 通（服务名 {}）".format(MYSQL_SERVICE))
+
     print("[A] 造数：2 条正常待回补（attempts=1）+ 2 条毒单（attempts={}）".format(MAX_ATTEMPTS))
     cleanup()
     seed()
@@ -211,4 +253,38 @@ def finish():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--negative", action="store_true",
+                        help="假装 mysql 服务不存在，验证 A0 会把容器状态和日志打出来")
+    ARGS = parser.parse_args()
+    if ARGS.negative:
+        MYSQL_SERVICE = os.environ["MYSQL_SERVICE"] = "mysql-typo"
+        print("[NEG] 负向一：把服务名换成不存在的 {}，A0 必须红且带上容器状态".format(MYSQL_SERVICE))
+        alive, why = mysql_alive()
+        if not alive and ("no such service" in why or "not running" in why):
+            print("[PASS] A0 在 MySQL 不可达时红，并打出 ps / logs：{}".format(why[:200]))
+        else:
+            print("[FAIL] A0 没有按预期报出不可达：alive={} why={}".format(alive, why[:200]))
+            sys.exit(1)
+
+        print("[NEG] 负向二：语句写错（表名不存在），报错必须带语句头和 stderr")
+        MYSQL_SERVICE = os.environ["MYSQL_SERVICE"] = "mysql"
+        try:
+            sql("SELECT 1 FROM t_order_typo LIMIT 1;")
+            print("[FAIL] 坏语句居然没报错")
+            sys.exit(1)
+        except RuntimeError as exc:
+            text = str(exc)
+            if "SQL 失败" in text and "t_order_typo" in text and "stderr" in text:
+                print("[PASS] 坏语句的报错带语句头与 stderr：{}".format(text[:200]))
+            else:
+                print("[FAIL] 报错信息不够用：{}".format(text[:200]))
+                sys.exit(1)
+        sys.exit(0)
+    try:
+        sys.exit(main())
+    except Exception:  # noqa: BLE001
+        # 第一百一十四轮踩过：异常被吞掉只剩一个"0/0 通过"，比红还难查
+        traceback.print_exc()
+        print("::error::verify-stock-release-stuck.py 异常退出")
+        sys.exit(1)
