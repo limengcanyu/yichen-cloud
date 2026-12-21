@@ -19,6 +19,9 @@ H 载荷里的文案已经渲染：`summary` 是「order-service 的 /orders 持
 I 恢复后收到 `status=resolved` 的推送：转发器靠它把卡片关掉，没有这条，群里永远挂着红色；
 J 解除载荷里的身份没丢：`application`/`uri` 还是真值（不是空、不是 UNKNOWN），
   `groupLabels` 也还带着服务名——序列消失了，告警对象不能跟着变成"未知"；
+L 真实解除载荷过一遍适配器：标题带 `application`、正文「服务：」不是 `-`、`持续` 带口径——
+  前面 A~K 验的都是 9099 上落盘的原始载荷，群里看到的却是适配器翻译出来的那段文字；
+  拿真实载荷重放一次，才轮到"文案这一层"被真实数据证过。
 K 解除载荷的 `endsAt - startsAt` 与"我们自己看着它响"的窗口吻合（±30 秒）——
   上一轮只证明了 `up == 0` 那类规则的时长是真值，`rate[2m] + for 1m` 这类由流量驱动的
   规则是另一套时间语义：实测打了 133 秒、载荷只写 60 秒（`startsAt` 要等 `for` 满足后
@@ -246,6 +249,99 @@ def _parse_ts(value):
     return None
 
 
+def adapter_page(record, port=9100, log="/tmp/yichen-h5xx-adapter.log", timeout=15):
+    """把落盘的真实载荷原样喂给适配器，返回它渲染出的那一页文本。
+
+    适配器 dry-run 的 HTTP 响应只有前 200 个字符，整页文字只在 `--verbose` 的 stdout 里，
+    所以这里跟 verify-alert-span.py 一样：起进程、看日志、按"页"切。
+    """
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert-forward.py")
+    busy = subprocess.run(["lsof", "-nP", "-iTCP:{}".format(port), "-sTCP:LISTEN", "-t"],
+                          capture_output=True, text=True).stdout.split()
+    for pid in busy:
+        try:
+            os.kill(int(pid), 9)
+        except (OSError, ValueError):
+            pass
+    try:
+        os.remove(log)
+    except OSError:
+        pass
+    proc = subprocess.Popen([sys.executable, script, "--port", str(port), "--dry-run", "--verbose",
+                             "--feishu", "http://127.0.0.1:9/none"],
+                            stdout=open(log, "w", encoding="utf-8"), stderr=subprocess.STDOUT)
+    try:
+        for _ in range(20):
+            time.sleep(0.5)
+            if _port_alive(port):
+                break
+        else:
+            return ""  # 适配器没起来：让 L 报"重放不出文案"，别在这儿抛栈
+        http("POST", "http://127.0.0.1:{}/alert".format(port), record.get("payload", {}))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            page = _last_page(log)
+            if page:
+                return page
+            time.sleep(0.5)
+        return ""
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _port_alive(port):
+    try:
+        st, _body = http("GET", "http://127.0.0.1:{}/".format(port), timeout=2)
+    except (urllib.error.URLError, OSError):
+        return False
+    return st == 200
+
+
+def _last_page(log):
+    """日志里最后一块以 `【` 开头的整页文字（到下一个 `[forward]` 行为止）。"""
+    try:
+        lines = open(log, encoding="utf-8", errors="replace").read().splitlines()
+    except OSError:
+        return ""
+    blocks, cur = [], None
+    for line in lines:
+        if line.startswith("【"):
+            if cur:
+                blocks.append(cur)
+            cur = [line]
+            continue
+        if line.startswith("[forward]"):
+            if cur:
+                blocks.append(cur)
+            cur = None
+            continue
+        if cur is not None:
+            cur.append(line)
+    if cur:
+        blocks.append(cur)
+    return "\n".join(blocks[-1]) if blocks else ""
+
+
+def _span_seconds(page):
+    """把「持续：1 分 15 秒（从开始响算起，不含判定等待）」翻成秒。
+
+    只取「（」之前那段：口径说明里不放数字，但解析不该依赖这一点。
+    """
+    match = re.search(r"^持续：(.+)$", page, re.M)
+    if not match:
+        return None
+    parts = re.findall(r"(\d+)\s*(天|小时|分|秒)", match.group(1).split("（")[0])
+    if not parts:
+        return None
+    unit = {"天": 86400, "小时": 3600, "分": 60, "秒": 1}
+    return sum(int(num) * unit[name] for num, name in parts)
+
+
 def order(token, key):
     st, body = http("POST", GATEWAY + "/api/orders",
                     {"items": [{"productId": 1002, "quantity": 1}]}, token=token,
@@ -464,10 +560,56 @@ def main():
     else:
         bad("K 持续时长与亲眼看到的响铃窗口吻合", "I 没通过，跳过")
 
+    # L 真实载荷 → 群文案：A~K 验的都是 9099 上落盘的原始 JSON，群里看到的是适配器翻译的那段字。
+    # 把这条真实记录原样重放给它，标题、正文、时长三处都得撑得住——合成载荷证明不了这一层，
+    # 因为合成载荷的 groupLabels / annotations 是我们自己按理想形态拼的。
+    if resolved:
+        page = adapter_page(resolved_rec)
+        head = page.splitlines()[0] if page else ""
+        problems = []
+        if not page:
+            problems.append("适配器没渲染出任何一页（:9100 起不来或没收到）")
+        else:
+            if "【告警恢复】" not in head:
+                problems.append("头行不是解除页：{!r}".format(head))
+            if "application={}".format(APP) not in head:
+                problems.append("标题里没有 application={}：{!r}".format(APP, head))
+            if "uri=" in head:
+                problems.append("标题把 uri 也拼上了，group_by 里没有它：{!r}".format(head))
+            if "服务：{}".format(APP) not in page:
+                problems.append("正文「服务：」不是 {}（labels 没带过去？）".format(APP))
+            started = _parse_ts(resolved.get("startsAt"))
+            ended = _parse_ts(resolved.get("endsAt"))
+            span = int((ended - started).total_seconds()) if (started and ended) else None
+            shown = _span_seconds(page)
+            if span is None or shown is None:
+                problems.append("正文里没有能解析的「持续：」（实际 {!r}）".format(
+                    [ln for ln in page.splitlines() if ln.startswith("持续：")]))
+            elif shown != span:
+                problems.append("「持续」是 {} 秒，载荷算出来是 {} 秒".format(shown, span))
+            if "不含判定等待" not in page:
+                problems.append("「持续」后面没有口径说明")
+            if "{{" in page or "$value" in page:
+                problems.append("文案里还有模板占位符：{!r}".format(page[:60]))
+        if problems:
+            bad("L 真实解除载荷翻出来的群文案是对的", "；".join(problems))
+        else:
+            ok("L 真实解除载荷翻出来的群文案是对的",
+               "头行「{}」；正文带「服务：{}」与「持续：{} 秒」".format(head, APP, shown))
+    else:
+        bad("L 真实解除载荷翻出来的群文案是对的", "I 没通过，跳过")
+
     return finish()
 
 
 def finish():
+    busy = subprocess.run(["lsof", "-nP", "-iTCP:9100", "-sTCP:LISTEN", "-t"],
+                          capture_output=True, text=True).stdout.split()
+    for pid in busy:  # L 起的适配器；正常路径已经 kill 过，这里只兜异常
+        try:
+            os.kill(int(pid), 9)
+        except (OSError, ValueError):
+            pass
     for pid in own_sink:
         try:
             os.kill(pid, 9)
