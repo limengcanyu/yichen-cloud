@@ -17,6 +17,11 @@
     ALERT_DINGTALK_WEBHOOK=https://oapi.dingtalk.com/robot/send?access_token=xxx \\
         scripts/alert-forward.py
 
+    # 两个都配就都发（早先这里每个分支都 return，钉钉一条也收不到）
+    # 任一渠道拒收——HTTP 非 2xx，或 200 但业务码非 0（飞书 code、钉钉 errcode）——
+    # 都回 502 让 Alertmanager 重试；代价是已成功的渠道会重复收到同一页
+    ALERT_FEISHU_WEBHOOK=... ALERT_DINGTALK_WEBHOOK=... scripts/alert-forward.py
+
     # 只打印不发送，用来核对格式
     scripts/alert-forward.py --dry-run
 

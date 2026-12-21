@@ -88,6 +88,15 @@ match fail"}`，钉钉被限流回 `{"errcode":130101}`，都是 HTTP 200 带错
 `deliver` / `do_POST`）、`scripts/verify-alert-forward-delivery.py`（新增）、
 `.github/workflows/build.yml`、`README.md`、`docs/TESTING.md`。
 
+### CI 验收（run 50785196804，提交 d4a2cf6）
+
+整轮 **34.2 分钟**全绿（10:56:44 → 11:30:53）：`verify` 0.9 分、`A · 业务链路` 18.0 分、
+`B · 调度 · 告警 · 故障注入` **32.5 分**（44 步）。
+
+- 新步骤「适配器怎么回 Alertmanager」**6 秒**通过（本地 5.6 秒，两个假机器人 + 九次推页）。
+- `B` 从 43 步变 44 步，`timeout-minutes: 46` 还有 13 分余量。
+- 这轮不动容器、不动 AM 配置，步骤耗时基本就是进程起停的钱。
+
 ## 2026-12-21（第一百一十八轮）：`--max-chars 300`，发出去 665 个字
 
 `--max-chars` 的说明写的是"单条消息的字符预算"，钉钉那边校验的也是**整条消息**。
