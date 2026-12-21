@@ -16,7 +16,13 @@ F 预算恢复、5xx 停下后，告警在两分钟窗口滚过之后自己解�
 G 接收端真的收到了这条告警（Alertmanager 的 group_wait / 路由都通）；
 H 载荷里的文案已经渲染：`summary` 是「order-service 的 /orders 持续报 5xx」，
   `description` 里没有残留的 `{{ $value }}`——promtool 和 /api/v1/rules 都看不到这一层；
-I 恢复后收到 `status=resolved` 的推送：转发器靠它把卡片关掉，没有这条，群里永远挂着红色。
+I 恢复后收到 `status=resolved` 的推送：转发器靠它把卡片关掉，没有这条，群里永远挂着红色；
+J 解除载荷里的身份没丢：`application`/`uri` 还是真值（不是空、不是 UNKNOWN），
+  `groupLabels` 也还带着服务名——序列消失了，告警对象不能跟着变成"未知"；
+K 解除载荷的 `endsAt - startsAt` 与"我们自己看着它响"的窗口吻合（±30 秒）——
+  上一轮只证明了 `up == 0` 那类规则的时长是真值，`rate[2m] + for 1m` 这类由流量驱动的
+  规则是另一套时间语义：实测打了 133 秒、载荷只写 60 秒（`startsAt` 要等 `for` 满足后
+  才起算，`endsAt` 只等 24 个 503 滑出 120 秒窗口），拿"打了多久"当基准只会得到假红。
 
 节奏说明：`rate[2m] > 0.2` 至少要有 24 个失败落在两分钟里，`for: 1m` 再等一分钟，
 所以脚本是"慢速持续打"而不是"瞬间打 100 个"——后者的 rate 会被窗口摊薄，永远到不了 firing。
@@ -34,6 +40,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -213,15 +220,30 @@ def load_records():
 
 
 def find_pushed(records, status):
-    """在推送记录里找本规则的这条告警，返回 (alert, 所在记录的条数) 或 (None, 0)。"""
+    """在推送记录里找本规则的这条告警，返回 (alert, 所在记录条数, 所在记录)。"""
     for record in records:
         alerts = record.get("payload", {}).get("alerts", [])
         for alert in alerts:
             labels = alert.get("labels", {})
             if (labels.get("alertname") == ALERT and labels.get("application") == APP
                     and labels.get("uri") == URI and alert.get("status") == status):
-                return alert, len(alerts)
-    return None, 0
+                return alert, len(alerts), record
+    return None, 0, {}
+
+
+def _parse_ts(value):
+    """载荷里的时间戳：`2026-12-21T02:11:33.123Z` / 带偏移的变体，取不到就 None。"""
+    text = str(value or "").strip()
+    if not text or text.startswith("0001-"):
+        return None
+    text = text.replace("Z", "").replace("z", "")
+    for size, fmt in ((len(text), "%Y-%m-%dT%H:%M:%S.%f"), (19, "%Y-%m-%dT%H:%M:%S"),
+                      (16, "%Y-%m-%dT%H:%M")):
+        try:
+            return datetime.strptime(text[:size], fmt)
+        except ValueError:
+            continue
+    return None
 
 
 def order(token, key):
@@ -251,6 +273,10 @@ def main():
     fired = []
     sent = 0
     codes = {}
+    t_first = None   # 第一个 503 打出去的时刻
+    t_last = None    # 停止制造的的时刻（配置恢复）
+    t_fired = None   # 我们第一次在 Prometheus 里看到它 firing
+    t_gone = None    # 我们第一次看到它不再 firing
     deadline = time.time() + FIRE_TIMEOUT
     try:
         print("已把 create-budget 改成 1ms，按每 {:.1f} 秒 1 单的节奏打，最多 {:.0f} 秒…".format(
@@ -260,6 +286,8 @@ def main():
         while time.time() < deadline:
             st, _body = order(token, "h5xx-{}-{}".format(int(time.time() * 1000), sent))
             sent += 1
+            if t_first is None:
+                t_first = time.time()
             codes[st] = codes.get(st, 0) + 1
             if sent % 2 == 1:
                 _health, fired = alert_state()
@@ -303,6 +331,7 @@ def main():
         mine = [lb for lb in fired if lb.get("application") == APP and lb.get("uri") == URI]
         unknown = [lb for lb in fired if lb.get("uri") == "UNKNOWN"]
         if mine:
+            t_fired = time.time()
             ok("E 告警 firing 且指向接口", "{{application={}, uri={}}}".format(APP, URI))
         else:
             bad("E 告警 firing 且指向接口",
@@ -313,6 +342,7 @@ def main():
             ok("E2 UNKNOWN 那条没被报警", "firing 里只有接口模板，没有 uri=UNKNOWN")
     finally:
         publish_config(original if original is not None else DEFAULT_CONFIG)
+        t_last = time.time()
         print("已恢复 Nacos 配置（不含 create-budget 或恢复原内容）")
 
     # F 自愈
@@ -322,6 +352,7 @@ def main():
         _h, still = alert_state()
         mine_still = [lb for lb in still if lb.get("application") == APP and lb.get("uri") == URI]
         if not mine_still:
+            t_gone = time.time()
             ok("F 5xx 停后告警自愈", "{:.0f} 秒后不再 firing（120 秒窗口滑走）".format(
                 time.time() - start))
             break
@@ -334,7 +365,7 @@ def main():
     deadline = time.time() + 90
     pushed, batch = None, 0
     while time.time() < deadline:
-        pushed, batch = find_pushed(load_records(), "firing")
+        pushed, batch, _rec = find_pushed(load_records(), "firing")
         if pushed:
             break
         time.sleep(3)
@@ -367,9 +398,9 @@ def main():
 
     # I 解除通知：send_resolved=true，转发器靠它关掉卡片
     deadline = time.time() + 120
-    resolved, batch = None, 0
+    resolved, batch, resolved_rec = None, 0, {}
     while time.time() < deadline:
-        resolved, batch = find_pushed(load_records(), "resolved")
+        resolved, batch, resolved_rec = find_pushed(load_records(), "resolved")
         if resolved:
             break
         time.sleep(3)
@@ -377,6 +408,61 @@ def main():
         ok("I 解除通知也到了接收端", "status=resolved，endsAt={}".format(resolved.get("endsAt", "?")))
     else:
         bad("I 解除通知也到了接收端", "120 秒内没等到 resolved（send_resolved 是不是被关了？）")
+
+    # J 解除载荷里的身份：Prometheus 那边序列已经没了，AM 手里只剩上次的 labels——
+    # 这几行是"值班的人能不能认出这是哪个服务的哪个接口"的全部依据。
+    if resolved:
+        labels = resolved.get("labels", {}) or {}
+        group_labels = (resolved_rec.get("payload", {}) or {}).get("groupLabels", {}) or {}
+        problems = []
+        for source, bag in (("labels", labels), ("groupLabels", group_labels)):
+            if bag.get("application") != APP:
+                problems.append("{} 的 application={!r}".format(source, bag.get("application")))
+        if labels.get("uri") != URI:
+            problems.append("labels 的 uri={!r}".format(labels.get("uri")))
+        if labels.get("uri") == "UNKNOWN":
+            problems.append("解除载荷里混进了 uri=UNKNOWN，同一次故障会被当成两个接口")
+        started = _parse_ts(resolved.get("startsAt"))
+        ended = _parse_ts(resolved.get("endsAt"))
+        if not started or not ended:
+            problems.append("startsAt/endsAt 不是真值：{!r} / {!r}".format(
+                resolved.get("startsAt"), resolved.get("endsAt")))
+        elif ended <= started:
+            problems.append("endsAt 不晚于 startsAt：{} → {}".format(started, ended))
+        if problems:
+            bad("J 解除载荷还认得出是哪个服务哪个接口", "；".join(problems))
+        else:
+            ok("J 解除载荷还认得出是哪个服务哪个接口",
+               "labels 与 groupLabels 都带 application={}、uri={}".format(APP, URI))
+    else:
+        bad("J 解除载荷还认得出是哪个服务哪个接口", "I 没通过，跳过")
+
+    # K 时长：`rate[2m] + for 1m` 这条规则和 `up == 0` 不是一套时间语义。
+    # 基准不能用"打了多久"：实测打了 133 秒、载荷只写 60 秒——startsAt 要等到 `for: 1m`
+    # 满足后才起算，endsAt 又只等 24 个 503 滑出 120 秒窗口（24 × 2.5 秒 = 60 秒），
+    # 两头都不是"你开始打/停止打"的时刻。能拿来独立对照的只有我们自己的两次观测：
+    # 第一次在 Prometheus 里看到 firing、第一次看到它消失。
+    if resolved:
+        started = _parse_ts(resolved.get("startsAt"))
+        ended = _parse_ts(resolved.get("endsAt"))
+        watched = int(t_gone - t_fired) if (t_fired and t_gone) else None
+        if not started or not ended or not watched:
+            bad("K 持续时长与亲眼看到的响铃窗口吻合",
+                "缺数据：startsAt={}，endsAt={}，观测窗口={}".format(started, ended, watched))
+        else:
+            span = int((ended - started).total_seconds())
+            traffic = int(t_last - t_first) if (t_first and t_last) else 0
+            if abs(span - watched) <= 30:
+                ok("K 持续时长与亲眼看到的响铃窗口吻合",
+                   "载荷 {} 秒，我们看着它响了 {} 秒（差 {} 秒 ≤ 30）；旁证：这轮打了 {} 秒流量——"
+                   "两者本来就不同，`持续` 只算真的在响的那段".format(
+                       span, watched, abs(span - watched), traffic))
+            else:
+                bad("K 持续时长与亲眼看到的响铃窗口吻合",
+                    "载荷 {} 秒，我们看着它响了 {} 秒，差 {} 秒——这个数不是从载荷算出来的？".format(
+                        span, watched, abs(span - watched)))
+    else:
+        bad("K 持续时长与亲眼看到的响铃窗口吻合", "I 没通过，跳过")
 
     return finish()
 
