@@ -4937,3 +4937,62 @@ E 出现负数不是 bug：`receivedAt` 只到秒，而 Alertmanager 恰好在�
 也就是说：接收端长期不在，过期页会一直攒着，等它回来一次性补投。值班的人可能收到一小时前
 的"已恢复"——补投保证不丢，但补偿不了"晚"。这是链路的既有语义，不是 bug；要治就得在
 接收端/适配器侧加时效判断，那是另一件事。
+
+## 一个 1 秒就红的断言，等于没有信息
+
+第一百一十六轮。CI run `50754950591` 的 `集成验证 A` 第 31 步「库存回补毒单有人工出口」
+1 秒红（08:06:39 → 08:06:40）。前一轮同样的代码是绿的，本地重跑 8/8。
+
+想查的时候卡住了：**job 日志读不到**。匿名 API 只给 run / job / step 的结论与起止时间，
+`/actions/jobs/<id>/logs` 一律 `403`。所以"哪条 SQL 失败了"这唯一有用的信息，正好不在手里。
+
+### 一、把诊断写进步骤输出，而不是指望日志
+
+GH Actions 的步骤 stdout 在网页上能看到，job 日志 API 却没有权限——同一份东西两个入口，
+只有一个入口对我们开。那就让脚本把要看的都打到 stdout：
+
+```python
+def mysql_alive():
+    ...  # 最多 20 秒，每秒 SELECT 1
+    dump.append("ps: " + compose_out("ps", MYSQL_SERVICE)[:600])
+    dump.append("logs: " + compose_out("logs", "--tail", "40", MYSQL_SERVICE)[-1500:])
+```
+
+`compose_out()` 用的是 `docker compose ps/logs <service>`，服务名可被 `MYSQL_SERVICE` 覆盖——
+负向靠它假装 MySQL 不存在，正向则是 `mysql`。
+
+一个细节：`no such service` 出现时立刻跳出等待。服务名写错的话等 20 秒毫无意义，
+只会让负向变慢。
+
+### 二、报错要带语句，不只是 stderr
+
+原来抛 `RuntimeError("SQL 失败: " + stderr)`。1 秒红时看到这行字，仍然不知道是哪一句
+（cleanup 的 DELETE？seed 的 INSERT？）。现在：
+
+```text
+SQL 失败 [SELECT 1 FROM t_order_typo LIMIT 1;] -> 1 | stderr: ... ERROR 1146 (42S02)
+```
+
+语句前 90 字压成一行（`" ".join(statement.split())`，多行 SQL 也能读），返回码和 stderr 都在。
+"连不上 / 表不存在 / 语句写错"三类立刻分得开。
+
+### 三、负向两段
+
+`--negative` 不再只跑一遍齐全的用例，而是专门打这两条诊断路径：
+
+```text
+[PASS] A0 在 MySQL 不可达时红，并打出 ps / logs：service "mysql-typo" is not running |
+       ps: no such service: mysql-typo || logs: no such service: mysql-typo
+[PASS] 坏语句的报错带语句头与 stderr：SQL 失败 [SELECT 1 FROM t_order_typo LIMIT 1;] -> 1 |
+       stderr: mysql: [Warning] ... ERROR 1146 (42S02) at line 1: Table 'yichen_order.t_order_t
+```
+
+第一条用不存在的服务名，第二条用不存在的表名。两条都绿，才说明下次真红的时候
+我们手里有东西可看。
+
+### 四、结论的边界
+
+根因没定死。1 秒的时长最像 `docker compose exec` 那一刻没能进容器（compose 会说
+`service "mysql" is not running`），而上一秒上一步刚用过它。拿不到日志，就只能到这儿。
+能做的是把下一次变成"可查"：A0 会等 20 秒（瞬时抖动大概率自愈），真不愈也会把
+`ps` 与 `logs --tail 40` 带到步骤输出里。

@@ -3,6 +3,47 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-21（第一百一十六轮）：CI 红了一次，只有一秒，而日志我们读不到
+
+第一百一十五轮推上去的 CI run `50754950591` 里，`集成验证 A` 第 31 步
+「库存回补毒单有人工出口」用 **1 秒**红了（08:06:39 → 08:06:40）。A 红，B 被取消，
+整轮红。可这一步上一轮（`50748527934`）是绿的，代码也没动过。
+
+**想查，查不了。** job 日志的 API 是 `403`——匿名只能看 run/job/step 的结论与起止时间，
+拿不到任何一行 stdout。本地重跑同一个脚本 8/8 通过。也就是说：
+
+> 一个 1 秒就红、又没有任何输出的断言，等于没有信息。红的是"我们看不见"。
+
+所以这轮不改业务逻辑，只把这一步做成**能自证**的：
+
+1. **加前置探活 A0**：跑任何 SQL 之前先 `SELECT 1`，最多等 20 秒。连不上就把
+   `docker compose ps mysql` 和 `logs --tail 40 mysql` 一起打到 stdout 上——
+   CI 上这些是能看见的（步骤输出），比 job 日志靠得住。
+2. **SQL 报错带上下文**：原来是 `RuntimeError("SQL 失败: " + stderr)`，语句本身没留。
+   现在抛的是 `SQL 失败 [语句前 90 字] -> 返回码 | stderr: ...`。1 秒红的时候，
+   能一眼分出"连不上 / 表不存在 / 语句写错"。
+3. **异常不再裸退**：`__main__` 里 `try/except` 打 traceback，并补一行
+   `::error::`。第一百一十四轮踩过"异常被 finally 吞掉，只剩 0/0 通过"。
+
+负向两段（`--negative`，几秒跑完）：
+
+```text
+[PASS] A0 在 MySQL 不可达时红，并打出 ps / logs：service "mysql-typo" is not running |
+       ps: no such service: mysql-typo || logs: no such service: mysql-typo
+[PASS] 坏语句的报错带语句头与 stderr：SQL 失败 [SELECT 1 FROM t_order_typo LIMIT 1;] -> 1 |
+       stderr: mysql: [Warning] ... ERROR 1146 (42S02) at line 1: Table 'yichen_order.t_order_t
+```
+
+正向仍是 9/9（多了 A0 这一项）。
+
+**根因没定死，这点要说清楚。** 一个 1 秒的失败，最像的是 `docker compose exec`
+在那一刻没能进容器（compose 会说 `service "mysql" is not running`），而前一秒上一步
+刚用它跑完 SQL；但拿不到日志就没法证实。这轮能做的是：下次再发生，脚本自己把
+`ps` 和 `logs` 打在步骤输出里，不用再猜。
+
+动到的文件：`scripts/verify-stock-release-stuck.py`（加 A0、`--negative`、诊断输出）、
+`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-21（第一百一十五轮）：接收端不在的那几十秒，告警去哪了
 
 前面十几轮（包括刚过去的"不该响的时候"）都默认一件事：接收端活着。它其实是这条链路上
@@ -40,6 +81,15 @@
 
 动到的文件：`scripts/verify-alert-delivery-retry.py`（新增）、`README.md`、`docs/TESTING.md`、
 `.github/workflows/build.yml`。
+
+### CI 验收（run 50754950591，提交 afe6ad4）
+
+新步骤 **54 秒**通过（08:19:57 → 08:20:51），比本地 51 秒差不多——`group_interval` 那 30 秒
+在 2 核 runner 上也一样等着，没有偷工。
+
+但**整轮是红的**，红在与本轮无关的一步：`集成验证 A` 的第 31 步「库存回补毒单有人工出口」
+用了 **1 秒**就失败（08:06:39 → 08:06:40）。A 一红，B 在 08:24:51 被取消（当时跑到第 34 步）。
+也就是说本轮的新步骤这次能过，只是没等到 B 跑完。下面第一百一十六轮专门处理这 1 秒。
 
 ## 2026-12-21（第一百一十四轮）：不该响的时候，真的没响吗
 

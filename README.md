@@ -84,7 +84,7 @@ yichen-cloud
 │   ├── verify-refund-retry-fairness.py # 退款重试不饿死：选单按 update_time 轮转
 │   ├── verify-query-plan.py       # 查询计划体检：退款重试 / 主动查单 / 僵尸清理 / 库存回补走不走索引（18 项）
 │   ├── verify-order-list-nplus1.py # 我的订单列表：一页 N 单只发一次明细查询（5 项）
-│   ├── verify-stock-release-stuck.py # 库存回补毒单：可列出、可手动重试、不被误碰（8 项）
+│   ├── verify-stock-release-stuck.py # 库存回补毒单：可列出、可手动重试、不被误碰；连不上库时自带 ps/logs（9 项）
 │   ├── verify-refund-unsettled.py # 退款悬单：UNKNOWN + FAILED 能列清单、能人工收尾（7 项）
 │   ├── verify-refund-reopen.py # 退款 FAILED 重开：死单 → 重开 → 重试 → 退成功（8 项）
 │   ├── verify-refund-query.py # 退款自动查单：只认确定答案，查不到/金额不一致一律不许猜（12 项）
@@ -359,7 +359,7 @@ python3 scripts/verify-refund-timeout.py                     # 退款渠道超�
 python3 scripts/verify-refund-retry-fairness.py              # 退款重试不饿死：老单优先、刚失败的排后面（约 20 秒）
 python3 scripts/verify-query-plan.py                         # 30 万行下验执行计划：四个后台任务的候选查询都必须走索引、无 filesort、取一批 < 5ms（约 5 分钟）
 python3 scripts/verify-order-list-nplus1.py                  # 我的订单列表：25 单只发 1 条明细 SQL（约 15 秒）
-python3 scripts/verify-stock-release-stuck.py                # 库存回补毒单的清单与手动重试（约 10 秒）
+python3 scripts/verify-stock-release-stuck.py                # 库存回补毒单的清单与手动重试（9 项，约 10 秒；--negative 几秒，验证连不上库/语句写错时的报错够用）
 python3 scripts/verify-refund-unsettled.py                   # 退款悬单（UNKNOWN/FAILED）清单与收尾（约 10 秒）
 python3 scripts/verify-refund-reopen.py                      # 退款 FAILED 重开并退成功（约 10 秒）
 python3 scripts/verify-refund-query.py                       # 退款结果未知自动查单：成功/失败可定性，查不到/金额不一致不动（约 90 秒）
