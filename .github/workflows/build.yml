@@ -339,7 +339,7 @@ jobs:
     # 实测 22.6 分钟：第九十二轮加的「5xx 按接口报警」要 3.5 分钟（造 503 + pending 1 分钟 + 窗口滚走），
     # 原来 25 分钟的上限只剩 2.4 分钟余量，一旦某步慢下来就会超时——超时是"容器被 kill"的坏失败模式。
     # 这一步必须留在 B：它和「下单响应预算」改的是同一个 Nacos 键，同 job 串行才没有竞态。
-    timeout-minutes: 32
+    timeout-minutes: 38
     needs: verify
     # 与 A 完全同一套环境变量。用锚点而不是复制：两边一旦漂移，同一个脚本在 A 绿在 B 红，
     # 排障时最容易被误判成"脚本有问题"
@@ -429,6 +429,14 @@ jobs:
       # 这里用 promtool 验规则表达式（模拟序列，秒级）+ 直接调 Alertmanager API 验路由。
       - name: 告警规则与路由（promtool 单元测试 + webhook 探针）
         run: bash scripts/verify-alert-rules.sh
+
+      # 恢复页那句「持续：N 秒」是算出来的还是写死的？合成载荷和 API 探针都证明不了
+      # （AM 收到带 endsAt 的 POST 会把 startsAt 一起写成那一刻，探针永远是 0 秒）。
+      # 只有真规则给得出：停 user-service 让它真 firing（for: 1m），起回来真 resolved，
+      # 再拿适配器渲染出的数字比对 AM 里真的响着的窗口。脚本自己负责拉回服务、还原 AM 配置。
+      - name: 恢复页的持续时长（真停 user-service，走真规则闭环）
+        run: python3 scripts/verify-alert-span.py
+        timeout-minutes: 6
 
       # 面板坏了不影响业务，所以没人会发现。这里验的是「打开页面真的有数」：
       # datasource uid 对得上、8 条查询都成功、429 面板在真限流后能出数
