@@ -51,6 +51,13 @@ DEFAULT_MAX_ALERTS_PER_MESSAGE = 20
 # 拒收 → 适配器回 502 → AM 按退避无限重试同一页，而这一页永远发不出去。
 # 留 500 字符余量给标题、分节和"还有 N 条"。
 DEFAULT_MAX_CHARS = 4500
+# 第一百一十八轮：预算原来只算告警块，头行和尾行完全在账外。实测预算 300、实发 665——
+# 头行里的分组标签是"每个 key 取 40 字、不限个数"，K8s 那种长 pod 名一拼就点着。
+TAG_MAX_CHARS = int(os.getenv("ALERT_TAG_MAX_CHARS", "120"))
+# 尾行（…还有 N 条未展开）按最坏情况预留，实测最长 34 字，留 60。
+FOOTER_RESERVE = 60
+BLOCK_SEP = "\n\n"
+TRIM_MARK = "…（已截断）"
 
 
 def flatten(value):
@@ -78,8 +85,34 @@ def max_chars():
         return DEFAULT_MAX_CHARS
 
 
-def fit_alerts(payload, render_one):
+def trim_block(block, room):
+    """把一块告警裁到 room 字符内：整行整行地留，末尾标「已截断」。
+
+    为什么不是直接丢掉：单条告警就超预算时（K8s 那种超长 instance、或多行 description），
+    旧的行为是整页只剩「共 1 条，还有 1 条未展开」——占了一次推送，却一个字段都没给，
+    读起来还像 bug。宁可给一条被裁到只剩前几行的，也比空页有用。
+    """
+    if room <= 0:
+        return ""
+    if len(block) <= room:
+        return block
+    lines, used = [], 0
+    for line in block.splitlines():
+        if used + len(line) + 1 + len(TRIM_MARK) > room:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if not lines:
+        keep = max(0, room - len(TRIM_MARK))
+        return (block[:keep] + TRIM_MARK) if keep else ""
+    return "\n".join(lines) + "\n" + TRIM_MARK
+
+
+def fit_alerts(payload, render_one, reserve=0):
     """按条数与字符预算挑出要展开的告警，返回 (渲染好的段落, 没展开的条数)。
+
+    reserve 是"这一页的固定开销"：头行 + 尾行预留。不扣掉它，预算就只是"告警块的预算"，
+    而机器人校验的是整条消息——两者差多少就超多少。
 
     只看条数不够：100 条告警光纯文本就 3 万多字节，钉钉 markdown 5000 字符上限直接顶穿。
     所以两条闸都留着——条数管"读不读得下去"，字符预算管"发不发得出去"。
@@ -87,17 +120,38 @@ def fit_alerts(payload, render_one):
     alerts = alert_list(payload)
     cap = max_alerts_per_message()
     budget = max_chars()
+    room = max(0, budget - reserve) if budget else 0
     parts, used = [], 0
     for index, item in enumerate(alerts):
         if cap and index >= cap:
             return parts, len(alerts) - index
         block = render_one(item)
-        cost = len(block) + (len("\n\n---\n\n") if parts else 0)
-        if budget and used + cost > budget:
+        cost = len(block) + (len(BLOCK_SEP) if parts else 0)
+        if budget and used + cost > room:
+            if not parts and room > len(TRIM_MARK) + 20:
+                trimmed = trim_block(block, room)
+                if trimmed:
+                    parts.append(trimmed)
+                    return parts, len(alerts) - index - 1
             return parts, len(alerts) - index
         parts.append(block)
         used += cost
     return parts, 0
+
+
+def compose(parts, head_line, hidden, total, sep):
+    """把段落拼成一条消息；最后再按预算兜一次底（头行/尾行长度都受上游影响）。"""
+    text = sep.join(p for p in parts if p)
+    pieces = [head_line] + ([text] if text else [])
+    body = "\n\n".join(pieces)
+    if hidden:
+        if not parts:
+            # 一条都没展开时，"还有 N 条未展开（本页共 N 条）"读起来自相矛盾：
+            # 说清楚是预算放不下，比让人以为漏了内容强。
+            body += "\n\n…还有 {} 条未展开（字符预算不足，本页只报条数）".format(hidden)
+        else:
+            body += "\n\n…还有 {} 条未展开（本页共 {} 条）".format(hidden, total)
+    return body
 
 
 def _parse_ts(value):
@@ -252,7 +306,12 @@ def group_tag(payload):
         if not value or value == "-":
             continue
         parts.append("{}={}".format(key, value[:40]))
-    return " · ".join(parts)
+    tag = " · ".join(parts)
+    # 标签个数是上游 group_by 决定的，不受我们控制：不封顶的话，头行能长到把整页顶穿。
+    if len(tag) > TAG_MAX_CHARS:
+        # 省略号也占一个字：截到 TAG_MAX_CHARS - 1 再补，标签段才真的不超过上限
+        tag = tag[:TAG_MAX_CHARS - 1].rstrip(" ·") + "…"
+    return tag
 
 
 def build_text(payload, bold=False):
@@ -267,15 +326,9 @@ def build_text(payload, bold=False):
     tag = group_tag(payload)
     if tag:
         head_line += f" · {tag}"
-    blocks, hidden = fit_alerts(payload, lambda a: format_alert(a, bold=bold))
-    parts = [head_line]
-    for block in blocks:
-        parts.append("")
-        parts.append(block)
-    if hidden:
-        parts.append("")
-        parts.append(f"…还有 {hidden} 条未展开（本页共 {len(alerts)} 条）")
-    return "\n".join(parts)
+    reserve = len(head_line) + 2 + FOOTER_RESERVE
+    blocks, hidden = fit_alerts(payload, lambda a: format_alert(a, bold=bold), reserve=reserve)
+    return compose(blocks, head_line, hidden, len(alerts), BLOCK_SEP)
 
 
 def build_feishu(payload):
@@ -289,17 +342,15 @@ def build_dingtalk(payload):
     head = "告警触发" if status == "firing" else "告警恢复"
     alerts = alert_list(payload)
     extra = truncated_count(payload)
-    blocks, hidden = fit_alerts(payload, format_alert)
     tag = group_tag(payload)
-    text = f"## {head}（{len(alerts)} 条）"
+    head_line = f"## {head}（{len(alerts)} 条）"
     if tag:
-        text += f" · {tag}"
-    text += "\n\n"
+        head_line += f" · {tag}"
     if extra:
-        text += f"> 另有 {extra} 条超出上限未列出（Alertmanager max_alerts）\n\n"
-    text += "\n\n---\n\n".join(blocks)
-    if hidden:
-        text += f"\n\n…还有 {hidden} 条未展开（本页共 {len(alerts)} 条）"
+        head_line += f"\n\n> 另有 {extra} 条超出上限未列出（Alertmanager max_alerts）"
+    reserve = len(head_line) + 2 + FOOTER_RESERVE
+    blocks, hidden = fit_alerts(payload, format_alert, reserve=reserve)
+    text = compose(blocks, head_line, hidden, len(alerts), "\n\n---\n\n")
     return {"msgtype": "markdown", "markdown": {"title": f"{head} yichen-cloud", "text": text}}
 
 

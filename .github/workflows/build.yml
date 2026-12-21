@@ -559,6 +559,13 @@ jobs:
         timeout-minutes: 2
         run: python3 scripts/verify-alert-time-format.py
 
+      # --max-chars 说"单条消息的预算"，钉钉校验的也是整条。这一步量的是"预算到底算到哪"：
+      # 头行（上游 group_by 标签）与尾行原来都在账外，实测预算 300、实发 665；
+      # 单条超预算时还会整页只剩"共 1 条，还有 1 条未展开"。约 10 秒。
+      - name: 一条消息到底多长（预算含头尾 · 长标签封顶 · 单条超预算给截断版）
+        timeout-minutes: 2
+        run: python3 scripts/verify-alert-message-budget.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）
