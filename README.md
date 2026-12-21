@@ -344,7 +344,7 @@ python3 scripts/verify-alert-forward.py                      # 群机器人适�
 python3 scripts/verify-alert-delivery.py                     # 告警链路真推送到接收端：触发 ~90 秒 + 解除 ~35 秒（5 项，会停 inventory）
 python3 scripts/verify-alert-span.py                         # 恢复页的「持续」是算出来的还是写死的：真停 user-service 等真规则响、真恢复（6 项，约 2.5 分钟，会停 user-service 并临时改 AM 路由）
 python3 scripts/verify-alert-grouping-resolved.py            # 两个服务一起宕 4 分钟：解除页各装各的、部分恢复不算全恢复（9 项，会停 order + payment；--negative 30 秒，会临时改 AM group_by 并还原）
-python3 scripts/verify-alert-for-window.py                     # 闪断不报警、停够才报警：停 35 秒 vs 停 85 秒的对照（6 项，约 4.5 分钟，会停 product-service；--negative 2 分钟，临时把 for 改成 10s 再还原）
+python3 scripts/verify-alert-for-window.py                     # 闪断不报警、停够才报警：停 35 秒 vs 停 85 秒的对照（6 项，约 4.5 分钟，会 pause product-service；--negative 2 分钟，临时把 for 改成 1s 再还原）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）
