@@ -339,8 +339,9 @@ jobs:
     # 实测 22.6 分钟：第九十二轮加的「5xx 按接口报警」要 3.5 分钟（造 503 + pending 1 分钟 + 窗口滚走），
     # 原来 25 分钟的上限只剩 2.4 分钟余量，一旦某步慢下来就会超时——超时是"容器被 kill"的坏失败模式。
     # 这一步必须留在 B：它和「下单响应预算」改的是同一个 Nacos 键，同 job 串行才没有竞态。
-    # 第一百一十三轮加「两个服务一起宕」约 4 分钟（停两个服务 + 各等一次真解除），38 → 42。
-    timeout-minutes: 42
+    # 第一百一十三轮加「两个服务一起宕」约 4 分钟，第一百一十四轮加「闪断 vs 停够」约 4.5 分钟，
+    # 38 → 46。
+    timeout-minutes: 46
     needs: verify
     # 与 A 完全同一套环境变量。用锚点而不是复制：两边一旦漂移，同一个脚本在 A 绿在 B 红，
     # 排障时最容易被误判成"脚本有问题"
@@ -535,6 +536,14 @@ jobs:
       - name: 两个服务一起宕时的分页与部分恢复（解除页各装各的 · application 不是 -）
         timeout-minutes: 8
         run: python3 scripts/verify-alert-grouping-resolved.py
+
+      # 前面每一步验的都是"响起来之后"。这一步验反过来：闪断（< for）不许报，
+      # 冻够（> for）必须报，两段用同一条规则同一个服务互相做对照。
+      # 用 docker pause 而不是 stop——stop 会把 Spring 的 30 秒启动也算进 up=0，
+      # "停 35 秒"实际 65 秒，早越过 for: 1m 了。全程约 4.5 分钟。
+      - name: 闪断不报警、停够才报警（35 秒 vs 85 秒的对照 · for 真的等满一分钟）
+        timeout-minutes: 9
+        run: python3 scripts/verify-alert-for-window.py
 
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
