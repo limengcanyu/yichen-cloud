@@ -37,6 +37,14 @@ payment → 各响一页 → 只 `docker start` order → 验解除页只装 ord
    ——`pages()` 加了 `fps`（本次 firing 页的 fingerprint）与 `since`（停服务时刻 - 30 秒）两道筛子，
    踩完这两次假红才干净。
 
+5. **改完规则，被守护脚本自己拦下来了。** `verify-alert-rules.sh` 第 1 节有一条"每条规则都必须带
+   application"的 lint，豁免条件只认 `by (application)` 和裸 `up{...}`。补了 `label_replace` 之后
+   两条都不命中，CI 一跑就红在「告警规则与路由」：
+   `✗ 这些规则的表达式丢了 application：YichenServiceDown：label_replace(...)`。
+   判据加上「expr 里有 `"application"` 字面量就算带」（`label_replace` 的目标标签）。
+   修的时候还踩了个 bash 坑：这段 python 代码是 `python3 -c '...'` 单引号包着的，
+   写 `'"application"'` 会当场截断，只能写 `"\x22application\x22"`。
+
 负向两发：① 规则回退成 `up{...} == 0`、停 user-service 等 84 秒真响，落盘
 `groupLabels={'alertname','instance'}`、`alerts[].application=None` → B 项必红；② `--negative`
 把 `group_by` 临时收成 `[alertname]`（30 秒，探针替代停机），两页并成一页、`groupLabels` 里
@@ -46,8 +54,8 @@ payment → 各响一页 → 只 `docker start` order → 验解除页只装 ord
 order `endsAt 05:24:38` 早于 payment `05:25:38`——先起的先解除，两组互不影响。
 
 动到的文件：`deploy/prometheus/rules.yml`、`deploy/prometheus/rules_test.yml`、
-`scripts/verify-alert-grouping-resolved.py`（新增）、`README.md`、`docs/TESTING.md`、
-`.github/workflows/build.yml`。
+`scripts/verify-alert-grouping-resolved.py`（新增）、`scripts/verify-alert-rules.sh`（lint 判据）、
+`README.md`、`docs/TESTING.md`、`.github/workflows/build.yml`。
 
 ## 2026-12-21（第一百一十二轮）：落盘的载荷对了，不代表群里那段字也对
 

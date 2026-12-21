@@ -4744,3 +4744,23 @@ PASS H 两个服务各一页触发一页解除，共四页，没有一页装两�
 
 第二轮落盘的结束时间：order `endsAt 05:24:38.856Z`、payment `05:25:38.856Z`——
 先起的那个先解除，两个组互不影响。
+
+### 八、改完规则，先被自己写的守护拦下来
+
+`verify-alert-rules.sh` 第 1 节有一条 lint："每条规则都必须带 application，否则会挤进
+`application=""` 那一页"。豁免只认两种写法：`by (application)`，和裸 `up{...}`。
+
+给 `YichenServiceDown` 补 `label_replace` 之后两种都不命中，CI 直接红：
+
+```text
+✗ 这些规则的表达式丢了 application：YichenServiceDown：label_replace( label_replace( up{job=...
+```
+
+这条 lint 是对的（它确实发现"这条规则的 application 不是从 `by` 来的"），只是判据要跟着口径走：
+`label_replace` 的目标标签就是 `application`，表达式里有这个字面量就该算带。
+改的时候还有个 bash 坑——这段 python 代码是 `python3 -c '...'` 单引号包着的，
+写 `'"application"'` 会当场把代码截断（红在 `File "<string>", line 27`），只能写
+`"\x22application\x22"`。
+
+改完 `bash scripts/verify-alert-rules.sh`：**22 通过、0 失败**；顺带跑一遍
+`verify-alert-span.py`（它也依赖这条规则真响）**6/6**、AM 配置零残留。
