@@ -3,6 +3,91 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-21（第一百一十九轮）：配了两个渠道，钉钉一条也没收到
+
+上一轮刚证明"Alertmanager 会重试失败的投递"，这轮去看适配器到底怎么回它。翻代码时先撞见
+一件更基础的事：`deliver()` 里飞书分支、钉钉分支都以 `return` 结尾——
+
+```python
+if ARGS.feishu:
+    ...
+    return "feishu", ...        # ← 到这里就返回了
+if ARGS.dingtalk:
+    ...
+    return "dingtalk", ...
+```
+
+配了 `--feishu` 和 `--dingtalk` 两个渠道时，**钉钉那条分支永远走不到**。而启动日志照样打印
+`渠道 feishu, dingtalk`，`GET /` 也照样把两个都报成 `true`。
+
+实测：两个假机器人（9098 收飞书、9097 收钉钉），适配器两个都配上，推一页 →
+
+```
+适配器回 200 {"delivered": "feishu", "result": "HTTP 200 {\"code\":0}"}
+飞书侧收到 1 条；钉钉侧收到 0 条
+[forward] 监听 :9100，渠道 feishu, dingtalk
+[forward] 已投递 feishu: HTTP 200 {"code":0}
+```
+
+第二个坑在"什么算投递成功"：`post_json` 用 `urlopen`，只有 HTTP 非 2xx 才抛异常，所以
+**群机器人回 200 但业务码非 0 一律被当成成功**。飞书签名配错回 `{"code":19021,"msg":"sign
+match fail"}`，钉钉被限流回 `{"errcode":130101}`，都是 HTTP 200 带错误码。实测：
+
+```
+飞书回 200 但 code=19021（签名错）→ 适配器回 200
+[forward] 已投递 feishu: HTTP 200 {"code":19021,"msg":"sign match fail"}
+```
+
+两件事叠一起的后果：AM 认为投出去了，`repeat_interval: 1h` 内不再重试，这一小时里所有告警
+**静默蒸发**——日志里明明写着 `sign match fail`，判据却是"成功"。
+
+### 改法
+
+`scripts/alert-forward.py` 三处：
+
+- 新增 `signed_url(channel, url)`：把飞书/钉钉的加签逻辑从 `deliver()` 里抽出来（秒级 vs
+  毫秒级、`quote` 整体转义两个老坑都留在注释里），循环里按渠道名调。
+- 新增 `channel_ok(channel, body)`：2xx 之后再看业务码。飞书认 `code` 或 `StatusCode`，
+  钉钉认 `errcode`，非 0 判失败；**body 不是 JSON 就认成功**（老机器人回纯文本 `ok`），
+  宁可漏判也不把正常的判红。
+- 重写 `deliver(payload)`：`targets` 列表装所有配置的渠道，逐个发，成功进 `done`、失败进
+  `failed`；有任何失败就抛 `DeliveryError`，消息里点名失败原因和"已成功：谁"。返回
+  `("feishu,dingtalk", "HTTP 200 业务码 0")`。
+- `Handler.do_POST` 增加 `except DeliveryError` 分支，回 **502**，日志写
+  `投递失败（渠道拒收）`，与网络层失败分开。
+
+**取舍写在这里**：部分失败也回 502，代价是已经成功的渠道会被 AM 重试一遍、重复收到同一页。
+选"重复"是因为另一头是"丢"——重复的那条带着同样的 `startsAt`，肉眼可辨；丢的那条要等
+`repeat_interval` 一小时才有下次机会，而且下次还是可能失败。
+
+### 新增 `scripts/verify-alert-forward-delivery.py`（9 项，本地 5.6 秒）
+
+两个假机器人（`--fs`/`--dt` 可任意指定 HTTP 码与响应体）+ 一个适配器，逐项确认：
+
+| 项 | 验的是什么 |
+| --- | --- |
+| A | 配两个渠道就发两个：两边各 1 条，`delivered=feishu,dingtalk` |
+| B | 两边发的是同一页：飞书 `msg_type=text`、钉钉 `msgtype=markdown`，都含告警名与服务名 |
+| C | 飞书 200 但 `code=19021` → 回 502 |
+| D | 钉钉 200 但 `errcode=130101` → 回 502 |
+| E | HTTP 500 → 回 502 |
+| F | 部分失败（飞书成、钉钉 500）→ 502，错误里点名 `已成功：feishu` |
+| G | 回纯文本 `ok` → 算成功（200），不许把老机器人判红 |
+| H | `--dry-run` 两个渠道都不真发（两侧 0 条，但 `delivered` 仍报两个） |
+| I | 纯函数负向：`channel_ok` 对三种拒收体判 False、对四种成功体判 True |
+
+### 反证
+
+- 把 `channel_ok` 开头改成 `return True`（等价于旧实现"只看 2xx"）→ **6/9**，C、D、I 红。
+- `deliver()` 里 `targets = targets[:1]`（等价于旧实现"只发第一个"）→ **4/9**，A、B、F、H 红。
+
+还原后 9/9。既有三套吃同一份投递/渲染的断言全部回归：`verify-alert-forward.py` 15/15、
+`verify-alert-time-format.py` 7/7、`verify-alert-message-budget.py` 8/8。
+
+动到的文件：`scripts/alert-forward.py`（`DeliveryError` / `signed_url` / `channel_ok` /
+`deliver` / `do_POST`）、`scripts/verify-alert-forward-delivery.py`（新增）、
+`.github/workflows/build.yml`、`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-21（第一百一十八轮）：`--max-chars 300`，发出去 665 个字
 
 `--max-chars` 的说明写的是"单条消息的字符预算"，钉钉那边校验的也是**整条消息**。
