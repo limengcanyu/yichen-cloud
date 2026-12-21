@@ -340,7 +340,7 @@ jobs:
     # 原来 25 分钟的上限只剩 2.4 分钟余量，一旦某步慢下来就会超时——超时是"容器被 kill"的坏失败模式。
     # 这一步必须留在 B：它和「下单响应预算」改的是同一个 Nacos 键，同 job 串行才没有竞态。
     # 第一百一十三轮加「两个服务一起宕」约 4 分钟，第一百一十四轮加「闪断 vs 停够」约 4.5 分钟，
-    # 38 → 46。
+    # 第一百一十五轮加「接收端不在」约 1 分钟，38 → 46。
     timeout-minutes: 46
     needs: verify
     # 与 A 完全同一套环境变量。用锚点而不是复制：两边一旦漂移，同一个脚本在 A 绿在 B 红，
@@ -544,6 +544,13 @@ jobs:
       - name: 闪断不报警、停够才报警（35 秒 vs 85 秒的对照 · for 真的等满一分钟）
         timeout-minutes: 9
         run: python3 scripts/verify-alert-for-window.py
+
+      # 接收端也会死：进程被 kill、容器重建、端口被上一个脚本占着。这一步验的是那段窗口里
+      # 进来的告警没丢——Alertmanager 把失败的留在 notification log 里重试，接收端起来之后
+      # 补投的还是当初那条（startsAt 对得上）。不碰任何容器，靠 AM API 塞探针，约 51 秒。
+      - name: 接收端不在时告警去哪了（投递失败留痕 · 回来补投 · 补的是当初那条）
+        timeout-minutes: 4
+        run: python3 scripts/verify-alert-delivery-retry.py
 
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
