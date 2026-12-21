@@ -4851,3 +4851,89 @@ PASS E 对照组真的响了（停满 for 之后） — Prometheus 里 firing、
 PASS F startsAt 落在停服务后 40~130 秒（for 真的等了一分钟） — 冻结 91 秒后才开始算
 PASS G 收尾：容器在跑 — health 200，up=1.0
 ```
+
+## 接收端不在的那几十秒，告警去哪了
+
+第一百一十五轮。前面每一轮都默认接收端活着——可它真会死：进程被 kill、发版重建容器、
+9099 被别的验证脚本占着。这段窗口里的告警是"等它回来再补给你"还是"投一次就算"，
+以前没有任何一条断言能回答。
+
+结论：**Alertmanager 不丢。** 失败的通知进 notification log，按 `group_interval` 重试到成功。
+`scripts/verify-alert-delivery-retry.py` 7 项，约 51 秒。
+
+### 一、"失败"要留痕，不能只看"没收到"
+
+最容易写错的判据是"接收端没收到 = 投递失败"。一条被静默丢掉、连重试都没排上的通知，
+同样满足"没收到"。真正的证据在 Alertmanager 日志里：
+
+```text
+level=WARN msg="Notify attempt failed, will retry later" receiver=local-sink
+  integration=webhook[0] attempts=1 err="...connection refused"
+```
+
+`will retry later` 才是"它记住了"。所以 C 项断言的是这行日志，不是"AM 里还有这条告警"。
+
+### 二、`--since 6m` 会捞到上一轮的失败
+
+`docker logs --since 6m` 是时间窗口，不是"这一次"。上一轮同名探针的 `Notify attempt failed`
+还在窗口里，只按 alertname 匹配就会拿旧日志冒充新的一次。
+
+第二道筛：从日志行抠 `time=2026-12-21T07:49:03.964Z`，必须晚于本次 `POST` 的时刻（容 5 秒）。
+`parse_utc()` 要先砍掉纳秒——`2026-12-21T07:47:23.953839053Z` 是 `fromisoformat` 吃不下九位小数的。
+
+### 三、webhook 自己先重试 10 次
+
+实测推完探针 10 秒内就出现 `notify retry canceled after 10 attempts`——webhook 集成内部
+带退避打了 10 次（连接拒绝，每次都是秒失败），打完才把失败交回 dispatcher 按 `group_interval`
+排下一轮。
+
+这意味着：**接收端一起来就被喂到，可能只是"同一轮快速重试"还没结束**，验的就不是"补投"。
+所以推完探针先静默 40 秒（`HOLD_SECONDS`），让内部那轮彻底耗尽，再起接收端。
+E 项记录"起好之后多少秒收到"，门槛 100 秒（约三轮 `group_interval`）。
+
+### 四、探针的 alertname 必须分开
+
+`group_by: [alertname, application, instance]` 里没有 `probe` 标签。同一个 alertname 的两次探针
+会并进同一个组，上一轮的解除页和这一轮的 firing 挤在一页里，`ours()` 数不清是哪一次。
+正向用 `DeliveryRetryProbe`、负向用 `DeliveryRetryProbeNeg`。
+
+顺带：手工 `POST /api/v2/alerts` 不带 `endsAt`，`resolve_timeout: 1m` 一到它自己就 resolved。
+不需要清理，也不会一直挂着。
+
+### 五、负向：进程在 ≠ 投得进去
+
+`--negative` 起一个只回 500 的 `BaseHTTPRequestHandler` 占住 9099：端口通、进程活、
+Alertmanager 照样失败、照样重试，但落盘永远 0 条。
+
+```text
+PASS 负向符合预期：接收端回 500 时，Alertmanager 一直重试、落盘 0 条 — D 会因此判红
+```
+
+这条负向专门否掉假判据：如果 D 写成"9099 上有进程 + AM 里没报错"，它就会绿。
+
+### 六、实跑
+
+正向三轮 **7/7**（48~51 秒），负向 **8/8**（1 分 41 秒）：
+
+```text
+PASS A 前置：9099 空闲、Alertmanager ready — 接收端此时不在，正是要测的状态
+PASS B 接收端不在时推探针，Alertmanager 收下了 — POST 200，/api/v2/alerts 里 1 条
+PASS C 投递失败被记下（会重试，不是丢了就算） — msg="Notify attempt failed, will retry later"
+PASS F 接收端不在期间没有任何落盘 — ... 里 0 条属于 retry-1797839340 的记录
+PASS D 接收端回来之后，那条告警补投到了 — 1 条，最早一条 2026-12-21T15:49:45 status=firing
+PASS D2 补投的是当初那条，不是重试时新造的一条 — startsAt 与推入时刻差 1 秒
+PASS E 补投延迟在门槛内 — 接收端起好后 -1 秒收到（门槛 100 秒）
+```
+
+E 出现负数不是 bug：`receivedAt` 只到秒，而 Alertmanager 恰好在起接收端那一刻重试，
+两个时间戳同秒、截断后差 1 秒，所以门槛写成 `-5 <= lag <= 100`。
+
+### 七、一个现场发现：过期页会攒着
+
+本轮开工时 Alertmanager 里挂着一条**一小时前**的失败通知——第一百一十四轮负向把接收端
+`kill -9` 之后，那条 `YichenServiceDown` 的解除页一直没投出去，重试到这次接收端起来才成功
+（`startsAt 07:06:23`，`endsAt 07:06:53`，送达 15:45:56）。
+
+也就是说：接收端长期不在，过期页会一直攒着，等它回来一次性补投。值班的人可能收到一小时前
+的"已恢复"——补投保证不丢，但补偿不了"晚"。这是链路的既有语义，不是 bug；要治就得在
+接收端/适配器侧加时效判断，那是另一件事。
