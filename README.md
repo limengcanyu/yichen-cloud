@@ -106,6 +106,7 @@ yichen-cloud
 │   ├── verify-metric-coverage.py # 指标覆盖审计：每个 yichen_ 指标都有规则或白名单理由（6 项）
 │   ├── verify-container-health.py # 容器体检：退出 / OOM / 自动重启 / 堆参数写反（5 项）
 │   ├── verify-alert-delivery.py   # 告警链路：触发 → AM 分组 → webhook 收到 → 恢复后解除（5 项）
+│   ├── verify-alert-span.py       # 恢复页「持续」是真数值：真停 user-service 触发真规则、真恢复，比对 AM 里响着的窗口（6 项，约 2.5 分钟）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -339,6 +340,7 @@ python3 scripts/verify-container-health.py                    # 容器体检：�
 python3 scripts/verify-alert-grouping.py                     # 告警分组：一次故障一页、两个服务两页（约 1 分钟，走 AM API 塞探针）
 python3 scripts/verify-alert-forward.py                      # 群机器人适配器：飞书/钉钉文案、加签、截断提示、注入压平、5000 字符预算、失败 502、dry-run、标题带分组、恢复页持续时长（10 秒，15 项）
 python3 scripts/verify-alert-delivery.py                     # 告警链路真推送到接收端：触发 ~90 秒 + 解除 ~35 秒（5 项，会停 inventory）
+python3 scripts/verify-alert-span.py                         # 恢复页的「持续」是算出来的还是写死的：真停 user-service 等真规则响、真恢复（6 项，约 2.5 分钟，会停 user-service 并临时改 AM 路由）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）

@@ -3,6 +3,58 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-21（第一百零九轮）：`持续：45 秒` 是算出来的还是写死的，没人证明过
+
+上一轮给解除页补了 `持续：N 秒`，但两层证据都到不了"数值真"：`verify-alert-forward.py` 喂的是
+**合成载荷**（只证明分段格式对），`verify-alert-rules.sh` 第 8 节用的是 `POST /api/v2/alerts`
+造的探针——而 AM 收到带 `endsAt` 的 POST 时会把 `startsAt` 一起写成那一刻，那条恢复页必然是
+`持续：0 秒`。真实时长只有**规则自己评估出来的告警**给得出。
+
+新增 `scripts/verify-alert-span.py`（**6 项**），用生产里现成的 `YichenServiceDown`
+（`up{job="yichen-services"} == 0`、`for: 1m`）跑一次完整闭环：
+
+```text
+docker stop user-service  → up 掉到 0 → for 1m → 真 firing
+docker start user-service → up 回到 1 → 真 resolved → 适配器渲染「持续：…」
+```
+
+A 前置（在跑 / `up=1` / 无残留 / 适配器就绪 / 临时路由生效）· B 真的 firing · C 起回来后自己消失 ·
+D 解除页有 `持续：` 且 > 0 · E 数值与"AM 里真的响着的窗口"吻合 · F 临时路由已还原。
+
+三处不能凭直觉写：
+
+1. **真实规则不带 `bot` 标签，适配器根本收不到它。** 第一版不改配置直接跑，3/5 通过：B、C 都绿
+   （72 秒真 firing、54 秒真恢复），D、E 红、适配器日志里一条没有。`group-bot` 挂在
+   `matchers: ['bot="true"']` 上，`YichenServiceDown` 只有 `alertname`/`application`(空)/`instance`/
+   `severity`，只走 catch-all 的 `local-sink`。所以脚本自己在 `routes:` 后插一条
+   `matchers: ['alertname="YichenServiceDown"']` → `group-bot`、`continue: true`（**必须排在
+   catch-all 前**，那条没有 `continue`，命中就停），热加载后按 `config.original` 确认吃进去，
+   跑完写回备份并复查生效配置里查不到这条 matcher。
+2. **不能拿停机时长当基准。** 第一版 E 比"算出多少秒 vs 容器停了多久"，停机 73 秒、算出 60 秒，
+   误差 13 秒"通过"了——但那是两件事：`startsAt` 是 `for: 1m` 满足后才算的，停机窗口里那 1 分钟
+   pending 不算"在响"。改成比**轮询 AM API 得到的响铃窗口**（`t_gone - t_fire`），容差 90 秒。
+   实测 45 秒 / 45 秒（误差 0）、另一次 45 秒 / 42 秒（误差 3）。
+3. **判据的"缺失"和"声明"要分开。** `installed` 漏了 `global`，F 没执行，配置里留下了临时路由；
+   顺手 `git restore` 还原 → AM 立刻报
+   `Loading configuration file failed ... no such file or directory`、`/-/reload` 返回 **500**、
+   生效配置还是旧的那份。原因是 `alertmanager.yml` 是 `:ro` 的**单文件** bind mount，
+   挂的是那个 inode；`git restore` 是"新文件 + rename"，inode 变了容器就指向一个已消失的文件，
+   只能 `docker compose up -d --force-recreate alertmanager` 重新绑定。所以脚本还原一律**原地写**
+   （`open(path, "wb")` 截断同一 inode），且"热加载 200"之后还要再查一次 `config.original`。
+
+顺带补的健壮性：`http()` 原来只 catch `HTTPError`，端口刚被 kill、监听没起来时 `URLError` 直接抛栈，
+整个脚本崩在 A 前置；改成 `(URLError, OSError)` → 当成"没拿到"。`finally` 里除了把 `user-service`
+拉回来，还在备份存在时还原配置——Ctrl-C 也不会把 AM 留在带临时路由的状态。
+
+实跑 **6/6 通过、退出码 0、2 分 25 秒**。负向：把 `alert-forward.py` 副本的
+`seconds = int((ended - started).total_seconds())` 改成 `seconds = 5999`，**D 依然绿**
+（`持续：1 小时 39 分`，只要求有且 >0），E 立刻红
+`✗ 算出 5940 秒，AM 里响了 45 秒，差 5895 秒——这是写死的还是算错了？`，5/6 通过 -
+这正是 D 单独不够用的证明。
+
+动到的文件：`scripts/verify-alert-span.py`（新增）、`README.md`（脚本清单 + 运行示例）、
+`docs/TESTING.md`（新增一节）、`.github/workflows/build.yml`（集成验证 B 加一步，超时 32 → 36 分钟）。
+
 ## 2026-12-20（第一百零八轮）：解除页和触发页长得一样，看不出"响了多久"
 
 解除页除了标题两个字和 🟢，正文和触发页几乎一样，长列表里很容易被当成"又响了"。这轮给每条

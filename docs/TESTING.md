@@ -4384,3 +4384,72 @@ def say(text):
 `alert-sink.py` 也是 `ThreadingHTTPServer`，同样每个告警一条 `print`——两页同时到就拼在一行。
 按行 grep 的人会以为少了一条。已改成同样的 `SAY_LOCK`（`say()` 整条含换行一次写出去），
 跑完 `grep -c "resolved.*\[sink\]"` 为 0。
+
+## 「持续：45 秒」到底是算出来的还是写死的，只有真规则能证明
+
+第一百零八轮给解除页补了 `持续：N 秒`，但两层证据都到不了"数值真"：
+
+- `verify-alert-forward.py` 的 O 项喂的是**合成载荷**，只能证明分段格式对；
+- `verify-alert-rules.sh` 第 8 节用的是 `POST /api/v2/alerts` 造的探针，而 AM 收到带 `endsAt`
+  的 POST 时会把 `startsAt` 一起写成那一刻，那条恢复页必然是 `持续：0 秒`。
+
+真实时长只有**规则自己评估出来的告警**给得出。`scripts/verify-alert-span.py` 用生产里现成的
+`YichenServiceDown`（`up{job="yichen-services"} == 0`、`for: 1m`）跑一次完整闭环：
+
+```text
+docker stop user-service  →  up{instance="user-service:8201"} == 0  →  for 1m  →  真 firing
+docker start user-service →  up 回到 1                                →  真 resolved →  适配器渲染「持续：…」
+```
+
+六项断言：A 前置（容器在跑 / `up=1` / 无残留告警 / 适配器就绪 / 临时路由已生效）、
+B 停掉后真的 firing、C 起回来后告警自己消失、D 解除页里有 `持续：` 且 > 0、
+E 那个数与"AM 里真的响着的窗口"吻合、F 临时路由已从配置里摘掉并热加载。
+
+### 一、真实规则不带 `bot` 标签，适配器根本收不到它
+
+第一版脚本没改 AM 配置，直接跑：**3/5 通过**，B、C 都绿（72 秒真 firing、54 秒真恢复），
+但 D、E 红——适配器日志里一条都没有。
+
+原因是第一百零五轮把 `group-bot` 挂在了 `matchers: ['bot="true"']` 这条子路由上，而
+`YichenServiceDown` 的 labels 只有 `alertname`/`application`(空)/`instance`/`severity`，
+没人给它加 `bot`，于是它只走 catch-all 的 `local-sink`（:9099）。
+
+所以脚本自己在 `routes:` 后面插一条 `matchers: ['alertname="YichenServiceDown"']` →
+`receiver: group-bot`、`continue: true`，热加载，按 `GET /api/v2/status` 的 `config.original`
+确认吃进去了，跑完再写回备份并复查生效配置里查不到这条 matcher（F 项）。
+
+**必须排在 catch-all 前面**：路由按顺序匹配，`alertname=~".+"` 那条没有 `continue`，命中就停。
+
+### 二、判据里最容易假绿的一处：拿停机时长当基准
+
+第一版 E 项比的是"算出多少秒 vs 容器停了多久"。实测停机 73~81 秒、算出 60 秒，误差 13 秒"通过"了，
+但那是两件事：`startsAt` 是 `for: 1m` 满足之后才算的，停机窗口里那 1 分钟 pending 不算"在响"。
+于是把基准改成**我们亲眼看到它在响的窗口**（`t_gone - t_fire`，轮询 AM API 得到的端点），
+容差 90 秒。实测：算出 45 秒 / AM 里响 45 秒（误差 0 秒）；另一次 45 秒 / 42 秒（误差 3 秒）。
+
+负向证明 D 单独不够用：把 `alert-forward.py` 副本里的 `seconds = int((ended - started).total_seconds())`
+改成 `seconds = 5999`，跑出来 **D 依然绿**（`持续：1 小时 39 分`，只要求"有且 >0"），
+E 立刻红：`✗ 算出 5940 秒，AM 里响了 45 秒，差 5895 秒——这是写死的还是算错了？`，5/6 通过。
+
+### 三、自己踩到的：`git restore` 换掉了 inode，单文件挂载当场失效
+
+第二次跑的时候 `installed` 漏了 `global`，F 没执行，`alertmanager.yml` 里留下了临时路由。
+顺手用 `git restore` 还原——AM 立刻开始报
+`msg="Loading configuration file failed" err="open /etc/alertmanager/alertmanager.yml: no such file or directory"`，
+`/-/reload` 返回 **500**，生效配置里还是旧的那份（带临时路由）。
+
+原因：`alertmanager.yml` 是 `:ro` 的**单文件** bind mount，Docker 挂的是那个 inode。
+`git restore` 是"新文件 + rename"，inode 变了，容器里那份挂载就指向一个已消失的文件。
+只有 `docker compose up -d --force-recreate alertmanager` 能重新绑定。
+
+所以脚本还原时一律**原地写**（`open(path, "wb")` 截断同一个 inode，不换文件），
+这也解释了为什么"改了配置热加载 200"之后还得再查一次 `config.original`——200 只说明 AM 收下了请求。
+
+### 四、顺带补的健壮性
+
+- `http()` 原来只 catch `HTTPError`，端口刚被 kill、监听还没起来时 `URLError` 直接抛栈，
+  整个脚本崩在 A 前置里；改成 `(URLError, OSError)` → 当成"没拿到"，探测本来就是轮询。
+- `finally` 里除了把 `user-service` 拉回来，还要检查备份文件在不在、在就还原配置——
+  Ctrl-C 或断言中途 `sys.exit` 都不会把 AM 留在带临时路由的状态。
+
+实跑：**6/6 通过、退出码 0、2 分 25 秒**（真 firing 75 秒 + 真恢复 45 秒 + 等解除页 ~30 秒）。
