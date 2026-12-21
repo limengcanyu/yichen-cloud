@@ -119,6 +119,10 @@ def duration_text(alert):
     firing 的 endsAt 是零值（0001-01-01），拿它算会得出"持续 -2025 天"这种数；
     ended 早于 started（AM 补的 resolve_timeout 边界、手工塞探针）也算不出来。
     这两种情况宁可不写，也不要写一个错的时间——值班的人会按这个数判断影响面。
+
+    算出来的是 `endsAt - startsAt`，而真实规则的 `startsAt` 是 `for` 满足之后才开始算的
+    （第一百零九轮实测：停机 75 秒、算出 45 秒），所以文案必须带口径说明，
+    否则值班的人会以为"只响了 45 秒"和"停了 75 秒"是两件事对不上。
     """
     # 只看 resolved：firing 的 endsAt 不是"结束时间"，而是"再评估一次的时刻"（AM 给的是
     # 评估时刻 + resolve_timeout，永远在未来），拿它算会写出"持续：1 分"这种假时长。
@@ -141,6 +145,12 @@ def duration_text(alert):
     if minutes:
         return f"{minutes} 分 {secs} 秒" if secs else f"{minutes} 分"
     return f"{secs} 秒"
+
+
+# 口径说明：跟着「持续：」那一行走，放在群消息里。刻意不含数字——
+# verify-alert-span.py / verify-alert-rules.sh 都按 "持续：" 后面第一个数值段解析，
+# 说明里再出现数字会被算进时长。
+SPAN_NOTE = "（从开始响算起，不含判定等待）"
 
 
 def format_alert(alert, bold=True):
@@ -173,7 +183,7 @@ def format_alert(alert, bold=True):
         lines.append(f"开始于：{flatten(alert['startsAt'])[:19]}")
     span = duration_text(alert)
     if span:
-        lines.append(f"持续：{span}")
+        lines.append(f"持续：{span}{SPAN_NOTE}")
     return "\n".join(lines)
 
 

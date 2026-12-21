@@ -516,12 +516,17 @@ def main():
     if not resolved_text or "持续：4 分 12 秒" not in resolved_text:
         problems.append("恢复页里没有「持续：4 分 12 秒」（实际 {!r}）".format(
             (resolved_text or "").splitlines()[-1:]))
+    # 光有数字不够：真实规则算的是 endsAt - startsAt，而 startsAt 是 for 满足后才算的，
+    # 报出来会比现场看到的故障短。不带口径说明，值班的人会以为两者对不上。
+    elif "不含判定等待" not in resolved_text:
+        problems.append("「持续」后面没有口径说明，值班的人不知道它不含 for 等待（实际 {!r}）".format(
+            resolved_text.splitlines()[-1:]))
     if firing_text and "持续：" in firing_text:
         problems.append("触发页也写了「持续：」，那是拿未来的 endsAt 算出来的假时长")
     if problems:
-        bad("O 恢复页写持续时长、触发页不写", "；".join(problems))
+        bad("O 恢复页写持续时长（带口径）、触发页不写", "；".join(problems))
     else:
-        ok("O 恢复页写持续时长、触发页不写", "恢复页尾行「{}」，触发页无「持续：」".format(
+        ok("O 恢复页写持续时长（带口径）、触发页不写", "恢复页尾行「{}」，触发页无「持续：」".format(
             resolved_text.splitlines()[-1]))
 
     return finish()
