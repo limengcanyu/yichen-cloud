@@ -208,6 +208,11 @@ for group in doc.get("groups") or []:
         by_groups = re.findall(r"by\s*\(([^)]*)\)", expr)
         if any("application" in [t.strip() for t in g.split(",")] for g in by_groups):
             continue
+        # 用 `label_replace` 把 application 补出来的，同样满足要求——它在字符串里有
+        # `"application"`，但既不长得像 `by (application)`、也不以 `up{` 开头，
+        # 第一版判据两条都不命中，给 YichenServiceDown 补完标签反而被这条守护判红
+        if "\x22application\x22" in expr:
+            continue
         # 唯一允许不带 application 的：按 instance 抓 up==0 的，它自带 instance
         if expr.startswith("up{") and "instance" not in expr:
             continue
