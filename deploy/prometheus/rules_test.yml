@@ -30,6 +30,8 @@ tests:
               severity: critical
               instance: inventory-service:8203
               job: yichen-services
+              # label_replace 从 instance 补出来的，缺了它群标题里就没有服务名
+              application: yichen-inventory-service
             exp_annotations:
               summary: "inventory-service:8203 已下线"
               description: "服务 inventory-service:8203 连续 1 分钟无法采集指标（进程挂了或端口不通）。"

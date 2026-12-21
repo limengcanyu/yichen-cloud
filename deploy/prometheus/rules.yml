@@ -2,8 +2,23 @@ groups:
   - name: yichen-service-availability
     rules:
       # 7 个实例里任何一个抓不到就报警；本地开发时关掉服务会触发，属预期
+      #
+      # application 是补出来的：`up` 只有 job/instance 两个身份标签，`application` 压根不存在，
+      # 于是这条告警进 Alertmanager 时 `group_by` 里的 application 是空的、群标题渲染成
+      # 「application=-」、适配器正文「服务：-」——值班看了不知道该去翻哪个服务。
+      # `instance` 是 compose 服务名+端口（order-service:8204、auth:8200），
+      # 而全链路其它指标的 application 是 yichen-xxx，所以这里按前缀映射补齐，
+      # 让这条告警与其它规则的标签口径一致（也是它能按 application 分组的前提）。
       - alert: YichenServiceDown
-        expr: up{job="yichen-services"} == 0
+        expr: |
+          label_replace(
+            label_replace(
+              up{job="yichen-services"} == 0,
+              "application", "yichen-$1", "instance",
+              "(order-service|payment-service|product-service|inventory-service|user-service):.*"
+            ),
+            "application", "yichen-$1", "instance", "(auth|gateway):.*"
+          )
         for: 1m
         labels:
           severity: critical
