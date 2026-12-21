@@ -4507,3 +4507,60 @@ docker stop user-service  →  停机 79 秒
 - `python3 scripts/verify-alert-span.py`：**6/6、117 秒**，真规则页
   `持续：30 秒（从开始响算起，不含判定等待）`，E 项 AM 里响了 30 秒、误差 0，停机 79 秒；
 - `python3 scripts/verify-alert-forward.py`：**15/15**。
+
+## 流量驱动的规则解除时，身份会不会跟着丢、时长还成不成立
+
+上一轮只用 `YichenServiceDown`（`up == 0`）验过解除页：那条规则天然带 `instance`，而且是"有没有"
+型。`YichenHttp5xxByUri` 是另一类——`rate[2m] + for 1m`、`sum by (application, uri)`，解除的时候
+Prometheus 那边的序列已经没了，AM 手里只剩上一次的 labels。于是有两个新问题：
+
+1. **解除载荷还认不认得出是哪个服务的哪个接口？**
+2. **`endsAt - startsAt` 还成不成立？** `for: 1m` + `rate[2m]` 是两个不同的滞后源。
+
+答案都在同一个 5xx 脚本里验，不新增等待（复用已有的解除载荷）：J 项看身份，K 项看时长，10 → 12 项。
+
+### 一、`labels` 和 `groupLabels` 是两处，都要看
+
+`labels.application` 是告警自己的标签；`groupLabels` 是 AM 分组时用的那份（`group_by` 是
+`[alertname, application, instance]`，这条规则没有 `instance`，所以只有前两个）。适配器取标题用
+`groupLabels`，正文的「服务：」用 `labels`——只验一处，另一处空了照样会让群里出现「服务：-」。
+
+所以 J 项两处都断言 `application == yichen-order-service`，另外断言 `uri == /orders` 且**不是
+`UNKNOWN`**（同一次故障在网关侧记成 `uri=UNKNOWN`，混进来就会被当成两个接口）。
+
+### 二、K 的基准不能用"打了多久"
+
+第一版拿"实际打 503 的窗口"当基准，容差 120 秒，跑出来：算出 **60 秒**、窗口 **133 秒**，
+差 73 秒"通过"。看着还行，其实是自欺——这两个数本来就不同：
+
+- `startsAt` 要等 `for: 1m` 满足后才起算；
+- `endsAt` 是 24 个 503（24 × 2.5 秒 = 60 秒）滑出 120 秒窗口那一刻。
+
+两头都不是"你开始打 / 停止打"。能用来独立对照的只有**脚本自己的两次观测**：第一次在 Prometheus
+`/api/v1/rules` 里看到它 firing、第一次看到它不再 firing。改成 `|span - (t_gone - t_fired)| ≤ 30`，
+实跑：载荷 60 秒、看着它响 60 秒（差 **0 秒**），旁证那轮打了 121 秒流量。
+
+这条也顺带说明了「持续」到底在说什么：它只算真的在响的那段，不是"故障持续了多久"。
+
+### 三、负向副本必须放在 `scripts/` 下
+
+`verify-http5xx-by-uri.py` 起接收端用的是 `os.path.join(os.path.dirname(os.path.abspath(__file__)),
+"alert-sink.py")`。把负向副本放到 `/tmp/` 里跑，它去找 `/tmp/alert-sink.py`（不存在），
+sink 进程立刻退出，A 项直接红 `接收端 9099 端口起不来`——**第一次跑负向就撞了这个，连着两次**。
+和 `verify-alert-rules.sh` 的 `.neg-*.sh` 是同一个坑：靠 `__file__`/`BASH_SOURCE` 定位的脚本，
+副本必须放回原目录，跑完立刻删。
+
+### 四、负向：把解除载荷改成"另一个接口、更长的故障"
+
+副本里在 I 项之后改载荷（删 `labels.application`、`uri` 改 `UNKNOWN`、`endsAt` 拉到 `startsAt + 600s`）：
+**10/12**，只红 J、K 两项——
+
+```text
+✗ J …labels 的 application=None；labels 的 uri='UNKNOWN'；解除载荷里混进了 uri=UNKNOWN…
+✗ K 载荷 599 秒，我们看着它响了 60 秒，差 539 秒——这个数不是从载荷算出来的？
+```
+
+### 五、实跑
+
+`python3 scripts/verify-http5xx-by-uri.py`：**12/12、约 4 分半**（两轮都过），
+K 项两次都是"载荷 60 秒 / 看着响 60 秒"，流量窗口分别是 133 秒和 121 秒。
