@@ -4613,3 +4613,134 @@ A~K 验的全是 9099 上落盘的**原始 JSON**。可值班的人看到的是�
 `python3 scripts/verify-http5xx-by-uri.py`：**13/13、约 4 分半**（L 只多花 2 秒：起适配器 + 一次重放），
 实页 `【告警恢复】共 1 条 · application=yichen-order-service`，正文 `服务：yichen-order-service`
 与 `持续：60 秒（从开始响算起，不含判定等待）`。
+
+## 两个服务一起挂的时候，恢复页里装的是谁
+
+前面十几轮把这条链路一段段走通了，但每一段都只在**一个组**里验。真实值班最常见的形态是
+"两个服务一起挂"，这时候两件事才要命：
+
+- 两个服务都宕，是各发一页还是揉成一页？
+- 先起一个，解除页里会不会把**还在响的那个**也算成"已恢复"？值班看到「告警恢复」就关单，
+  这里错了就是漏单。
+
+`scripts/verify-alert-grouping-resolved.py` 用真规则 `YichenServiceDown` 跑：
+同时 `docker stop` order 与 payment → 两边各响一页 → 只 `docker start` order →
+验 order 的解除页只装 order、payment 此刻没有任何解除推送 → 再起 payment → 验它也各装各的。
+9 项，约 4 分钟。
+
+### 一、`up` 上根本没有 `application`，群标题里是 `application=-`
+
+写脚本前先查了一眼这条规则的真实标签：
+
+```text
+order-service:8204   | application= None | 1
+payment-service:8205 | application= None | 1
+```
+
+`up{job="yichen-services"}` 只有 `job` 和 `instance` 两个身份标签。`group_by` 里的 `application`
+对这条规则永远是空的，进 Alertmanager 之后 `groupLabels.application` 缺失 →
+群标题渲染成 `application=-`、适配器正文「服务：-」。值班看了不知道该翻哪个服务。
+
+规则里补了 `label_replace`，从 `instance` 反推 `yichen-xxx`（`instance` 是 compose 服务名+端口，
+`auth:8200` / `gateway:8088` 这两个不带 `-service` 后缀，所以要套两层）。7 个实例实测都对：
+
+```text
+auth:8200 -> yichen-auth            gateway:8088      -> yichen-gateway
+order-service:8204 -> yichen-order-service   payment-service:8205 -> yichen-payment-service
+user-service:8201 / product-service:8202 / inventory-service:8203 同理
+```
+
+`rules_test.yml` 里 `YichenServiceDown` 的 `exp_labels` 同步加了 `application`，
+`promtool test rules` 过后才动真环境——不然改完规则、测试还按旧标签断言，promtool 会直接红。
+
+### 二、负向：把规则回退，B 项必然红
+
+把 `expr` 换回 `up{job="yichen-services"} == 0`、HUP、停 user-service，等 84 秒真响，
+落盘收到的就是：
+
+```text
+groupLabels= {'alertname': 'YichenServiceDown', 'instance': 'user-service:8201'}
+alerts[].application= None
+```
+
+`groupLabels` 里连 `application` 这个键都没有——B 项（每页 `groupLabels.application` 是真服务名）
+必然红。回退完原地写回修复版（`label_replace` 回来了、`health ok`），再跑 `promtool` 确认。
+
+### 三、负向（分组）：`group_by` 收成 `[alertname]`，两页并成一页
+
+`--negative` 模式把 `group_by` 临时改成 `[alertname]`、用两条带 `probe` 标签的探针替代真停机
+（30 秒，不动业务服务），结果：
+
+```text
+[PASS] 负向符合预期：group_by 收成 [alertname] 后两页并成一页（2 条）、
+       groupLabels 里 application 也消失了，A/B/H 会红
+```
+
+合并之后 `groupLabels` 里连 `application` 键都没了（两组不共同持有它）——这比"页数从 2 变 1"
+更能说明问题：群标题那条 `application=` 是 `group_by` 给的，不是载荷自带的。
+
+### 四、`config.original` 里 `group_by` 是展开的，不是行内数组
+
+第一次跑负向红在"group_by 没生效"：
+
+```text
+[FAIL] 负向：group_by 没生效
+```
+
+`GET /api/v2/status` 的 `config.original` 是解析后重新序列化的结果，`group_by: [a, b, c]`
+会被展开成逐行 `- a` / `- b` / `- c`。按行内数组去比永远不等。改成"读到 `group_by:` 之后
+收集连续的 `- xxx` 行"再比。
+
+### 五、写文件和热加载之间有时序，还原也要校验
+
+`finally` 里写回原字节、立刻 `POST /-/reload`，返回 200 —— 但 `config.original` 里还是负向的
+`[alertname]`。文件字节是 `diff` 一致的，AM 内存里没换。第一百零九轮在 `git restore` 上踩过
+同一类坑，这轮在 `finally` 里又踩了一次。
+
+改成 `apply_and_check(content, want, tries=3)`：写 → reload → 查 `original` → 不等就再来，
+最多 3 次。还原那次也走它，失败会打印「group_by 没还原回去，需要人工确认」。
+
+### 六、上一轮的解除通知会补投进这一轮的接收端
+
+前两次实跑都红在 E/F，而且红得莫名其妙：
+
+```text
+[FAIL] E yichen-order-service 的解除页只装自己一条 — yichen-order-service 的解除页 0 页
+[FAIL] F 还在响的 yichen-payment-service 没有被推成解除 — 收到 1 页解除
+```
+
+落盘一看，`receivedAt` 是本次运行的时间、`startsAt` 却是**上一轮**的：
+
+```text
+13:13:01 resolved group= yichen-payment-service  startsAt 05:14:23  endsAt 05:15:38
+13:19:03 firing   group= yichen-order-service    startsAt 05:18:53
+```
+
+两层原因叠在一起：
+
+1. 负向探针投的告警带 `probe` 标签，它们过 `resolve_timeout` 后也会推一页"解除"；
+2. 上一轮（或上一次负向）遗留的解除通知，会在接收端刚起来时补投进来——`receivedAt` 很新，
+   事件本身是旧的。
+
+修法是给 `pages()` 加两道筛子：`fps`（本次 firing 页里出现过的 fingerprint）与
+`since`（本次停服务时刻 - 30 秒，比 `startsAt`）。真实告警的 `startsAt` 一定在停服务之后，
+上一轮的一定在之前。加完再跑，落盘就干净了：本次 4 条，`startsAt` 全是同一个 `05:23:38.856Z`。
+
+### 七、实跑
+
+`python3 scripts/verify-alert-grouping-resolved.py`，两轮都是 **9/9**：
+
+```text
+PASS 0 两个服务都在 AM 里真响起来了 — 等了 75 秒
+PASS A 两个服务同时宕 → 两页（按 application 分成两组）
+PASS B 每页 groupLabels.application 是真服务名 — yichen-order-service、yichen-payment-service
+PASS C 每页只装自己那条：application/instance 都对得上、不串组
+PASS D 只起一个：AM 里它消失、另一个还在 — yichen-payment-service 仍在 1 条里
+PASS E yichen-order-service 的解除页只装自己一条，endsAt 是真时间
+PASS F 还在响的 yichen-payment-service 没有被推成解除
+PASS G yichen-payment-service 的解除页也只装自己一条
+PASS H 两个服务各一页触发一页解除，共四页，没有一页装两个服务
+```
+
+第二轮落盘的结束时间：order `endsAt 05:24:38.856Z`、payment `05:25:38.856Z`——
+先起的那个先解除，两个组互不影响。

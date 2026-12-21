@@ -3,6 +3,52 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-21（第一百一十三轮）：两个服务一起挂，恢复页里装的是谁
+
+前面十几轮每一段都只在**一个组**里验。真实值班最常见的形态是两个服务一起挂，这时两件事才要命：
+两个都宕是各发一页还是揉成一页；先起一个时，解除页会不会把**还在响的那个**也算成"已恢复"——
+值班看到「告警恢复」就关单，这里错了就是漏单。
+
+写脚本前先查了这条规则的真实标签，顺手挖出一个真 bug：`up{job="yichen-services"}` 只有 `job` 和
+`instance`，**没有 `application`**（7 个实例实测全是 `None`）。`group_by` 里的 `application` 对
+`YichenServiceDown` 永远是空的，进 AM 后 `groupLabels.application` 缺失 → 群标题渲染成
+`application=-`、适配器正文「服务：-」，值班看了不知道该翻哪个服务。
+
+- `deploy/prometheus/rules.yml`：`YichenServiceDown` 的 `expr` 外面套两层 `label_replace`，
+  从 `instance` 反推 `yichen-xxx`（`auth:8200` / `gateway:8088` 不带 `-service` 后缀，所以要第二层）。
+  7 个实例实测全部映射正确。
+- `deploy/prometheus/rules_test.yml`：`exp_labels` 加 `application: yichen-inventory-service`，
+  `promtool test rules` 先过。
+
+新增 `scripts/verify-alert-grouping-resolved.py`（9 项，约 4 分钟）：同时 `docker stop` order 与
+payment → 各响一页 → 只 `docker start` order → 验解除页只装 order、payment 此刻没有任何解除推送 →
+再起 payment → 验它也各装各的。
+
+四处踩坑：
+
+1. **`config.original` 里 `group_by` 是展开的。** `GET /api/v2/status` 返回的是解析后重新序列化的
+   结果，`group_by: [a, b, c]` 变成逐行 `- a` / `- b` / `- c`，按行内数组比永远不等。
+2. **写文件和热加载之间有时序，还原也要校验。** `finally` 里写回原字节 + reload 200，`original`
+   里却还是负向的 `[alertname]`（文件 `diff` 是一致的）。改成 `apply_and_check`：写 → reload →
+   查 `original` → 不等再来，最多 3 次。
+3. **负向探针要带唯一标签。** 标签完全相同的探针会被 AM 当同一条去重，`repeat_interval: 1h` 内
+   不再发通知，第二次跑负向一页都收不到。
+4. **上一轮的解除通知会补投进这一轮的接收端。** `receivedAt` 是本次的时间、`startsAt` 是上一轮的
+   ——`pages()` 加了 `fps`（本次 firing 页的 fingerprint）与 `since`（停服务时刻 - 30 秒）两道筛子，
+   踩完这两次假红才干净。
+
+负向两发：① 规则回退成 `up{...} == 0`、停 user-service 等 84 秒真响，落盘
+`groupLabels={'alertname','instance'}`、`alerts[].application=None` → B 项必红；② `--negative`
+把 `group_by` 临时收成 `[alertname]`（30 秒，探针替代停机），两页并成一页、`groupLabels` 里
+`application` 直接消失 → A/B/H 会红。
+
+实跑两轮 **9/9**，停 → 响 72~75 秒；落盘 4 条，`startsAt` 同一个 `05:23:38.856Z`，
+order `endsAt 05:24:38` 早于 payment `05:25:38`——先起的先解除，两组互不影响。
+
+动到的文件：`deploy/prometheus/rules.yml`、`deploy/prometheus/rules_test.yml`、
+`scripts/verify-alert-grouping-resolved.py`（新增）、`README.md`、`docs/TESTING.md`、
+`.github/workflows/build.yml`。
+
 ## 2026-12-21（第一百一十二轮）：落盘的载荷对了，不代表群里那段字也对
 
 A~K 验的都是 9099 上的**原始 JSON**；值班的人看到的却是适配器翻译出来的那一页——标题里的
