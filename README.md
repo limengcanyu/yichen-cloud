@@ -54,7 +54,7 @@ yichen-cloud
 │   ├── verify-callback.sh         # 支付回调验签验证（签名/重放/金额篡改）
 │   ├── verify-query.sh            # 主动查单验证（回调丢失时反查渠道补单）
 │   ├── alert-sink.py              # 本地告警接收端（落盘，当链路探针）
-│   ├── alert-forward.py           # 告警转发：Alertmanager → 飞书/钉钉群机器人（「开始于」按北京时间渲染并标注）
+│   ├── alert-forward.py           # 告警转发：Alertmanager → 飞书/钉钉群机器人，「开始于」按北京时间渲染并标注；两个渠道都配就都发，任一回的业务码非 0 则回 502 让 AM 重试
 │   ├── stress-order.py            # 并发抢购压测：N 并发抢 M 件，校验不超卖、失败原因准确
 │   ├── stress-multi-item.py       # 交叉下单：两商品反向顺序并发，验库存侧加锁顺序不死锁
 │   ├── verify-pay-close-race.py   # 竞态：迟到支付自动退款 / 支付后关单不误杀 / 库存守恒
