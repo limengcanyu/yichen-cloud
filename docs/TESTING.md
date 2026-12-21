@@ -4564,3 +4564,52 @@ sink 进程立刻退出，A 项直接红 `接收端 9099 端口起不来`——*
 
 `python3 scripts/verify-http5xx-by-uri.py`：**12/12、约 4 分半**（两轮都过），
 K 项两次都是"载荷 60 秒 / 看着响 60 秒"，流量窗口分别是 133 秒和 121 秒。
+
+## 群里看到的那段字，得拿真实载荷翻一遍才算验过
+
+A~K 验的全是 9099 上落盘的**原始 JSON**。可值班的人看到的是适配器翻译出来的那一页：标题里的
+`application` 来自 `groupLabels`、正文「服务：」来自 `labels`、「持续」是适配器自己算的。
+合成载荷证明不了这一层——它的 `groupLabels` / `annotations` 是按理想形态自己拼的。
+
+所以 L 项把**这一次真实的解除记录原样重放**给 9100 上的适配器（`--dry-run --verbose`），
+对渲染出来的那一页断言四件事：
+
+1. 头行是解除页，且带 `application=yichen-order-service`；
+2. 头行**不含** `uri=`——`group_by` 是 `[alertname, application, instance]`，`uri` 不该出现在标题里；
+3. 正文「服务：yichen-order-service」不是 `服务：-`；
+4. 「持续：60 秒（从开始响算起，不含判定等待）」与载荷里 `endsAt - startsAt` 算出来的数一致。
+
+### 一、dry-run 的 HTTP 响应只有 200 个字符
+
+`alert-forward.py` 的 dry-run 分支返回的是 `json.dumps(msg)[:200]`——够验"发的是哪条渠道"，
+不够验整页文案。整页只在 `--verbose` 的 stdout 里，所以这里和 `verify-alert-span.py` 一样：
+起进程、写日志、从日志里按"页"切（`【` 开头到下一个 `[forward]` 行）。
+
+### 二、`持续` 不一定是 `N 秒`
+
+第一版正则写成 `^持续：(\d+) 秒`，实跑立刻红：
+
+```text
+✗ L 正文里没有「持续：N 秒」（实际 ['持续：1 分 15 秒（从开始响算起，不含判定等待）'])
+```
+
+75 秒会被渲染成 `1 分 15 秒`。改成和 `verify-alert-span.py` 一样的通用解析（`天/小时/分/秒`
+四档求和，且只取 `（` 之前那段），再和载荷算出来的秒数比。
+
+### 三、负向：只抹掉重放用的那份 `application`
+
+副本里在 L 之前把**给适配器的那份**载荷的 `labels.application` 与 `groupLabels.application` 抹掉
+（J 仍用原载荷，所以 J 该绿）：
+
+```text
+✗ L …标题里没有 application=yichen-order-service：'【告警恢复】共 1 条'；
+   正文「服务：」不是 yichen-order-service（labels 没带过去？）
+```
+
+12/13，只红 L——正好证明"落盘载荷对"和"群文案对"是两件事。
+
+### 四、实跑
+
+`python3 scripts/verify-http5xx-by-uri.py`：**13/13、约 4 分半**（L 只多花 2 秒：起适配器 + 一次重放），
+实页 `【告警恢复】共 1 条 · application=yichen-order-service`，正文 `服务：yichen-order-service`
+与 `持续：60 秒（从开始响算起，不含判定等待）`。

@@ -3,6 +3,40 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-21（第一百一十二轮）：落盘的载荷对了，不代表群里那段字也对
+
+A~K 验的都是 9099 上的**原始 JSON**；值班的人看到的却是适配器翻译出来的那一页——标题里的
+`application` 来自 `groupLabels`、正文「服务：」来自 `labels`、`持续` 是适配器自己算的。
+合成载荷证明不了这一层（`groupLabels` 是按理想形态自己拼的）。
+
+所以加 L 项：把**这一次真实的解除记录原样重放**给 9100 上的适配器，对渲染出来的那一页断言
+四件事——头行是解除页且带 `application=yichen-order-service`；头行**不含** `uri=`（`group_by`
+里没有它）；正文「服务：」不是 `-`；「持续」与载荷算出来的秒数一致且带口径。**12 → 13 项**。
+
+两处不能凭直觉写：
+
+1. **dry-run 的响应只有 200 个字符。** `alert-forward.py` 的 dry-run 分支返回
+   `json.dumps(msg)[:200]`，够验渠道、不够验整页；整页只在 `--verbose` 的 stdout 里，
+   所以只能起进程、写日志、按"页"切（和 `verify-alert-span.py` 同一套）。
+2. **`持续` 不一定是 `N 秒`。** 第一版正则 `^(\d+) 秒` 实跑立刻红：
+   `正文里没有「持续：N 秒」（实际 ['持续：1 分 15 秒（…）']）`——75 秒会渲染成 `1 分 15 秒`。
+   改成 `天/小时/分/秒` 四档求和（只取 `（` 之前那段）再比。
+
+负向：只把**给适配器的那份**载荷的 `application`（`labels` 与 `groupLabels` 两处）抹掉，
+J 仍用原载荷所以该绿 → **12/13，只红 L**：
+
+```text
+✗ L …标题里没有 application=yichen-order-service：'【告警恢复】共 1 条'；
+   正文「服务：」不是 yichen-order-service（labels 没带过去？）
+```
+
+实跑 **13/13、约 4 分半**（L 只多花 2 秒），实页
+`【告警恢复】共 1 条 · application=yichen-order-service` + `服务：yichen-order-service` +
+`持续：60 秒（从开始响算起，不含判定等待）`。
+
+动到的文件：`scripts/verify-http5xx-by-uri.py`（`adapter_page`/`_last_page`/`_span_seconds`、L 项、
+`finish()` 兜底清 9100）、`README.md`（13 项）、`docs/TESTING.md`（新增一节）。
+
 ## 2026-12-21（第一百一十一轮）：换一类规则解除，身份会不会丢、时长还成不成立
 
 第一百零九、一百一十轮验的都是 `YichenServiceDown`（`up == 0`）：天然带 `instance`、"有没有"型。
