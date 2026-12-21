@@ -108,6 +108,7 @@ yichen-cloud
 │   ├── verify-alert-delivery.py   # 告警链路：触发 → AM 分组 → webhook 收到 → 恢复后解除（5 项）
 │   ├── verify-alert-span.py       # 恢复页「持续」是真数值：真停 user-service 触发真规则、真恢复，比对 AM 里响着的窗口（6 项，约 2.5 分钟）
 │   ├── verify-alert-grouping-resolved.py # 两个服务一起宕：两组各一页、只起一个时解除页不装还在响的那个、`application` 是规则补出来的真服务名（9 项，约 4 分钟）
+│   ├── verify-alert-for-window.py # 闪断到底报不报：停 35 秒（< for: 1m）进过 pending 但绝不 firing、接收端一条不收；对照组停 85 秒必须响（6 项，约 4.5 分钟）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -343,6 +344,7 @@ python3 scripts/verify-alert-forward.py                      # 群机器人适�
 python3 scripts/verify-alert-delivery.py                     # 告警链路真推送到接收端：触发 ~90 秒 + 解除 ~35 秒（5 项，会停 inventory）
 python3 scripts/verify-alert-span.py                         # 恢复页的「持续」是算出来的还是写死的：真停 user-service 等真规则响、真恢复（6 项，约 2.5 分钟，会停 user-service 并临时改 AM 路由）
 python3 scripts/verify-alert-grouping-resolved.py            # 两个服务一起宕 4 分钟：解除页各装各的、部分恢复不算全恢复（9 项，会停 order + payment；--negative 30 秒，会临时改 AM group_by 并还原）
+python3 scripts/verify-alert-for-window.py                     # 闪断不报警、停够才报警：停 35 秒 vs 停 85 秒的对照（6 项，约 4.5 分钟，会停 product-service；--negative 2 分钟，临时把 for 改成 10s 再还原）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）
