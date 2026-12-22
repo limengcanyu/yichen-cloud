@@ -48,6 +48,15 @@
 `deploy/prometheus/rules_test.yml`（新增 11b 块）、`.github/workflows/build.yml`、
 `README.md`、`docs/TESTING.md`。
 
+### CI 验收（run 50992649963，提交 3345c3c）
+
+`verify` 8 步 62 秒、`integration-business` 44 步 18 分 3 秒、`integration-ops` **49 步 33 分 29 秒**，
+整轮 **34 分 47 秒**，全绿。
+
+新步骤「每条告警规则都有 promtool 用例」在第 39 位，**1 秒**——
+容器里 prometheus 已经在跑，`docker cp` 两份文件加一次 promtool 就是一次子进程的事。
+它也顺带成了 11b 边界用例在 CI 里的唯一守卫：`>= 3600` 那种改法只有这一步会红。
+
 ## 2026-12-22（第一百二十四轮）：第 8 个服务上线，这条告警的 application 就空了
 
 ### 根因是"枚举"
