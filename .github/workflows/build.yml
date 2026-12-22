@@ -521,7 +521,12 @@ jobs:
       # 30 秒内就能断言分页结果；顺手验同服务同规则的两个接口仍然合成一页。
       - name: 告警分组（一次故障一页 · 两个服务两页）
         timeout-minutes: 6
-        run: python3 scripts/verify-alert-grouping.py
+        # 输出同时 tee 到 /tmp/logs：job 日志匿名取不到（403），失败时只有这里能留证。
+        # 第一百二十一轮这一步在 CI 上 29 秒就红过一次，日志里连结果行都没有。
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-grouping.py 2>&1 | tee /tmp/logs/alert-grouping.log
 
       # 适配器那一层以前只是读代码：文案有没有渲染、签名有没有带上、投递失败会不会报错。
       # 本地起两个假机器人（:9200 飞书 / :9202 钉钉）加四个适配器（正常 / 死端口 / 钉钉 / dry-run）。
@@ -582,7 +587,11 @@ jobs:
       # 这里真杀进程再拉起来，验的是文件那条链，不是函数。
       - name: 重启之后还记不记得（去重表落盘 · 过期键启动即丢 · 坏行不让进程起不来）
         timeout-minutes: 2
-        run: python3 scripts/verify-alert-forward-dedupe-restart.py
+        # 这一步真 kill 进程再拉起，失败时要看清是"进程没死"还是"文件没读回来"。
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-forward-dedupe-restart.py 2>&1 | tee /tmp/logs/alert-dedupe-restart.log
 
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。

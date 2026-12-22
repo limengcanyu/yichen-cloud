@@ -5396,3 +5396,92 @@ python3 scripts/verify-alert-forward-dedupe-restart.py
 
 "成功也不落盘"只红三项，因为启动压缩仍会写文件、只是内容为空——这也说明那些"顺手看一眼
 文件行数"的断言（`lines_after_first == 1`）不是装饰。
+
+## 监控脚本自己崩了，谁来报
+
+### 先承认一件事：CI 上那次红，我们看不到它的日志
+
+第一百二十一轮的 CI 在步骤 27「告警分组」红了，29 秒退出（平时 199 秒）。job 日志匿名取不到
+（403），artifact 里只有容器日志，没有脚本自己的 stdout。所以那一次唯一的证据是**耗时**。
+
+结论先写在这：**能拿到 stdout 之前，任何"复现不出来所以是偶发"的说法都是猜。** 这一轮做四件事，
+其中一件就是让 stdout 进 artifact。
+
+### 三处会让脚本自己崩的地方
+
+一、**读到半行**。sink 是一个进程写，脚本是另一个进程读，大载荷分几次 `write` 时最后一行可能
+只有半条 JSON：
+
+```text
+崩了: JSONDecodeError Expecting ',' delimiter: line 1 column 71 (char 70)
+```
+
+`29 秒 + 没有结果行` 正是这个样子：A、B 都过了，C 判页数时撞上 sink 写一半。
+
+二、**起不来却不说为什么**。`ensure_sink()` 原来把子进程 stderr 送进 `/dev/null`，失败只剩
+一句"端口被别的进程占着？"，而且只等一轮 10 秒。
+
+三、**探针名固定**。AM 对同组同标签的告警在 `repeat_interval: 1h` 内只通知一次，探针名写死
+`case-b` 的话，同一个 AM 上跑第二遍 B/C/D 全部收不到页。实测撞过：5/6，B 报 `0 页，首页 0 条`。
+
+### 四处改法
+
+| 位置 | 改法 |
+| --- | --- |
+| `load_records()` | 坏行 `continue`。半行不是错误数据，是"还没写完" |
+| `ensure_sink(rounds=3)` | 清自家孤儿 → stderr 落文件 → 失败打尾部两行 → 最多三轮 |
+| `sink_procs()` | 只认"python 起 + `--port` 后面恰好跟着这个端口" |
+| `guarded()` | 任何异常都打 traceback，仍然输出结果行，退出码 1 |
+
+`sink_procs()` 的判定为什么这么严：第一版按子串认，把跑脚本的那条
+`bash -c "... alert-sink.py --port 9099 ..."` 也认成了孤儿，**把自己的父 shell 杀了**。
+退出码 137，脚本在下一条命令里才东窗事发——一条"防御性"的代码差点变成事故。
+
+### 四组实验，都在本地能跑
+
+```bash
+# 一、自家孤儿占着 9099：应当清掉它、然后 6/6
+python3 scripts/alert-sink.py --port 9099 --out /tmp/orphan.jsonl &
+python3 scripts/verify-alert-grouping.py
+
+# 二、紧接着再跑一遍（同一个 AM）：探针名带 pid 之后仍然 6/6
+python3 scripts/verify-alert-grouping.py
+
+# 三、别人的进程占着 9099：5 秒失败，并报出占用者
+python3 -m http.server 9099 &
+python3 scripts/verify-alert-grouping.py
+
+# 四、AM 不可达：traceback + 结果行，退出码 1
+AM=http://127.0.0.1:1 python3 scripts/verify-alert-grouping.py
+```
+
+实测：
+
+| 场景 | 结果 |
+| --- | --- |
+| 自家孤儿 | 清掉 pid 42885，6/6，79.9 秒 |
+| 立刻再跑一遍 | 6/6，91.9 秒 |
+| 别人占着 | 5.0 秒，`占着它的是 pid 65301 python3 -m http.server 9099`，退出 1 |
+| AM 不可达 | traceback + `Z 脚本未预期异常`，1/2，退出 1 |
+| 落盘混一行半行 | `load_records()` 读到 1 条，不崩 |
+
+### 半行那一条怎么单独验
+
+不用等真并发，造一行截断的 JSON 读一遍就够：
+
+```python
+import importlib.util
+spec = importlib.util.spec_from_file_location("g", "scripts/verify-alert-grouping.py")
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+m.SINK_OUT = "/tmp/half.jsonl"
+print(len(m.load_records()))
+```
+
+文件里一行完整 + 一行截断，应当只读到 1 条。把 `except ValueError: continue` 去掉，
+同一份文件立刻 `JSONDecodeError`——这就是反证。
+
+### 顺手把 stdout 留进 artifact
+
+`build.yml` 里这一步与「重启之后还记不记得」都改成 `2>&1 | tee /tmp/logs/...`，失败时随
+`container-logs-ops` 一起上传。下一次再红，至少能看到它崩在哪一项，而不是只数秒数。

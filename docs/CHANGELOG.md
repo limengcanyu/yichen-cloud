@@ -1,5 +1,69 @@
 # 变更记录
 
+## 2026-12-22（第一百二十二轮）：监控脚本自己崩了，谁来报
+
+上一轮 CI 红在第 27 步「告警分组」：29 秒退出，平时要 199 秒。那一步没被改过，本地也复现不出来。
+翻代码找"哪个地方会因为别人同时写文件而崩"，找到三处，全在 `scripts/verify-alert-grouping.py`。
+
+### 一、读到半行就整个脚本没了
+
+sink 是一个进程写、脚本是另一个进程读。大载荷会分几次 `write`，读到的最后一行可能只有半条
+JSON。原来这里直接 `json.loads`：
+
+```text
+崩了: JSONDecodeError Expecting ',' delimiter: line 1 column 71 (char 70)
+```
+
+A、B 都过、C 判页数时正撞上 sink 写一半——这就是"29 秒退出、连结果行都没有"的样子。
+改法：坏行 `continue`。半行不是错误数据，是"还没写完"，2 秒后的下一次读会拿到完整行。
+
+### 二、起不来时只说"端口被占着？"
+
+`ensure_sink()` 原来把子进程的 stderr 送进 `/dev/null`，只等一轮 10 秒。现在：
+
+- 先按命令行清掉**自家的** `alert-sink.py` 孤儿（上一步留下的），别人的进程一律不碰；
+- stderr 落临时文件，失败时打尾部两行——现在能看到 `OSError: [Errno 48] Address already in use`；
+- 最多三轮，CI runner 慢时单轮 10 秒不够；
+- A 失败时用 `port_owner()` 说出是谁占着：`占着它的是 pid 65301 python3 -m http.server 9099`。
+
+第一版按子串认孤儿，把跑脚本的那条 `bash -c "... alert-sink.py --port 9099 ..."` 也认成了孤儿，
+**把自己的父 shell 杀了**（退出码 137，下一条命令才东窗事发）。现在只认"python 起 + `--port`
+后面恰好跟着这个端口"。
+
+### 三、探针名固定，一个小时内跑第二遍就全变"0 页"
+
+Alertmanager 对同组同标签的告警在 `repeat_interval: 1h` 内只通知一次。探针名写死 `case-b`，
+同一个 AM 上跑第二遍，B/C/D 全部收不到页。实测撞过一次：孤儿场景 5/6，B 报
+`0 页，首页 0 条`。现在探针名带 pid：`case-b-` 加进程号，一批全新告警，与上一轮无关。
+
+### 四、兜底：崩了也要有结果行
+
+`guarded()` 接住任何未预期异常，打 traceback，**照样输出结果行**（`Z 脚本未预期异常`），退出码 1。
+监控脚本自己崩掉时，最该说清的是"崩在哪一项"，不是让人从栈里找。
+
+### 五、把 stdout 留进 artifact
+
+`build.yml` 里这一步与新增的「重启之后还记不记得」都改成
+`python3 ... 2>&1 | tee /tmp/logs/ 下的日志`（带 `set -o pipefail`）。job 日志匿名取不到，
+失败时只有 artifact 这条路能看到脚本自己说了什么。
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 自家孤儿占着 9099 | 清掉 pid 42885，6/6，79.9 秒 |
+| 紧接着再跑一遍（同一个 AM，探针名带 pid） | 6/6，91.9 秒 |
+| 别人的进程占着 9099（`python3 -m http.server`） | 5.0 秒失败，抛出占用者 pid + 命令行，退出 1 |
+| AM 不可达（`AM=http://127.0.0.1:1`） | traceback + `Z 脚本未预期异常`，1/2，退出 1 |
+| 落盘里混一行半行 | `load_records()` 读到 1 条，不崩 |
+
+反证：把 `except ValueError: continue` 去掉，同一份半行文件立刻 `JSONDecodeError`（改前实测）。
+
+动到的文件：`scripts/verify-alert-grouping.py`（`load_records` / `ensure_sink` / `sink_procs` /
+`port_owner` / `guarded` / 探针名带 pid）、`.github/workflows/build.yml`（两步 tee 到 `/tmp/logs`）、
+`docs/TESTING.md`。
+
+
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
@@ -73,6 +137,16 @@ D 项是这脚本的锚：如果只验"A 跨重启不重发"，那么任何"永�
 `dedupe_remember` / `--dedupe-file` / `GET /` 加 `dedupeFile` / 启动日志）、
 `scripts/verify-alert-forward-dedupe-restart.py`（新增）、`.github/workflows/build.yml`、
 `README.md`、`docs/TESTING.md`。
+
+### CI 验收（run 50955132142，提交 59b28c1）：红在步骤 27
+
+`verify` 8/8、`integration-business` 44/44 都绿；`integration-ops` **红在第 27 步「告警分组」**，
+29 秒就退出（平时 199 秒），后面 14 步全被 skip，整轮没有跑完。
+
+那一步不是本轮新增的，也不在本轮改动的文件里（本轮只动了 `alert-forward.py` 与新增的
+`verify-alert-forward-dedupe-restart.py`）。本地"先跑 delivery、再跑 grouping"连续 5 次全绿，
+所以这是环境敏感的偶发，不是逻辑回归。job 日志匿名取不到（403），唯一的线索就是那 29 秒——
+这件事留给了下一轮，也顺手暴露了一个更该修的问题：**脚本崩掉时，CI 里连它崩在哪一项都留不下来。**
 
 ## 2026-12-22（第一百二十轮）：同一页重推十几次，群会被刷爆
 
