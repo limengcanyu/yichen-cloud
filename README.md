@@ -117,6 +117,7 @@ yichen-cloud
 │   ├── verify-alert-forward-dedupe-restart.py # 重启还记不记得：去重表落盘、过期键启动即丢、坏行/不可写路径不让进程起不来（10 项，5 秒）
 │   ├── verify-alertmanager-config-guard.py # 改坏配置会不会把通道改哑：reload 被拒、旧配置逐字没变、仍能收告警、字节还原（6 项，3 秒）
 │   ├── verify-alert-label-coverage.py # 新服务上线后 application 还在不在：targets 与 label_replace 正则必须逐一对上（5 项，秒级）
+│   ├── verify-alert-rule-test-coverage.py # 规则写了不等于测过：每条 alert 都得有用例、用例不能指着已改名的规则、promtool 真跑一遍（5 项，6 秒）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -361,6 +362,7 @@ python3 scripts/verify-alert-forward-dedupe.py                # 同一页重推�
 python3 scripts/verify-alert-forward-dedupe-restart.py        # 重启后还记得：真杀进程再起，验去重文件（10 项，5 秒，不动容器；--dedupe-file 落盘）
 python3 scripts/verify-alertmanager-config-guard.py           # 改坏配置会不会把告警改哑：reload 被拒 / 旧配置还在跑 / 通道仍能收（6 项，3 秒，会临时改 alertmanager.yml 再按字节还原）
 python3 scripts/verify-alert-label-coverage.py               # 新服务上线后 application 还在不在：targets 与 label_replace 逐一对上、线上实例一致（5 项，0.3 秒，只读）
+python3 scripts/verify-alert-rule-test-coverage.py           # 每条告警规则都有 promtool 用例：规则改名/漏测/阈值写成 >= 都能抓到（5 项，6 秒，只读 + 容器内 promtool）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）

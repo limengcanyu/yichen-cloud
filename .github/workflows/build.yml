@@ -613,6 +613,16 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-label-coverage.py 2>&1 | tee /tmp/logs/alert-label-coverage.log
 
+      # 规则写了不等于测过：promtool 只跑"测试文件里有的"，它不会告诉你哪条规则压根没人管。
+      # 新加一条规则、忘了加用例，CI 照样绿——而没被测过的规则，最容易写错 label 名或阈值方向。
+      - name: 每条告警规则都有 promtool 用例（且用例真能跑）
+        timeout-minutes: 3
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-rule-test-coverage.py 2>&1 \
+            | tee /tmp/logs/alert-rule-test-coverage.log
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

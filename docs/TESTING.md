@@ -5597,3 +5597,43 @@ python3 scripts/verify-alert-label-coverage.py --rules /tmp/rules-notpl.yml
 
 第二组的意义：**部分命中比全空更阴**。7 个服务里 6 个补对了、1 个是空的，翻配置时很容易
 以为改对了——D 会把那一个点名。
+
+## 规则写了，不等于测过
+
+`promtool test rules` 只跑"测试文件里写了什么"，不会告诉你哪条规则没人管。
+`scripts/verify-alert-rule-test-coverage.py` 把两头绑起来（5 项，6 秒）：
+
+| 项 | 查什么 |
+| --- | --- |
+| A1/A2/A3 | 规则清单解析、无重名、命名前缀统一 |
+| B1 | 用例里的 `alertname` 都真实存在（规则改名后测试还指着旧名会红） |
+| C1 | 每条规则至少被一个 `alert_rule_test` 引用 |
+| D1 | 每条规则至少两处断言（既测触发也测不触发） |
+| E1 | 在 prometheus 容器里 `promtool test rules` 真跑一遍 |
+
+### 它抓到的真问题
+
+`YichenQueryJobPausedLong` 的 `expr` 是 `> 3600`（开区间），但只有一个"涨到 3700 会响"的用例，
+从来没有用例证明"停在 3600 不响"。于是补了 11b 块：
+
+```bash
+# 恒为 3600 秒 → eval_time 8m → exp_alerts: []
+```
+
+### 反证
+
+```bash
+# 1) 删掉 11b 边界块 → D1 红
+# 2) 删掉 YichenJvmHeapHigh 的全部用例块 → C1 红（D1 连带）
+# 3) alertname 拼错成 YichenRateLimitd → B1 + E1 红
+# 4) 规则 > 3600 改成 >= 3600 → 只有 E1 红
+```
+
+第 4 条是关键：静态检查全绿，只有真跑才看得出"1 小时整也开始报警了"。
+所以 D 项管"有没有人测"，E 项管"测得对不对"，缺一不可。
+
+### 两个坑
+
+- `docker cp` 落进容器是 `root:root 0600`，prometheus 用户读不了，
+  报 `open ...: permission denied`，必须 `chmod -R a+r`。
+- `rule_files: rules.yml` 是相对测试文件目录的路径，两份文件要放进容器同一个临时目录。
