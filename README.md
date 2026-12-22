@@ -115,6 +115,7 @@ yichen-cloud
 │   ├── verify-alert-forward-delivery.py # 适配器怎么回 Alertmanager：配两个渠道就发两个、渠道回 200 但业务码非 0 判失败（回 502 让 AM 重试）、部分失败点名已成功的渠道（9 项，6 秒）
 │   ├── verify-alert-forward-dedupe.py # 同一页重推不会刷屏：按渠道记成功凭据、失败不记账（否则重试被自己挡住）、换 startsAt 才算新页（11 项，4 秒）
 │   ├── verify-alert-forward-dedupe-restart.py # 重启还记不记得：去重表落盘、过期键启动即丢、坏行/不可写路径不让进程起不来（10 项，5 秒）
+│   ├── verify-alertmanager-config-guard.py # 改坏配置会不会把通道改哑：reload 被拒、旧配置逐字没变、仍能收告警、字节还原（6 项，3 秒）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -357,6 +358,7 @@ python3 scripts/verify-alert-message-budget.py                 # 消息预算口
 python3 scripts/verify-alert-forward-delivery.py              # 适配器怎么回 AM：双渠道都发、业务码非 0 回 502（AM 才会重试）、部分失败点名已成功者（9 项，6 秒，不动容器）
 python3 scripts/verify-alert-forward-dedupe.py                # 同一页重推：按渠道去重、只记成功、失败不挡重试（11 项，4 秒，不动容器）
 python3 scripts/verify-alert-forward-dedupe-restart.py        # 重启后还记得：真杀进程再起，验去重文件（10 项，5 秒，不动容器；--dedupe-file 落盘）
+python3 scripts/verify-alertmanager-config-guard.py           # 改坏配置会不会把告警改哑：reload 被拒 / 旧配置还在跑 / 通道仍能收（6 项，3 秒，会临时改 alertmanager.yml 再按字节还原）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）

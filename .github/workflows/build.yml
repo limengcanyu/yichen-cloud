@@ -593,6 +593,16 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-forward-dedupe-restart.py 2>&1 | tee /tmp/logs/alert-dedupe-restart.log
 
+      # 告警系统最常见的自伤是"改配置把通道改哑"：reload 被拒、旧配置还在跑，而改的人以为生效了。
+      # 这一步会把 alertmanager.yml 原地弄坏再还原（finally 里按字节还原，SIGTERM 也兜），
+      # 验的是"被拒时旧配置逐字没变"和"通道还能收告警"。
+      - name: 改坏配置会不会把告警改哑（reload 被拒 · 旧配置还在跑 · 通道仍能收）
+        timeout-minutes: 3
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alertmanager-config-guard.py 2>&1 | tee /tmp/logs/alertmanager-config-guard.log
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

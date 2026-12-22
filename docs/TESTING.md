@@ -5485,3 +5485,62 @@ print(len(m.load_records()))
 
 `build.yml` 里这一步与「重启之后还记不记得」都改成 `2>&1 | tee /tmp/logs/...`，失败时随
 `container-logs-ops` 一起上传。下一次再红，至少能看到它崩在哪一项，而不是只数秒数。
+
+
+## 改配置把告警通道改哑了，谁看得出来
+
+### 为什么这条要单独验
+
+改 `alertmanager.yml` 有两种失败方式，都不是"报错"这种显眼的失败：
+
+1. reload 被拒，旧配置继续跑——**看起来一切正常**，只是你改的东西没生效；
+2. 坏文件留在磁盘上，容器下次重启**起不来**——那时所有告警通道一起断。
+
+第 2 条是真正危险的：`alertmanager.yml` 是 `:ro` 单文件挂载，容器重启就读它。所以这个脚本
+做完实验一定要把文件按字节还原，并且**先备份**。
+
+### 六项怎么分工
+
+| 项 | 判据 |
+| --- | --- |
+| A | 文件 sha + `/api/v2/status` 的 `config.original`（规范化后的生效配置） |
+| B | `/-/reload` 非 2xx，正文含 `failed to reload config` |
+| C | `config.original` 与基线逐字相同 |
+| D | 坏配置下 AM 仍能收告警（探针经 `local-sink` 落到 :9099） |
+| E | 还原后 reload 200，生效配置仍是 Baseline |
+| F | 文件字节与备份一致 |
+
+C 项是这一轮的核心：**"旧配置还在跑"要靠 AM 自己说，不能靠"文件没变"**。文件是 3087 字节
+（带注释），生效配置是 1384 字符（规范化），拿文件比会永远不等。
+
+### 自己会不会踩到的两个坑
+
+一、`POST /api/v2/alerts` 要的是数组：
+
+```bash
+curl -X POST :9093/api/v2/alerts -d '[{"labels":{"alertname":"X","severity":"warning"},
+  "startsAt":"...","endsAt":"..."}]'
+```
+
+写成 `{"alerts": [...]}` 会回 400 `cannot unmarshal object into Go value of type
+models.PostableAlerts`。
+
+二、探针标签里必须有每次都不同的东西（这里用 `run` 带 pid），否则同一个 AM 上 1 小时内
+第二遍会被 `repeat_interval` 吃掉，D 项红得莫名其妙。
+
+### 跑法
+
+```bash
+python3 scripts/verify-alertmanager-config-guard.py
+```
+
+要 Alertmanager 9093 在跑、9099 空闲。本地 3 秒（第一次跑 11~23 秒，因为组是新建的、
+要等 `group_wait`；之后同一组已存在，追加告警直接按 `group_interval` 推）。
+
+### 反证
+
+| 改法 | 结果 |
+| --- | --- |
+| reload 没发（拿 status 冒充） | 5/6，B 红 |
+| 拿文件当生效配置 | 5/6，C 红 |
+| payload 写成 `{"alerts":[...]}` | 5/6，D 红 |

@@ -1,5 +1,73 @@
 # 变更记录
 
+## 2026-12-22（第一百二十三轮）：改配置把告警改哑了，谁看得出来
+
+### 一次真实的手滑长什么样
+
+有人改 `alertmanager.yml`，缩进错了一格，`curl -X POST :9093/-/reload` 打完就走。Alertmanager
+**拒了这次 reload**、继续用旧配置跑——这在设计上是对的，但如果没人看响应体，第二天你会发现
+"配置明明改了却没效果"。
+
+更坏的一条：坏配置已经躺在磁盘上。这个文件是 `:ro` 单文件挂载，容器下次重启会读它——
+**起不来，所有告警通道同时断掉**，而根因是一小时前那一格缩进。
+
+### 实测（Alertmanager 0.28.1）
+
+| 动作 | 结果 |
+| --- | --- |
+| 写坏 `resolve_timeout: [1m` 后 reload | `500`，正文 `failed to reload config: yaml: line 5: did not find expected ',' or ']'` |
+| 坏配置下的 `config.original` | 1384 字符、sha 与基线相同——旧配置逐字还在跑 |
+| 坏配置下 POST 一条告警 | `200`，10 秒后落到接收端（通道没断） |
+| 文件还原后 reload | `200`，`config.original` 仍是那条 |
+
+### 新增 `scripts/verify-alertmanager-config-guard.py`（6 项，本地 3 秒）
+
+| 项 | 验的是什么 |
+| --- | --- |
+| A | 基线：文件字节 sha + `config.original`（解析后的规范形式，不是文件内容） |
+| B | 写坏后 reload 必须非 2xx，且正文写明原因 |
+| C | 坏配置时 `config.original` 与基线**逐字相同** |
+| D | 坏配置时 AM 仍收告警：探针进接收端（:9099） |
+| E | 还原后 reload 回 200，生效配置仍是基线那条 |
+| F | 文件字节级还原（sha 与备份一致），不把坏配置带进下一个步骤 |
+
+C 项为什么比的是 `config.original` 而不是文件：文件 3087 字节（含注释），生效配置 1384 字符
+（规范化后）。拿文件比会永远不等，也就永远在报"配置变了"——这是反证里第二行证明的事。
+
+### 两个坑
+
+一、**`POST /api/v2/alerts` 收的是数组**，不是 `{"alerts": [...]}`：
+
+```text
+400 {"code":400,"message":"parsing alerts body from \"\" failed, because json: cannot unmarshal
+object into Go value of type models.PostableAlerts"}
+```
+
+第一版就是这么写的，D 项当场红在 400。
+
+二、**探针标签固定 → 连跑第二遍收不到**。AM 对同组同标签的告警在 `repeat_interval: 1h` 内
+只通知一次，实测 4/6。给探针加一个 `run` 标签带 pid 就好了——和上一轮 grouping 脚本同一个坑，
+这是第二次踩，说明"探针必须唯一"该当成习惯而不是灵感。
+
+### 反证
+
+| 改法 | 结果 | 红了哪项 |
+| --- | --- | --- |
+| reload 请求根本没发（拿 `/api/v2/status` 冒充 reload） | 5/6 | B |
+| 把磁盘文件当"生效配置" | 5/6 | C |
+| payload 用 `{"alerts": [...]}` | 5/6 | D |
+| 还原 | 6/6 | — |
+
+### 两处防御
+
+- `write_in_place()`：必须原地写。`mv` / `sed -i` 会换 inode，`:ro` 单文件挂载看到的还是旧文件，
+  脚本会验出一个"reload 没生效"的假象（第一百一十一轮踩过）。
+- `SIGTERM` 转异常：CI 的 `timeout-minutes` 到期会发 TERM，默认行为是进程当场死、`finally` 不执行。
+  这一步的 `finally` 负责把改坏的文件写回去——留在坏状态会把后面所有步骤一起带下水。
+
+动到的文件：`scripts/verify-alertmanager-config-guard.py`（新增）、`.github/workflows/build.yml`、
+`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-22（第一百二十二轮）：监控脚本自己崩了，谁来报
 
 上一轮 CI 红在第 27 步「告警分组」：29 秒退出，平时要 199 秒。那一步没被改过，本地也复现不出来。
