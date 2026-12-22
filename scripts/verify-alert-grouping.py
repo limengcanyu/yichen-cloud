@@ -30,6 +30,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -43,6 +44,14 @@ DISPATCH_TIMEOUT = int(os.environ.get("DISPATCH_TIMEOUT", "60"))
 # 探针自己在 endsAt 到期后从 Alertmanager 消失
 TTL_SECONDS = 45
 SETTLE_SECONDS = 6  # 连续这么久没有新记录，认为这一轮推完了
+# 探针名带 pid：Alertmanager 对"同组同标签"的告警在 repeat_interval（1h）内只通知一次。
+# 固定名的话，同一个 AM 上 1 小时内跑第二遍会一条都收不到、B/C/D 全判成"0 页"——
+# 本地连续两次实测撞过。带上 pid 就是一批全新的告警，与上一轮无关。
+RUN_ID = str(os.getpid())
+CASE_B = "case-b-" + RUN_ID
+CASE_C = "case-c-" + RUN_ID
+CASE_D = "case-d-" + RUN_ID
+CASES = (CASE_B, CASE_C, CASE_D)
 
 results = []
 own_sink = []
@@ -82,39 +91,123 @@ def sink_reply():
         return None
 
 
-def ensure_sink():
-    """起自己的接收端，并核对应答的 pid 就是刚起的子进程（第九十三轮踩过端口被占的假成功）。"""
-    reply = sink_reply()
-    if reply and reply.get("pid"):
+def sink_procs(port):
+    """这个端口上跑着的 alert-sink.py —— 通常是上一步留下的孤儿。
+
+    只认命令行里同时有 `alert-sink.py` 和 `--port <port>` 的进程。别人的进程哪怕占着
+    9099 也一律不碰：那是环境坏了，得报出来让人看，不该被脚本静默清掉。
+    """
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=,args="],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    pids = []
+    for line in out.splitlines():
+        pid, _, args = line.strip().partition(" ")
+        if not pid.isdigit():
+            continue
+        argv = args.split()
+        if not argv or not os.path.basename(argv[0]).startswith("python"):
+            continue
+        # 必须"是 python 起的、且参数里恰好在 --port 后面跟着这个端口"。
+        # 只按子串认会出人命：跑脚本的那条 `bash -c "... alert-sink.py --port 9099 ..."`
+        # 也在 ps 列表里，第一版就杀了自己的父 shell（退出码 137，下条命令才东窗事发）。
+        named = [a for a in argv if a.endswith("alert-sink.py")]
+        if not named or "--port" not in argv:
+            continue
+        at = argv.index("--port")
+        if len(argv) > at + 1 and argv[at + 1] == str(port):
+            pids.append(int(pid))
+    return pids
+
+
+def port_owner(port):
+    """尽力说清楚是谁占着这个端口。拿不到就返回空串——诊断代码不许把脚本搞挂。"""
+    try:
+        pids = subprocess.run(["lsof", "-nP", "-iTCP:{}".format(port), "-sTCP:LISTEN", "-t"],
+                              capture_output=True, text=True, timeout=10).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    owners = []
+    for pid in pids:
+        if not pid.isdigit():
+            continue
         try:
-            os.kill(int(reply["pid"]), 9)
-        except OSError:
-            pass
-        time.sleep(1)
-    open(SINK_OUT, "w", encoding="utf-8").close()
-    proc = subprocess.Popen(
-        [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert-sink.py"),
-         "--port", str(SINK_PORT), "--out", SINK_OUT],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(20):
+            cmd = subprocess.run(["ps", "-p", pid, "-o", "args="],
+                                 capture_output=True, text=True, timeout=10).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            cmd = ""
+        owners.append("pid {} {}".format(pid, cmd or "（命令行不可读）"))
+    return "; ".join(owners)
+
+
+def ensure_sink(rounds=3):
+    """起接收端，并核对回话的 pid 就是子进程（九十三轮踩过假成功）。
+
+    三处加固都来自第一百二十一轮 CI 上那次 A 挂（步骤 27，29 秒就退出）：
+    一、先清掉自家留下的 alert-sink.py 孤儿（按命令行认，不按端口乱杀）；
+    二、起不来时**把子进程的 stderr 打出来**——以前它进了 /dev/null，日志里只剩一句
+        "端口被别的进程占着？"，等于没诊断；
+    三、最多三轮。CI runner 慢的时候单轮 10 秒的等待不够。
+    """
+    err_path = os.path.join(tempfile.mkdtemp(prefix="yichen-grouping-sink-"), "sink.err")
+    for attempt in range(1, rounds + 1):
+        for pid in sink_procs(SINK_PORT):
+            try:
+                os.kill(pid, 9)
+                info("清掉残留的接收端 pid={}".format(pid))
+            except OSError:
+                pass
         reply = sink_reply()
-        if reply and reply.get("pid") == proc.pid:
-            own_sink.append(proc.pid)
-            return True
-        if proc.poll() is not None:
-            return False
-        time.sleep(0.5)
+        if reply and reply.get("pid"):
+            try:
+                os.kill(int(reply["pid"]), 9)
+            except OSError:
+                pass
+        time.sleep(1)
+        open(SINK_OUT, "w", encoding="utf-8").close()
+        with open(err_path, "wb") as err_fp:
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "alert-sink.py"),
+                 "--port", str(SINK_PORT), "--out", SINK_OUT],
+                stdout=subprocess.DEVNULL, stderr=err_fp)
+        for _ in range(20):
+            reply = sink_reply()
+            if reply and reply.get("pid") == proc.pid:
+                own_sink.append(proc.pid)
+                return True
+            if proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        try:
+            tail = open(err_path, encoding="utf-8", errors="replace").read().strip().splitlines()[-2:]
+        except OSError:
+            tail = []
+        info("接收端第 {} 次启动失败（退出码 {}）：{}".format(
+            attempt, proc.poll(), " / ".join(tail) or "没有输出"))
     return False
 
 
 def load_records():
+    """读落盘记录，**半行要跳过**。
+
+    sink 是一个进程写、这边另一个进程读，大载荷分几次 write 时读到截断的 JSON 很正常。
+    以前这里直接 `json.loads`，第一百二十一轮 CI 上就是这么崩的：A 和 B 都过了、C 判页数
+    时正撞上 sink 写一半，`JSONDecodeError` 把整个脚本带走（那一步 29 秒就红，日志里连
+    结果行都没有）。半行不是错误数据，是"还没写完"——2 秒后下一次读会拿到完整行。
+    """
     records = []
     try:
         with open(SINK_OUT, encoding="utf-8") as fp:
             for line in fp:
                 line = line.strip()
-                if line:
+                if not line:
+                    continue
+                try:
                     records.append(json.loads(line))
+                except ValueError:
+                    continue
     except FileNotFoundError:
         pass
     return records
@@ -188,7 +281,11 @@ def still_known(name):
 
 def main():
     if not ensure_sink():
-        bad("A 准备", "接收端 {} 起不来（端口被别的进程占着？）".format(SINK_PORT))
+        detail = "接收端 {} 起不来".format(SINK_PORT)
+        owner = port_owner(SINK_PORT)
+        if owner:
+            detail += "；占着它的是 {}".format(owner)
+        bad("A 准备", detail)
         return finish()
     ok("A 准备", "接收端就绪（:{} → {}）".format(SINK_PORT, SINK_OUT))
 
@@ -198,11 +295,11 @@ def main():
 
     # B 同一规则、同一服务、两个接口：uri 不在分组键里，应该合并成一页
     http("POST", AM + "/api/v2/alerts",
-         probe_alerts("case-b", [
+         probe_alerts(CASE_B, [
              {"alertname": "YichenProbeGroupUri", "application": "yichen-order-service", "uri": "/orders"},
              {"alertname": "YichenProbeGroupUri", "application": "yichen-order-service", "uri": "/refunds"},
          ]))
-    got = wait_pages("case-b")
+    got = wait_pages(CASE_B)
     size = len(got[0]) if got else 0
     if len(got) == 1 and size == 2:
         ok("B 同服务同规则两个接口 → 一页", "一页 2 条（uri 不参与分组）")
@@ -211,11 +308,11 @@ def main():
 
     # C 同一规则、两个服务：这是要修的那条——application 必须在分组键里
     http("POST", AM + "/api/v2/alerts",
-         probe_alerts("case-c", [
+         probe_alerts(CASE_C, [
              {"alertname": "YichenProbeGroupService", "application": "yichen-order-service"},
              {"alertname": "YichenProbeGroupService", "application": "yichen-payment-service"},
          ]))
-    got = wait_pages("case-c")
+    got = wait_pages(CASE_C)
     sizes = sorted(len(page) for page in got)
     if len(got) == 2 and sizes == [1, 1]:
         ok("C 同规则两个服务 → 两页", "两页各 1 条：{}".format(
@@ -229,11 +326,11 @@ def main():
 
     # D 同一个服务、两条规则：不同信号不揉在一页（故意的取舍）
     http("POST", AM + "/api/v2/alerts",
-         probe_alerts("case-d", [
+         probe_alerts(CASE_D, [
              {"alertname": "YichenProbeGroupRate", "application": "yichen-inventory-service"},
              {"alertname": "YichenProbeGroupUri", "application": "yichen-inventory-service"},
          ]))
-    got = wait_pages("case-d")
+    got = wait_pages(CASE_D)
     if len(got) == 2 and sorted(len(page) for page in got) == [1, 1]:
         ok("D 同服务两条规则 → 两页", "两条规则各一页，页里只有自己那条")
     else:
@@ -242,20 +339,20 @@ def main():
 
     # E 分组键里的值必须是真的：每条告警都得带非空 application
     missing = [a["labels"].get("alertname", "?")
-               for page in pages("case-b") + pages("case-c") + pages("case-d")
+               for page in pages(CASE_B) + pages(CASE_C) + pages(CASE_D)
                for a in page if not a["labels"].get("application")]
     if missing:
         bad("E 每条都带 application", "{} 条缺 application：{}".format(len(missing), missing))
     else:
         ok("E 每条都带 application", "三组探针共 {} 条，application 都非空".format(
-            sum(len(p) for p in pages("case-b") + pages("case-c") + pages("case-d"))))
+            sum(len(p) for p in pages(CASE_B) + pages(CASE_C) + pages(CASE_D))))
 
     # F 探针别留下来污染后面的步骤
     deadline = time.time() + TTL_SECONDS + 60
     while time.time() < deadline and any(
-            still_known(name) for name in ("case-b", "case-c", "case-d")):
+            still_known(name) for name in (CASE_B, CASE_C, CASE_D)):
         time.sleep(5)
-    left = [name for name in ("case-b", "case-c", "case-d") if still_known(name)]
+    left = [name for name in (CASE_B, CASE_C, CASE_D) if still_known(name)]
     if left:
         bad("F 探针已过期清理", "Alertmanager 里还挂着：{}".format(left))
     else:
@@ -280,5 +377,20 @@ def finish():
     return 0
 
 
+def guarded():
+    """兜住任何未预期异常：打印 traceback，但仍然给出结果行。
+
+    CI 上崩过一次，日志只留 traceback、连 `结果: x/y` 都没有——监控脚本自己崩掉时，
+    最该说清楚的是"崩在哪一项"，而不是让人从栈里找。
+    """
+    try:
+        return main()
+    except Exception as exc:  # noqa: BLE001  兜底就是它的职责
+        import traceback
+        traceback.print_exc()
+        bad("Z 脚本未预期异常", "{}: {}".format(type(exc).__name__, exc))
+        return finish()
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(guarded())
