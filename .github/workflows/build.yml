@@ -572,6 +572,12 @@ jobs:
         timeout-minutes: 3
         run: python3 scripts/verify-alert-forward-delivery.py
 
+      # 同一页重推是常态（webhook 集成内部退避重试 10 次 + group_interval 30 秒补投）。
+      # 去重必须按渠道、只记成功：飞书成了不能连带把钉钉标成已发，失败那次也不能留痕。
+      - name: 同一页重推会不会刷屏（按渠道去重 · 只记成功 · 失败不挡重试）
+        timeout-minutes: 2
+        run: python3 scripts/verify-alert-forward-dedupe.py
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

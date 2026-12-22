@@ -5221,3 +5221,96 @@ python3 scripts/verify-alert-forward-delivery.py
 第一行就说出来、直接退出，不会自己去杀别人的进程。不需要 Docker、不需要 AM、不动任何容器。
 
 CI 里排在「一条消息到底多长」之后，`timeout-minutes: 3`（本地 5.6 秒，CI 约 4~5 秒）。
+
+## 同一页会被推十几次，群为什么没被刷爆
+
+### 先把"重推"这件事坐实
+
+上一节（《配了两个渠道，为什么钉钉一条也没收到》）定下"部分失败回 502"。而 502 的后果，在
+《接收端不在的那几十秒，告警去哪了》里已经量过：
+
+- webhook 集成内部先带退避重试 **10 次**（10 秒内打完），全失败才报 `Notify attempt failed, will retry later`；
+- 之后按 `group_interval`（30 秒）继续补投，直到拿到 2xx。
+
+也就是说"部分失败"（飞书成、钉钉 500）会让飞书陪着被推 10 次以上。实测连推 3 次：
+
+```
+同一页推 3 次 → 飞书 3 条；钉钉 3 条
+```
+
+一个真实的 3 节点告警、重复 10 次 = 群里 30 条。这不是理论风险。
+
+### 去重的三条硬约束
+
+**一、只记成功。** 失败那次一旦留痕，下一次重试就被自己挡住：
+
+```python
+if channel_ok(name, body):
+    done.append(name)
+    dedupe_remember(key)      # ← 只有这一条路径会记账
+```
+
+反证时把 `dedupe_remember` 提到判断之前 → G 项立刻红（9/11），因为业务码失败的那次把页面
+标成了"已发"，重试被跳过，告警真丢了。
+
+**二、按渠道分开记。** 指纹里带 channel 前缀：
+
+```python
+raw = channel + "\x1f" + "\x1f".join(sorted(parts))
+```
+
+去掉前缀 → 4/10（F、G、J 红）。表现是飞书成功之后钉钉也被判成"已发"，那一页永远到不了钉钉。
+
+**三、指纹只看 (状态, alertname, startsAt)。**
+
+- 不算 annotations：AM 在重推之间会补 `endsAt`、resolved 说明之类，算进去就永远命中不了；
+- 不看顺序：AM 重推时 `alerts` 的顺序不保证稳定，E 项就是拿两条告警颠倒顺序来验的；
+- 要算 status：`firing` 与 `resolved` 是两页，不能互相顶掉。
+
+### 一个自己挖的坑：算指纹把整批弄成 502
+
+去重加完，先跑既有 15 项，`K 坏条目不拖垮整批` 红：
+
+```
+[FAIL] K 坏条目不拖垮整批 — 适配器回了 HTTP 502（整批被一条坏数据拖死）
+```
+
+`alerts` 数组里被塞了一个字符串条目（模拟上游中间件改坏），`alert.get("labels")` 抛
+`AttributeError`；而算指纹在 `try` 之外，一抛就是整批 502——**正是 K 项要防的那件事**。
+修法是：
+
+```python
+for alert in alert_list(payload):
+    if not isinstance(alert, dict):
+        continue
+    labels = alert.get("labels")
+    if not isinstance(labels, dict):
+        labels = {}
+```
+
+新脚本因此多了 K 项，专门钉这一条。反证里去掉非 dict 保护，两边同时红（10/11 与 14/15）——
+新断言和老断言从两个方向指同一个缺陷，这类重合比任何单项都可信。
+
+### 十一项怎么跑
+
+```bash
+python3 scripts/verify-alert-forward-dedupe.py
+```
+
+要 9120（适配器）、9220（飞书假机器人）、9221（钉钉假机器人）空闲；不动 Docker、不动 AM。
+本地 3.3 秒，CI 里给 `timeout-minutes: 2`。
+
+假机器人的 `code`/`body` 可以在运行中改（`bot.fix(500, "boom")`），所以 F、G 两项能模拟
+"这台机器刚才坏了、现在好了"，而不必重启适配器——重启会把去重表清空，反而验不出来。
+
+### 怎么判断它真的在生效
+
+`GET /` 现在会报 `dedupeTtl`，跳过时响应体带 `skipped`：
+
+```
+{"delivered": "feishu,dingtalk", "result": "HTTP 200 业务码 0（跳过重复：feishu,dingtalk）",
+ "skipped": "feishu,dingtalk"}
+```
+
+日志里同时有一行 `跳过 feishu：同一页 300 秒内已投递成功过`。调 `--dedupe-ttl 0` 可以关掉，
+启动日志会写「未开去重」——生产上要临时确认"到底是不是去重挡的"，这个开关比翻日志快。
