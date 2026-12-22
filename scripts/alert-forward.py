@@ -64,6 +64,16 @@ FOOTER_RESERVE = 60
 BLOCK_SEP = "\n\n"
 TRIM_MARK = "…（已截断）"
 
+# 第一百二十轮：AM 重推同一页是常态，不是意外。
+#   - webhook 集成内部先带退避重试 10 次（10 秒内），全失败才报 will retry later；
+#   - 之后按 group_interval（30 秒）继续补投，直到拿到 2xx。
+# 于是"部分失败"（例如飞书成、钉钉 500）会让已经成功的那一侧收到同一页 10 次以上。
+# 按"渠道 + 页指纹"记一份短期成功凭据：重推时已成功的渠道直接跳过，只补发没成的。
+# 只记成功——失败那次不能留痕，否则重试会被自己挡掉。
+DEDUPE_TTL = int(os.getenv("ALERT_DEDUPE_TTL", "300"))
+_DEDUPE_LOCK = threading.Lock()
+_DEDUPE = {}
+
 
 def flatten(value):
     """把标签/注解的值压成一行。
@@ -401,6 +411,45 @@ def signed_url(channel, url):
     return url
 
 
+def page_fingerprint(channel, payload):
+    """一页的身份：渠道 + 状态 + 这条通知里每条告警的 (alertname, startsAt)。
+
+    不把 annotations 算进去：同一面告警在重推之间 annotation 会被 AM 补上 resolved 时间之类，
+    算进去就永远命中不了。也不看顺序，AM 重推时 alerts 的顺序不保证稳定。
+    """
+    parts = [str(payload.get("status", ""))]
+    for alert in alert_list(payload):
+        # 上游中间件会把 alerts 数组改坏（塞进字符串之类）。算指纹不能因此抛异常——
+        # 否则一条坏条目就让整批回 502，正好是"坏条目不拖垮整批"要防的事。
+        if not isinstance(alert, dict):
+            continue
+        labels = alert.get("labels")
+        if not isinstance(labels, dict):
+            labels = {}
+        parts.append("{}|{}".format(labels.get("alertname", ""), alert.get("startsAt", "")))
+    raw = channel + "\x1f" + "\x1f".join(sorted(parts))
+    return hashlib.sha1(raw.encode()).hexdigest()
+
+
+def dedupe_hit(key):
+    """这个渠道在 TTL 内已经成功投过这一页？（顺手清掉过期的）"""
+    if DEDUPE_TTL <= 0:
+        return False
+    now = time.time()
+    with _DEDUPE_LOCK:
+        expired = [k for k, ts in _DEDUPE.items() if now - ts >= DEDUPE_TTL]
+        for k in expired:
+            _DEDUPE.pop(k, None)
+        ts = _DEDUPE.get(key)
+    return ts is not None
+
+
+def dedupe_remember(key):
+    if DEDUPE_TTL > 0:
+        with _DEDUPE_LOCK:
+            _DEDUPE[key] = time.time()
+
+
 def channel_ok(channel, body):
     """群机器人回 200 也可能是失败：飞书 code=19021（签名错）、钉钉 errcode=130101（被限流）。
 
@@ -441,8 +490,13 @@ def deliver(payload):
     if ARGS.dry_run:
         return names, json.dumps(targets[0][2], ensure_ascii=False)[:200]
 
-    done, failed = [], []
+    done, failed, skipped = [], [], []
     for name, url, msg in targets:
+        key = page_fingerprint(name, payload)
+        if dedupe_hit(key):
+            skipped.append(name)
+            say(f"[forward] 跳过 {name}：同一页 {DEDUPE_TTL} 秒内已投递成功过")
+            continue
         try:
             code, body = post_json(signed_url(name, url), msg)
         except Exception as exc:  # HTTPError(4xx/5xx)、超时、连接被拒都算失败
@@ -450,11 +504,16 @@ def deliver(payload):
             continue
         if channel_ok(name, body):
             done.append(name)
+            dedupe_remember(key)
         else:
             failed.append(f"{name}: HTTP {code} 业务码非 0 {body[:100]}")
     if failed:
-        raise DeliveryError("；".join(failed) + f"（已成功：{','.join(done) or '无'}）")
-    return names, "HTTP 200 业务码 0"
+        raise DeliveryError("；".join(failed) + f"（已成功：{','.join(done) or '无'}"
+                                      f"，跳过重复：{','.join(skipped) or '无'}）")
+    summary = "HTTP 200 业务码 0"
+    if skipped:
+        summary += f"（跳过重复：{','.join(skipped)}）"
+    return names, summary
 
 
 # AM 会同时推好几页（一页一个请求），ThreadingHTTPServer 下几个 handler 并行 print：
@@ -496,6 +555,8 @@ class Handler(BaseHTTPRequestHandler):
             channel, result = deliver(payload)
             say(f"[forward] 已投递 {channel}: {result}")
             body = {"delivered": channel, "result": result}
+            if "跳过重复：" in result:
+                body["skipped"] = result.split("跳过重复：", 1)[1].rstrip("）")
             code = 200
         except DeliveryError as exc:  # 业务码非 0 也算失败，要让 Alertmanager 重试
             say(f"[forward] 投递失败（渠道拒收）：{exc}")
@@ -520,6 +581,7 @@ class Handler(BaseHTTPRequestHandler):
             "feishu": bool(ARGS.feishu),
             "dingtalk": bool(ARGS.dingtalk),
             "dryRun": ARGS.dry_run,
+            "dedupeTtl": DEDUPE_TTL,
         }).encode())
 
     def log_message(self, *args):
@@ -527,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ARGS
+    global ARGS, DEDUPE_TTL
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9100)
     parser.add_argument("--feishu", default=os.getenv("ALERT_FEISHU_WEBHOOK", ""),
@@ -545,17 +607,21 @@ def main():
     parser.add_argument("--max-chars", type=int,
                         default=int(os.getenv("ALERT_MAX_CHARS", DEFAULT_MAX_CHARS)),
                         help="单条消息的字符预算（钉钉 markdown 上限 5000 字符，默认留余量 4500）")
+    parser.add_argument("--dedupe-ttl", type=int, default=DEDUPE_TTL,
+                        help="重推同一页时，已成功的渠道在这么多秒内不再重复发（0 = 不去重）")
     parser.add_argument("--dry-run", action="store_true", help="只打印翻译结果，不真的发送")
     parser.add_argument("--verbose", action="store_true", help="把翻译后的文本打到控制台")
     ARGS = parser.parse_args()
+    DEDUPE_TTL = ARGS.dedupe_ttl
 
     if not ARGS.feishu and not ARGS.dingtalk and not ARGS.dry_run:
         print("[forward] 既没有 webhook 也没开 --dry-run，收到的告警只会被记一笔", file=sys.stderr)
 
     server = ThreadingHTTPServer(("0.0.0.0", ARGS.port), Handler)
     channels = ", ".join(c for c, ok in [("feishu", ARGS.feishu), ("dingtalk", ARGS.dingtalk)] if ok) or "无"
+    tail = f"，去重窗口 {DEDUPE_TTL} 秒" if DEDUPE_TTL > 0 else "，未开去重"
     print(f"[forward] 监听 :{ARGS.port}，渠道 {channels}"
-          f"{'（dry-run）' if ARGS.dry_run else ''}", flush=True)
+          f"{'（dry-run）' if ARGS.dry_run else ''}{tail}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
