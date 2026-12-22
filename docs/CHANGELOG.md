@@ -1,5 +1,53 @@
 # 变更记录
 
+## 2026-12-22（第一百二十四轮）：第 8 个服务上线，这条告警的 application 就空了
+
+### 根因是"枚举"
+
+`up` 只有 `job` / `instance` 两个身份标签，`application` 是 `YichenServiceDown` 自己补的。
+补法是在规则里枚举服务名：
+
+```text
+label_replace(..., "application", "yichen-$1", "instance",
+              "(order-service|payment-service|product-service|inventory-service|user-service):.*")
+label_replace(..., "application", "yichen-$1", "instance", "(auth|gateway):.*")
+```
+
+而 `prometheus.yml` 的 `targets` 是**另一份清单**。两份清单靠人同步：
+
+- 新服务加进 targets，忘了改正则 → 这条告警 `application` 是空串；
+- `group_by: [alertname, application, instance]` 里那个键恒空 → 群标题「application=-」、
+  适配器正文「服务：-」，值班不知道该翻哪个服务（第九十七轮修过一次，修法就是这份枚举）。
+
+枚举把下一次漏写进了结构里。这一轮不改正则（7 个服务时它是对的），而是把"两处必须一致"
+变成一条秒级断言。
+
+### 新增 `scripts/verify-alert-label-coverage.py`（5 项，0.3 秒，只读）
+
+| 项 | 判据 |
+| --- | --- |
+| A | 从 `prometheus.yml` 的 `job_name: yichen-services` 抠出 targets |
+| B | 从 `rules.yml` 的 `YichenServiceDown` 里抠出 `(模板, 正则)` 映射对 |
+| C | 两边服务名集合**完全相同**（少了→补不出 application；多了→正则里有幽灵服务） |
+| D | 逐个 target 模拟一遍：命中、非空、等于 `yichen-<服务名>`、且不等于 instance 本身 |
+| E | Prometheus 里 `up{job="yichen-services"}` 的 instance 集合与 targets 一致（防"改了没生效"） |
+
+D 项为什么要单独存在：C 只比"名字对不对得上"，D 才验"补出来的值对不对"。
+
+### 反证（三份副本，不动仓库文件）
+
+| 改法 | 结果 | 红了哪几项 |
+| --- | --- | --- |
+| targets 加一个 `report-service:8206` | 2/5 | C、D、E |
+| 正则从 `(auth|gateway):.*` 改成 `(auth:.*)` | 3/5 | C、D |
+| 模板从 `yichen-$1` 改成 `$1` | 4/5 | D |
+
+第二行值得单独说：D 的输出是 `gateway:8088 →（空）；auth:8200 → yichen-auth:8200`。
+**部分命中比全空更阴**——有一个服务看着是对的，只有另一个是空的，翻配置时很容易以为改对了。
+
+动到的文件：`scripts/verify-alert-label-coverage.py`（新增）、`.github/workflows/build.yml`、
+`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-22（第一百二十三轮）：改配置把告警改哑了，谁看得出来
 
 ### 一次真实的手滑长什么样
@@ -67,6 +115,15 @@ object into Go value of type models.PostableAlerts"}
 
 动到的文件：`scripts/verify-alertmanager-config-guard.py`（新增）、`.github/workflows/build.yml`、
 `README.md`、`docs/TESTING.md`。
+
+### CI 验收（run 50975268439，提交 3124949）
+
+`verify` 8 步 51 秒、`integration-business` 44 步 18 分 13 秒、`integration-ops` **47 步 33 分 52 秒**，
+整轮 **34 分 56 秒**，全绿。
+
+新步骤「改坏配置会不会把告警改哑」在第 37 位，**12 秒**。本地首次跑 11~23 秒、之后 3 秒——
+差别在"这个告警组是不是新建的"：新建要等 `group_wait: 10s`，组已存在就按 `group_interval` 立刻推。
+CI 每次都是新建，所以稳定在 12 秒上下。
 
 ## 2026-12-22（第一百二十二轮）：监控脚本自己崩了，谁来报
 
