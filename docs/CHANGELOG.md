@@ -3,6 +3,77 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-22（第一百二十一轮）：重启一下就忘了发过什么
+
+上一轮把去重做在进程内存里，收尾时顺手量了一件事：**重启到底会不会撞上重试窗口**。
+
+```
+进程 1：推同一页 2 次   → 飞书 1 条（第 2 次被跳）
+杀掉重启：再推同一页    → 飞书 2 条
+```
+
+会撞。内存表一重启就空，而 Alertmanager 的重试队列不重启——`group_interval: 30s` 补投，
+只要适配器在那 30 秒里重启过一次，正在重试的那页就会再发一遍。这不是理论：适配器重启
+（改个参数、机器重启、容器 OOM）本来就比一次告警重试窗口慢得多，撞上是概率问题不是运气问题。
+
+### 改法：可选落盘，默认仍是内存
+
+`scripts/alert-forward.py`：
+
+- `DEDUPE_FILE` / `--dedupe-file` / `ALERT_DEDUPE_FILE`：默认空串，行为与上一轮完全一致。
+- `dedupe_load(path, ttl, now=None)`：读 JSON 行文件，**丢掉过期的、跳过坏行**。文件不存在、
+  权限不对、没有这个目录，一律当空表返回——这文件只用来少发几条重复消息，不值得为它起不来。
+- `dedupe_compact(path, table)`：启动时把文件重写成"只剩有效键"。运行期只追加，文件最多
+  等于有效键数，不会无限长。用 `tmp + os.replace` 保证不会读到写了一半的整个文件。
+- `dedupe_remember`：成功之后除了写内存，还 `open(path, "a")` 追加一行
+  `{"k": 指纹, "t": epoch秒}`。**追加失败只打一行 warn**——丢的是"跨重启"这一层，投递本身
+  不能受影响。
+- `GET /` 多报一个 `dedupeFile`；启动日志多一句
+  `去重文件 /var/tmp/yichen-dedupe.jsonl：恢复 3 条未过期，压缩后写回 3 条`。
+
+为什么是 JSON 行而不是 SQLite：这文件只有一个读者一个写者、只按 TTL 判读、单机单进程。
+SQLite 要多一层依赖和 WAL 目录，换不到任何东西。为什么启动要压缩：不压缩的话，跑一天下来
+文件里全是过期键，重启时读一万行只为留下三条。
+
+### 新增 `scripts/verify-alert-forward-dedupe-restart.py`（10 项，本地 4.7 秒）
+
+| 项 | 验的是什么 |
+| --- | --- |
+| A | 同一页跨重启不再重发（真 `kill` 进程再拉起来） |
+| B | 启动日志报「恢复 1 条未过期」 |
+| C | 不同的一页重启后照发，文件跟着长到 2 行 |
+| D | **不配文件时重启就忘**（1→2），证明跨重启完全靠那个文件 |
+| E | 文件里的过期键启动即丢，压缩后只剩有效的 1 行 |
+| F | 文件里有半行（写一半被杀）→ 跳过坏行，进程照常起来并投递 |
+| G | `--dedupe-ttl 0` 时不读也不写文件，连推两次发两次 |
+| H | 落盘路径不可写 → 只打 warn，投递正常、进程内去重仍在 |
+| I | 纯函数：`load` 只留未过期的、`compact` 只写有效的 |
+| J | 空路径 / ttl 0 时 `load` 直接返回空 |
+
+D 项是这脚本的锚：如果只验"A 跨重启不重发"，那么任何"永远不去重"的实现都能过；有了 D
+（不配文件时必须重发），才证明 A 的通过来自那个文件。
+
+### 反证
+
+| 改法 | 结果 | 红了哪几项 |
+| --- | --- | --- |
+| 启动不读文件（`dedupe_load` 直接返回空） | 4/10 | A、B、C、E、F、I |
+| 成功也不落盘（`dedupe_remember` 不 append） | 7/10 | A、B、C |
+| 加载时不过滤过期 | 8/10 | E、I |
+| 还原 | 10/10 | — |
+
+"成功也不落盘"只红了三项而不是一片——因为启动压缩仍会写文件，只是内容为空。这也说明
+`lines_after_first == 1` 那种"顺便看一眼文件行数"的断言不是装饰。
+
+另回归五套吃同一份投递/渲染的：`verify-alert-forward.py` 15/15、`verify-alert-forward-delivery.py`
+9/9、`verify-alert-forward-dedupe.py` 11/11、`verify-alert-time-format.py` 7/7、
+`verify-alert-message-budget.py` 8/8。
+
+动到的文件：`scripts/alert-forward.py`（`DEDUPE_FILE` / `dedupe_load` / `dedupe_compact` /
+`dedupe_remember` / `--dedupe-file` / `GET /` 加 `dedupeFile` / 启动日志）、
+`scripts/verify-alert-forward-dedupe-restart.py`（新增）、`.github/workflows/build.yml`、
+`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-22（第一百二十轮）：同一页重推十几次，群会被刷爆
 
 上一轮修完"渠道拒收也回 200"，链路里还剩一个问题：**同一页会被推很多次**。翻上一轮（第一百一十五轮）
