@@ -3,6 +3,95 @@
 按"发现问题 → 修掉 → 补测试 → 实跑验证"的顺序记录。每条都标注了动到的文件和验证方式，
 方便回溯为什么这么改。
 
+## 2026-12-22（第一百二十轮）：同一页重推十几次，群会被刷爆
+
+上一轮修完"渠道拒收也回 200"，链路里还剩一个问题：**同一页会被推很多次**。翻上一轮（第一百一十五轮）
+的实测记录：webhook 集成内部先带退避重试 10 次（10 秒内），全失败才报 `will retry later`，之后按
+`group_interval: 30s` 继续补投到 2xx。加上第一百一十九轮做的"部分失败回 502"——飞书成、钉钉 500
+时回 502——于是**已经成功的那一侧要陪着被推十几次**。
+
+实测（适配器配两个假机器人，同一页连推 3 次）：
+
+```
+1 200 {"delivered": "feishu,dingtalk", "result": "HTTP 200 业务码 0"}
+2 200 {"delivered": "feishu,dingtalk", "result": "HTTP 200 业务码 0"}
+3 200 {"delivered": "feishu,dingtalk", "result": "HTTP 200 业务码 0"}
+同一页推 3 次 → 飞书 3 条；钉钉 3 条
+```
+
+### 改法：按渠道记成功凭据
+
+`scripts/alert-forward.py`：
+
+- `page_fingerprint(channel, payload)`：一页的身份 = 渠道 + 状态 + 每条告警的
+  `(alertname, startsAt)`，排序后 sha1。**不把 annotations 算进去**——AM 重推之间会把
+  `endsAt`、resolved 时间之类补上，算进去就永远命中不了；**不看顺序**——AM 重推时 alerts
+  顺序不保证稳定。
+- `dedupe_hit(key)` / `dedupe_remember(key)`：进程内字典 + 锁，TTL 默认 300 秒
+  （`--dedupe-ttl` / `ALERT_DEDUPE_TTL`，0 关闭），读的时候顺手清过期。
+- `deliver()` 循环里：命中就跳过该渠道、日志写 `跳过 feishu：同一页 300 秒内已投递成功过`，
+  响应里带 `skipped: "feishu,dingtalk"`。
+- **只记成功**：`dedupe_remember` 在 `channel_ok` 为真之后才调。失败那次留痕，第一次重试就会
+  被自己挡掉——比不降重更糟。
+- **按渠道分开记**：飞书成了不能顺带把钉钉标成已发，否则钉钉永远收不到那一页。
+
+绕路写在这：本来想省掉 `dedupe_hit` 的过期清理，只在 `dedupe_remember` 里清——但一个只发一次的
+告警永远不会再写新键，过期键就得靠读来清。300 秒窗口内最多几十个键，读时全扫一遍够了。
+
+### 中途踩的坑：算指纹把整批弄成 502
+
+加完去重先跑既有 15 项适配器断言，`K 坏条目不拖垮整批` 直接红：
+
+```
+[FAIL] K 坏条目不拖垮整批 — 适配器回了 HTTP 502（整批被一条坏数据拖死）
+```
+
+原因：`page_fingerprint` 里 `alert.get("labels")` 碰上 alerts 数组里的字符串条目（上游中间件改坏
+的那种）会抛 `AttributeError`，而算指纹在 `try` 之外，于是一抛就是整批 502——**正是 K 项要防的事，
+被我这轮的新代码原样复刻了一遍**。修法是给非 dict 条目直接跳过、labels 不是 dict 就当空。
+
+这件事本身值得记：老断言不是给老代码看的，是给下一次改动看的。
+
+### 新增 `scripts/verify-alert-forward-dedupe.py`（11 项，本地 3.3 秒）
+
+| 项 | 验的是什么 |
+| --- | --- |
+| A | 同一页连推 3 次，两个渠道各只 1 条 |
+| B | 跳过时仍回 200，响应带 `skipped`，第一次不带 |
+| C | 日志写清「跳过 feishu：同一页 300 秒内已投递成功过」 |
+| D | 换 `startsAt` 就是新的一页，照发 |
+| E | 两条告警顺序颠倒算同一页 |
+| F | 部分失败后重试：飞书仍 1 条，只补发钉钉 |
+| G | 业务码失败那次不记账，重试时照发 |
+| H | `--dedupe-ttl 0` 时连推 3 次发 3 次 |
+| I | 关掉去重时启动日志写「未开去重」 |
+| J | 指纹五个性质：稳定、按渠道、认 startsAt、认 status、顺序无关 |
+| K | 坏条目（alerts 里塞字符串）照样算得出指纹 |
+
+G 项刻意用"200 + `code=19021`"而不是 HTTP 500：500 在 `post_json` 里就抛了，压根走不到记账
+那一步，验不出"业务码失败被当成成功记下来"这种错。
+
+### 反证
+
+| 改法 | 11 项 | 15 项（既有） |
+| --- | --- | --- |
+| 失败也记指纹（`dedupe_remember` 提到判断之前） | 9/11（G 红） | — |
+| 指纹不分渠道 | 4/10（F、G、J 红） | — |
+| 整个去重关掉（`dedupe_hit` 恒 False） | 3/10（A、B、E、F、G 红） | — |
+| 去掉非 dict 保护 | 10/11（K 红） | 14/15（K 红） |
+| 还原 | 11/11 | 15/15 |
+
+最后一行是这轮最有意思的证据：同一个缺陷在两个脚本里同时被判红，一个是新写的、一个是第一百一十二
+轮就有的。
+
+另回归了两套吃同一份渲染的：`verify-alert-forward-delivery.py` 9/9、`verify-alert-time-format.py` 7/7、
+`verify-alert-message-budget.py` 8/8。
+
+动到的文件：`scripts/alert-forward.py`（`DEDUPE_TTL` / `page_fingerprint` / `dedupe_hit` /
+`dedupe_remember` / `deliver` / `--dedupe-ttl` / `GET /` 加 `dedupeTtl`）、
+`scripts/verify-alert-forward-dedupe.py`（新增）、`.github/workflows/build.yml`、`README.md`、
+`docs/TESTING.md`。
+
 ## 2026-12-21（第一百一十九轮）：配了两个渠道，钉钉一条也没收到
 
 上一轮刚证明"Alertmanager 会重试失败的投递"，这轮去看适配器到底怎么回它。翻代码时先撞见
