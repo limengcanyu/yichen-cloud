@@ -603,6 +603,16 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alertmanager-config-guard.py 2>&1 | tee /tmp/logs/alertmanager-config-guard.log
 
+      # up 只有 job/instance，application 是规则里按服务名正则补出来的（枚举）。枚举必漏：
+      # 新服务进了 targets、规则里没加正则，这条告警的 application 就变空、分组退化成"application=-"。
+      # 这一步把 prometheus.yml 的 targets 与 rules.yml 的 label_replace 绑在一起，只读不改。
+      - name: 新服务上线后告警的 application 还在不在（targets 与 label_replace 必须一致）
+        timeout-minutes: 2
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-label-coverage.py 2>&1 | tee /tmp/logs/alert-label-coverage.log
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）

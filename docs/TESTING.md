@@ -5544,3 +5544,56 @@ python3 scripts/verify-alertmanager-config-guard.py
 | reload 没发（拿 status 冒充） | 5/6，B 红 |
 | 拿文件当生效配置 | 5/6，C 红 |
 | payload 写成 `{"alerts":[...]}` | 5/6，D 红 |
+
+
+## 第 8 个服务上线，application 会不会变空
+
+### 为什么这是个结构问题
+
+`YichenServiceDown` 的 `application` 是 `label_replace` 按服务名正则补的，而 targets 在另一个
+文件里。两份清单都是"人写的枚举"，就一定会有一次只改了一边。
+
+后果不是少一条告警，是这条告警的 `application` 变成空：`group_by` 里那个键恒空，
+群标题「application=-」，正文「服务：-」。
+
+### 五项
+
+```bash
+python3 scripts/verify-alert-label-coverage.py
+```
+
+只读，0.3 秒。要 Prometheus 9090（E 项查一条即时向量）；`--prometheus` / `--rules` 可以指向
+副本，反证就是这么做的。
+
+| 项 | 判据 |
+| --- | --- |
+| A | targets 解析出来了，打印成 `服务:端口` |
+| B | 映射对解析出来了，打印正则 |
+| C | 两个服务名集合完全相同 |
+| D | 逐个 target 模拟：`yichen-<服务名>`、非空、不等于 instance |
+| E | 线上 instance 集合与 targets 一致 |
+
+E 项抓的是另一类事故：改了 `prometheus.yml` 但没 `kill -HUP`（或没重启），配置文件和实际
+在跑的对不上——这时候讨论 label_replace 对不对都没意义。
+
+### 反证怎么做
+
+```bash
+# 1. targets 多一个服务：C、D、E 都该红
+cp deploy/prometheus/prometheus.yml /tmp/prom-add.yml
+# 在 payment-service:8205 后面加一行 report-service:8206
+python3 scripts/verify-alert-label-coverage.py --prometheus /tmp/prom-add.yml
+
+# 2. 正则漏掉 gateway：C、D 该红，且 D 会指出"只有一个服务是空的"
+cp deploy/prometheus/rules.yml /tmp/rules-drop.yml
+# 把 (auth|gateway):.* 改成 (auth:.*)
+python3 scripts/verify-alert-label-coverage.py --rules /tmp/rules-drop.yml
+
+# 3. 模板少了前缀：只有 D 红
+cp deploy/prometheus/rules.yml /tmp/rules-notpl.yml
+# 把 "yichen-$1" 改成 "$1"
+python3 scripts/verify-alert-label-coverage.py --rules /tmp/rules-notpl.yml
+```
+
+第二组的意义：**部分命中比全空更阴**。7 个服务里 6 个补对了、1 个是空的，翻配置时很容易
+以为改对了——D 会把那一个点名。
