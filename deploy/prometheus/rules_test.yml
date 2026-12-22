@@ -205,6 +205,19 @@ tests:
               summary: "payment-service 的主动查单已暂停 3700 秒"
               description: "暂停超过 1 小时，这一小时里渠道回调丢失的单全部没人补。恢复：POST /internal/payments/query/job/resume"
 
+  # ---------- 11b. 主动查单暂停——刚好卡在阈值上不响 ----------
+  # `> 3600` 是开区间：正好 3600 秒（1 小时整）不算"超过 1 小时"。
+  # 11 只证明了"涨到 3700 会响"，这一块证明"停在 3600 不会响"——
+  # 阈值哪天被人改成 `>= 3600` 或者 3600 写成 360，这里立刻红。
+  - interval: 1m
+    input_series:
+      - series: 'yichen_payment_query_job_pause_seconds{application="payment-service",job="yichen-services",env="local"}'
+        values: '3600 3600 3600 3600 3600 3600 3600 3600'
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: YichenQueryJobPausedLong
+        exp_alerts: []
+
   # ---------- 12. 订单事件重试用尽（DEAD） ----------
   - interval: 1m
     input_series:
