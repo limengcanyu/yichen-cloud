@@ -71,6 +71,10 @@ TRIM_MARK = "…（已截断）"
 # 按"渠道 + 页指纹"记一份短期成功凭据：重推时已成功的渠道直接跳过，只补发没成的。
 # 只记成功——失败那次不能留痕，否则重试会被自己挡掉。
 DEDUPE_TTL = int(os.getenv("ALERT_DEDUPE_TTL", "300"))
+# 内存里的去重表一重启就空，而 AM 的重试队列不重启——于是重启那一刻正在重试的页会再发一次。
+# 给一个可选的落盘文件：启动时读回未过期的键，之后成功即追加一行。
+# 格式是 JSON 行（{"k": 指纹, "t": epoch 秒}），追加写小行是原子的，半行最多丢一行。
+DEDUPE_FILE = os.getenv("ALERT_DEDUPE_FILE", "")
 _DEDUPE_LOCK = threading.Lock()
 _DEDUPE = {}
 
@@ -444,10 +448,63 @@ def dedupe_hit(key):
     return ts is not None
 
 
+def dedupe_load(path, ttl, now=None):
+    """读回去重文件，丢掉过期的和坏行，返回 {指纹: 时间戳}。
+
+    坏行不该让进程起不来：这文件只用来少发几条重复消息，宁可当成空的。
+    """
+    now = time.time() if now is None else now
+    kept = {}
+    if not path or ttl <= 0:
+        return kept
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    item = json.loads(line)
+                    key = item["k"]
+                    ts = float(item["t"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if now - ts < ttl:
+                    kept[key] = ts
+    except OSError:
+        pass
+    return kept
+
+
+def dedupe_compact(path, table):
+    """启动时把文件重写成"只剩有效键"，运行期只追加，免得文件越滚越大。"""
+    if not path:
+        return 0
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            for key, ts in table.items():
+                f.write(json.dumps({"k": key, "t": ts}) + "\n")
+        os.replace(tmp, path)
+    except OSError as exc:
+        print(f"[forward] 去重文件写回失败（继续用内存表）：{exc}", file=sys.stderr, flush=True)
+        return 0
+    return len(table)
+
+
 def dedupe_remember(key):
-    if DEDUPE_TTL > 0:
-        with _DEDUPE_LOCK:
-            _DEDUPE[key] = time.time()
+    if DEDUPE_TTL <= 0:
+        return
+    ts = time.time()
+    with _DEDUPE_LOCK:
+        _DEDUPE[key] = ts
+        path = DEDUPE_FILE
+    if path:
+        try:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"k": key, "t": ts}) + "\n")
+        except OSError as exc:  # 落盘失败只丢"跨重启"这一层，别把投递拖下水
+            print(f"[forward] 去重文件追加失败（下次重启会丢这条）：{exc}", file=sys.stderr, flush=True)
 
 
 def channel_ok(channel, body):
@@ -582,6 +639,7 @@ class Handler(BaseHTTPRequestHandler):
             "dingtalk": bool(ARGS.dingtalk),
             "dryRun": ARGS.dry_run,
             "dedupeTtl": DEDUPE_TTL,
+            "dedupeFile": DEDUPE_FILE,
         }).encode())
 
     def log_message(self, *args):
@@ -589,7 +647,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ARGS, DEDUPE_TTL
+    global ARGS, DEDUPE_TTL, DEDUPE_FILE
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9100)
     parser.add_argument("--feishu", default=os.getenv("ALERT_FEISHU_WEBHOOK", ""),
@@ -609,10 +667,19 @@ def main():
                         help="单条消息的字符预算（钉钉 markdown 上限 5000 字符，默认留余量 4500）")
     parser.add_argument("--dedupe-ttl", type=int, default=DEDUPE_TTL,
                         help="重推同一页时，已成功的渠道在这么多秒内不再重复发（0 = 不去重）")
+    parser.add_argument("--dedupe-file", default=DEDUPE_FILE,
+                        help="把去重表落到这个文件，重启后仍记得（不填=只在内存里）")
     parser.add_argument("--dry-run", action="store_true", help="只打印翻译结果，不真的发送")
     parser.add_argument("--verbose", action="store_true", help="把翻译后的文本打到控制台")
     ARGS = parser.parse_args()
     DEDUPE_TTL = ARGS.dedupe_ttl
+    DEDUPE_FILE = ARGS.dedupe_file
+    if DEDUPE_FILE and DEDUPE_TTL > 0:
+        restored = dedupe_load(DEDUPE_FILE, DEDUPE_TTL)
+        _DEDUPE.update(restored)
+        written = dedupe_compact(DEDUPE_FILE, restored)
+        print(f"[forward] 去重文件 {DEDUPE_FILE}：恢复 {len(restored)} 条未过期，压缩后写回 {written} 条",
+              flush=True)
 
     if not ARGS.feishu and not ARGS.dingtalk and not ARGS.dry_run:
         print("[forward] 既没有 webhook 也没开 --dry-run，收到的告警只会被记一笔", file=sys.stderr)
@@ -620,6 +687,8 @@ def main():
     server = ThreadingHTTPServer(("0.0.0.0", ARGS.port), Handler)
     channels = ", ".join(c for c, ok in [("feishu", ARGS.feishu), ("dingtalk", ARGS.dingtalk)] if ok) or "无"
     tail = f"，去重窗口 {DEDUPE_TTL} 秒" if DEDUPE_TTL > 0 else "，未开去重"
+    if DEDUPE_FILE and DEDUPE_TTL > 0:
+        tail += f"，落盘 {DEDUPE_FILE}"
     print(f"[forward] 监听 :{ARGS.port}，渠道 {channels}"
           f"{'（dry-run）' if ARGS.dry_run else ''}{tail}", flush=True)
     try:
