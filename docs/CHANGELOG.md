@@ -48,6 +48,14 @@ D 项为什么要单独存在：C 只比"名字对不对得上"，D 才验"补�
 动到的文件：`scripts/verify-alert-label-coverage.py`（新增）、`.github/workflows/build.yml`、
 `README.md`、`docs/TESTING.md`。
 
+### CI 验收（run 50980710612，提交 014ac3b）
+
+`verify` 8 步 64 秒、`integration-business` 44 步 18 分 6 秒、`integration-ops` **48 步 32 分 35 秒**，
+整轮 **33 分 53 秒**，全绿。
+
+新步骤「application 还在不在」在第 38 位，**不到 1 秒**——纯静态比对加一次即时查询，
+它不占时间，所以放在 `integration-ops` 最后也不会拖慢任何东西。
+
 ## 2026-12-22（第一百二十三轮）：改配置把告警改哑了，谁看得出来
 
 ### 一次真实的手滑长什么样
