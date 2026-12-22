@@ -5637,3 +5637,37 @@ python3 scripts/verify-alert-label-coverage.py --rules /tmp/rules-notpl.yml
 - `docker cp` 落进容器是 `root:root 0600`，prometheus 用户读不了，
   报 `open ...: permission denied`，必须 `chmod -R a+r`。
 - `rule_files: rules.yml` 是相对测试文件目录的路径，两份文件要放进容器同一个临时目录。
+
+## 接收端只涨不跌，先撑死的是它自己
+
+`scripts/alert-sink.py` 的落盘从第 21 轮起就是"只追加"。本地跑几天之后 `/tmp` 写满，
+先挂的是接收端本身，而 Alertmanager 的重试还在继续——重试窗口一过，那条告警才真的丢了。
+所以它现在带 `--max-bytes`（默认 8MB）和 `--keep`（默认 1 份历史）。
+
+`scripts/verify-alert-sink-rotate.py`（6 项，2 秒，自己起 sink，不碰容器）：
+
+| 项 | 查什么 |
+| --- | --- |
+| A1/A2/A3 | 默认 8MB / 1 份；`--max-bytes 0` 明确关闭 |
+| B1/B2 | 到上限滚成 `.1`，单文件不超上限 |
+| C1/C2 | 分片行数之和 == 发出条数，每行都是完整 JSON |
+| D1 | `--keep 1` 时只有 `.1`，不会长出 `.2` |
+| E1/E2 | 轮转后 GET 仍指同一个 out，新记录进当前文件 |
+| F1 | 20 个并发 POST，没有半行 |
+
+### 反证
+
+```bash
+# 1) 去掉上限判断        → 3 项红（单文件涨到 6670 字节，永远不滚）
+# 2) 轮转时直接清空      → 4 项红（30 条只剩 3 行）
+# 3) keep = max(keep, 3) → 只有 D1 红（--keep 1 长出 .2 .3）
+```
+
+第 3 条不丢数据、不超上限，只是"多留了几份"，只有专门盯份数的那一项抓得住。
+
+### 一个被排除的方案
+
+同一轮试过 `inhibit_rules`（宕机时抑制同服务派生告警）。实测生效（`status.state=suppressed`
++ `inhibitedBy`，源头 resolve 后自动 `active` 并补发），但没留：收益只有一条 5xx，
+而 `equal` 写错一个键就会把一个服务的问题静音成"没问题"。结论记在 CHANGELOG，
+配置未改。

@@ -623,6 +623,15 @@ jobs:
           python3 scripts/verify-alert-rule-test-coverage.py 2>&1 \
             | tee /tmp/logs/alert-rule-test-coverage.log
 
+      # 接收端在本地会连着跑几天。/tmp 写满那一刻先挂的是它自己，而 AM 的重试还在继续，
+      # 重试用完那条告警才真的没了——所以落盘必须到点轮转，且轮转不能丢记录。
+      - name: 接收端落盘到点轮转（且轮转不丢记录）
+        timeout-minutes: 2
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-sink-rotate.py 2>&1 | tee /tmp/logs/alert-sink-rotate.log
+
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
       - name: 订单事件 outbox 保留期清理（过期 SENT 物理删除 · PENDING/DEAD 不碰）
