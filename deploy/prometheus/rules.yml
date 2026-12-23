@@ -293,6 +293,9 @@ groups:
         labels:
           severity: none
           bot: "false"
+          # 心跳不进群（catch-all 已排除），但标签口径仍要一致：
+          # 分组键里有 application，缺了它这条会落进 application="" 那一页。
+          application: yichen-monitoring
         annotations:
           summary: "告警链路心跳"
           description: "评估时刻 {{ $value }}——这个数字不往前走，就是上游不新鲜了。"

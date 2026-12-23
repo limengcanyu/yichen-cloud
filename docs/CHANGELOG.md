@@ -72,11 +72,15 @@ B1/B2/C1/C3/D1/D3 全绿——**心跳照来、自抓照通、群里照静**，�
 配置文件已按字节还原（`/tmp/rules-before-flip.yml` → `rules.yml`），`kill -HUP` 后
 最后一遍 11/11 全绿。
 
-### 两个坑
+### 三个坑
 
 - 阈值别按"评估 15 秒"定。第一版把新鲜度上限写成 40 秒，直接红了：正常状态实测
   落后 52.7 秒——AM 重推的是上一次 flush 的内容，不是最新那份。改成 90 秒
   （repeat 60s + 半周期），并把这一点写进注释：常态就差一分钟，别指望靠"有没有"判活。
+- 新规则忘了带 `application`：`verify-alert-rules.sh` 逐条拦（它是分组键之一，缺了会落进
+  `application=""` 那一页）。心跳本来不进群，但标签口径不例外，补了
+  `application: yichen-monitoring`；顺手把"`labels` 里显式写了 `application` 也算"写进判据
+  ——不是所有规则都靠聚合函数带标签。
 - `YichenWatchdog` 永远 firing，promtool 里写不出"不触发"的用例，
   `verify-alert-rule-test-coverage.py` 的"每条规则至少两处断言"必然红。
   加了一个 `ALWAYS_FIRING` 白名单（只有它），并在逐条清单里标 `(永真)`——

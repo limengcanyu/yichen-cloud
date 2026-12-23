@@ -569,6 +569,7 @@ tests:
           - exp_labels:
               severity: none
               bot: "false"
+              application: yichen-monitoring
             exp_annotations:
               summary: "告警链路心跳"
               description: "评估时刻 60——这个数字不往前走，就是上游不新鲜了。"

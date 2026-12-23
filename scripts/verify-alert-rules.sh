@@ -201,6 +201,9 @@ for group in doc.get("groups") or []:
         name = rule.get("alert")
         if not name:
             continue
+        # labels 里显式写了 application，同样满足分组要求（不是所有规则都靠聚合函数带标签）
+        if (rule.get("labels") or {}).get("application"):
+            continue
         expr = " ".join(str(rule.get("expr", "")).split())
         # 不能只认 "by (application"：`by (le, application, uri)` 这种排在后面的也是对的。
         # 第一版就是这么写的，改好的规则照样被它判红——判据要按"标签列表里有没有
