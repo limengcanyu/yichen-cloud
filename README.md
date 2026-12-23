@@ -55,7 +55,7 @@ yichen-cloud
 │   ├── verify-query.sh            # 主动查单验证（回调丢失时反查渠道补单）
 │   ├── alert-sink.py              # 本地告警接收端（落盘，当链路探针）
 │   ├── alert-forward.py           # 告警转发：Alertmanager → 飞书/钉钉群机器人，「开始于」按北京时间渲染并标注；两个渠道都配就都发，任一回的业务码非 0 则回 502 让 AM 重试
-│   ├── watchdog-guard.py          # 死人开关的外人：坐在 :9101 读心跳里的评估时刻，超时就绕过 Alertmanager 直接推群（--naive 是「只看有没有收到」的退化版）
+│   ├── watchdog-guard.py          # 死人开关的外人：坐在 :9101 读心跳里的评估时刻（15s 一条），落后超 120s 就绕过 Alertmanager 直接推群（--naive 是「只看有没有收到」的退化版）
 │   ├── stress-order.py            # 并发抢购压测：N 并发抢 M 件，校验不超卖、失败原因准确
 │   ├── stress-multi-item.py       # 交叉下单：两商品反向顺序并发，验库存侧加锁顺序不死锁
 │   ├── verify-pay-close-race.py   # 竞态：迟到支付自动退款 / 支付后关单不误杀 / 库存守恒
@@ -125,7 +125,7 @@ yichen-cloud
 │   ├── verify-alert-storm.py # 一次故障风暴：三十条告警 → 三十条消息，或二十条挤一条（9 项，约 40 秒）
 │   ├── verify-alert-blind.py # 监控自己瞎了两分钟，群里一个字都没有（7 项，约 4 分钟，会停 Prometheus）
 │   ├── verify-alert-watchdog.py # 监控自己瞎了谁来喊：自抓自评是循环依赖，AM 会把心跳念旧，只有注解里的评估时刻会冻住（11 项，约 6 分钟，会 pause Prometheus）
-│   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群，同一份陈旧心跳喂两种判据（8 项，约 5 分钟，会 pause Prometheus）
+│   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群，同一份陈旧心跳喂两种判据（8 项，约 5 分钟，会 pause Prometheus 190s）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -376,7 +376,7 @@ python3 scripts/verify-alert-latency-budget.py                # 报警有多慢�
 python3 scripts/verify-alert-eval-cost.py                       # Prometheus 算规则要多久：6 组 19 条合计 5ms，占周期 0.03%；配置与运行态对不上会红（5 项，0.2 秒，只读）
 python3 scripts/verify-alert-storm.py                           # 往 AM 塞三十条：分组细=三十条消息，分组粗=一条只展开二十条（9 项，约 40 秒，用 9099/9100）
 python3 scripts/verify-alert-blind.py --yes                     # 停 Prometheus 110s：告警还挂着、群里静默；--flip 是「服务修好了也没人知道」的反证
-python3 scripts/verify-alert-watchdog.py --yes                  # 心跳每分钟一条，但暂停 105s 它照来：只有注解里的评估时刻冻住（11 项，用 9099/9101）
+python3 scripts/verify-alert-watchdog.py --yes                  # 心跳 15s 一条、暂停 105s 它照来：只有注解里的评估时刻冻住（11 项，用 9099/9101）
 python3 scripts/verify-alert-deadman.py --yes                   # 心跳断了谁喊人：守护进程超时报 alarm、绕过 AM 推群；--naive 只看「有没有收到」会被骗（8 项，用 9100/9101/9102）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
