@@ -5766,3 +5766,31 @@ python3 scripts/verify-alert-storm.py --fwd-args "--max-chars 1200"
 
 D3 的判据不是"必须全部展开"（默认预算就是装不下），而是：丢的部分必须写明
 `本页共 N 条`、且丢失比例 ≤ 50%。
+
+
+## 监控自己瞎了，群里一个字都没有
+
+129 数"一次故障响几条"，这一条问反面：Prometheus 停掉的两分钟，群里收到什么。
+`scripts/verify-alert-blind.py`（7 项，约 4 分钟，会 `docker pause` user-service 与 Prometheus）：
+
+| 项 | 实测 |
+| --- | --- |
+| A1 真规则 firing | for 60 + 评估 15，约 90 秒 |
+| B1 停 Prometheus 110s 后 | 仍是 active（不消失、不报恢复） |
+| B2 这段时间接收端 | 1 条（还是那条下线通知） |
+| C1 同一时刻服务 | 仍暂停 |
+| D1 Prometheus `/-/ready` | 超时（真瞎了） |
+| D2 Prometheus 回来后 | 同一条，新增 0 条消息 |
+| E1 全程消息序列 | firing（恢复零条、重报零条） |
+
+### 反证
+
+```bash
+python3 scripts/verify-alert-blind.py --yes --flip
+# 监控瞎着的时候把服务修好，再等 45 秒：
+#   F1 通过（服务已恢复，AM 里仍 active、群里仍 1 条）
+#   D2/E1 红（Prometheus 回来才发 resolved，全程 2 条：firing → resolved）
+```
+
+两个坑写进脚本注释了：接收端冷启动会重放历史通知（要先等 15 秒、清空落盘再记基线）；
+`endsAt` 不能当判据（AM 对 active 的告警会把 endsAt 一直推在未来）。
