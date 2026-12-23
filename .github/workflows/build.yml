@@ -639,6 +639,16 @@ jobs:
         timeout-minutes: 6
         run: python3 scripts/verify-redis-down.py
 
+      # 127 的帐是一条告警的帐，128 补了算规则那一段，两笔都是「一条」。
+      # 一次真故障不长这样：往 AM 里同时塞三十条，看群里是三十条消息还是二十条内容
+      # 挤在一条里（默认 4500 字符只装得下二十条）。用临时实例名保证都是新组。
+      - name: 一次故障风暴群里响几条（三十条告警 = 三十条消息，还是二十条挤一条）
+        timeout-minutes: 3
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-storm.py 2>&1 | tee /tmp/logs/alert-storm.log
+
       # 127 那本账里有一段没算：Prometheus 自己算这 19 条规则要多久。规则写得贵
       # （大范围 count_over_time、对 __name__ 做聚合）会把整个 group 卡住，group 是串行的，
       # 于是"下一轮评估"被推迟，告警比账本上算的还晚。现在只有 5ms，但要有上限、会变红。
