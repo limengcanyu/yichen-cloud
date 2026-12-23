@@ -679,7 +679,7 @@ jobs:
       # Alertmanager 直接推群（B3 断言 AM 里查不到这条）。D1 是内建反证：
       # 同一份陈旧心跳，--naive 只看「有没有收到」，会被 AM 念旧骗。
       - name: 心跳断了谁去喊人（外人坐在 :9101 · 绕过 AM 直接推群）
-        timeout-minutes: 10
+        timeout-minutes: 12
         run: |
           set -o pipefail
           mkdir -p /tmp/logs

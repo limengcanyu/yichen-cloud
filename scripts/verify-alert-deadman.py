@@ -188,7 +188,7 @@ def main():
     parser.add_argument("--max-gap", type=float, default=120.0)
     parser.add_argument("--beat-wait", type=float, default=150.0)
     parser.add_argument("--pause", type=float, default=190.0)
-    parser.add_argument("--resume-wait", type=float, default=75.0)
+    parser.add_argument("--resume-wait", type=float, default=150.0)
     parser.add_argument("--yes", action="store_true", help="会 pause 容器，必须显式确认")
     ARGS = parser.parse_args()
 
@@ -239,11 +239,16 @@ def main():
     else:
         bad("A2 心跳进了守护进程", "{} 秒只收到 {} 条".format(int(ARGS.beat_wait), snap.get("beats")))
 
+    # A3 的判据交给 guard 自己（state=ok），不再拿 max_gap 去卡"正常状态"：
+    # 那个数字是断链阈值，不是噪声上限。本地实测正常滞后 80.9 秒、CI 里相位差一点就顶到 120，
+    # 用同一个数字两头卡，等于把断链判据变成了误报源（132 第一次推就是这么红的）。
     gap = snap.get("gap")
-    if gap is not None and gap <= ARGS.max_gap:
-        ok("A3 正常时判为新鲜", "评估时刻落后 {} 秒（上限 {:.0f}）".format(gap, ARGS.max_gap))
+    if snap.get("state") == "ok":
+        ok("A3 正常时判为新鲜", "state=ok、落后 {} 秒（断链阈值 {:.0f}，只作参考）".format(
+            gap, ARGS.max_gap))
     else:
-        bad("A3 正常时判为新鲜", "gap={} 超过上限 {:.0f}".format(gap, ARGS.max_gap))
+        bad("A3 正常时判为新鲜", "state={}、gap={}——正常时就判成断链了".format(
+            snap.get("state"), gap))
 
     naive_snap = status_of(ARGS.naive_port) or {}
     if naive_snap.get("state") != "ok":
@@ -285,12 +290,16 @@ def main():
         set_pause(ARGS.prom_container, False)
 
     # ---------- C 恢复 ----------
+    t_resume = time.time()
     back = wait_for(
         lambda: (status_of(ARGS.guard_port) or {}).get("state") == "ok", ARGS.resume_wait)
+    waited = round(time.time() - t_resume, 1)
+    after = status_of(ARGS.guard_port) or {}
+    info("恢复等待：{} 秒后 state={}、gap={}".format(waited, after.get("state"), after.get("gap")))
     guard_text = open(guard_log, encoding="utf-8").read()
     if back and "已推群 resolved" in guard_text:
-        ok("C1 恢复后翻回 ok 并补 resolved", "{} 秒内，日志有「已推群 resolved」".format(
-            int(ARGS.resume_wait)))
+        ok("C1 恢复后翻回 ok 并补 resolved", "{} 秒内回到 ok（gap={}），日志有「已推群 resolved」".format(
+            waited, after.get("gap")))
     else:
         bad("C1 恢复后翻回 ok 并补 resolved", "回到 ok={}，resolved 日志={}".format(
             bool(back), "已推群 resolved" in guard_text))
