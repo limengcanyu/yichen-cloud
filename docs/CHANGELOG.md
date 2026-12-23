@@ -1,5 +1,76 @@
 # 变更记录
 
+## 2026-12-23（第一百二十七轮）：报警要 100 秒才到群里，这 100 秒花在哪
+
+值班只会说"报警太慢"，没人会说慢在哪一段。而这条链路是四段串起来的，
+每段都由一个配置数字决定：
+
+    scrape 15s  →  eval 15s + for 60s  →  group_wait 10s  →  webhook <1s
+
+把 user-service `docker pause` 掉，按秒轮询三个观测点（Prometheus 的 `up`、
+Alertmanager 的告警、接收端的落盘），实测：
+
+| 段 | 实测 | 对应的配置 |
+| --- | --- | --- |
+| 停服务 → `up=0` 可见 | **+20.4s** | `scrape_interval: 15s` |
+| `up=0` → AM 里 firing | **+73.2s** | `for: 1m` + `evaluation_interval: 15s` |
+| AM firing → 落盘 | **+9.8s** | `group_wait: 10s` |
+| 端到端 | **103.5s** | 四段之和 100s |
+| 恢复 → AM 里消失 | **+5.1s** | `resolve_timeout: 1m`（没等满，序列一消失就 resolve） |
+| 恢复 → 落盘收到 resolved | **+24.8s** | 同上 + 30s 的 `group_interval` |
+
+结论很直白：**100 秒里 60 秒是 `for`、15 秒是抓取、10 秒是攒一页**，
+适配器自己是毫秒级。想让值班更快看到，只有一个旋钮值得拧——`for`。
+
+### 六项
+
+| 项 | 查什么 |
+| --- | --- |
+| A | 从三份配置读出 scrape/eval/for/group_wait/resolve_timeout，且 `for` ≤ 120s |
+| B | 停 → `up=0` 可见 ≈ scrape_interval |
+| C | `up=0` → AM firing ≈ for + eval |
+| D | AM firing → 落盘 ≈ group_wait |
+| E | 端到端 ≤ **150 秒硬上限** |
+| F | 恢复 → AM 消失 ≤ resolve_timeout，且落盘收到 resolved |
+
+### 一条必须补上的硬上限
+
+第一版只有"每段 ≈ 配置"的相对对账。拿 `for: 5m` 反证时它**几乎全绿**——
+因为所有上限都从配置里读，配置调慢了，账本跟着调慢，自洽得毫无破绽。
+可值班的人还是要等五分钟。
+
+所以加了 `E2E_BUDGET = 150`：C 的等待上限取 `min(for + eval + 40, 150)`，
+D/F2 的等待上限跟着剩余预算走（预算耗尽就立刻判红，不再死等）。
+相对对账管"配置说的和实际做的一致"，硬上限管"这个一致是不是人能接受的"。
+
+### 开发时翻的车（值得记）
+
+第一版判"AM 里还在响"用的是 `status.state == "firing"`。AM v2 的 `state`
+只有 `unprocessed / active / suppressed`——**没有 firing**。后果是：
+
+- C 项等到超时判红（看起来像"链路慢了"）；
+- F1 因为"查不到就等于没了"，`+0.0s` **假通过**。
+
+一个错的判据，一边造成假红、一边造成假绿，而两者指向完全相反的结论。
+
+### 反证
+
+`for: 1m` → `for: 5m`（原地写 + `kill -HUP 1`），重跑：
+
+```
+A for = 300s（预期 0~120）              ← 红
+C AM 在 150.1s 内没出现 firing          ← 红
+D 落盘在 3.0s 内没出现                   ← 红（连带）
+E 端到端 174.1s（硬上限 150s）           ← 红
+F2 落盘 3.0s 内没收到 resolved           ← 红（从没响过，就没有恢复）
+```
+
+5 项红，脚本 3 分钟收工（不短路的话要拖到 5 分钟）。还原后 6/6 全绿，
+`git status --porcelain deploy/prometheus/` 干净、Prometheus 里 `for: 60` 已生效。
+
+动到的文件：`scripts/verify-alert-latency-budget.py`（新增）、
+`.github/workflows/build.yml`（放在 `integration-ops` 最后一步）、`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-23（第一百二十六轮）：接收端只涨不跌，先撑死的是它自己
 
 `scripts/alert-sink.py` 从第 21 轮开始就把每一条 webhook 追加进 `/tmp/yichen-alerts.jsonl`，

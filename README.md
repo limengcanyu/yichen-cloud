@@ -119,6 +119,7 @@ yichen-cloud
 │   ├── verify-alert-label-coverage.py # 新服务上线后 application 还在不在：targets 与 label_replace 正则必须逐一对上（5 项，秒级）
 │   ├── verify-alert-rule-test-coverage.py # 规则写了不等于测过：每条 alert 都得有用例、用例不能指着已改名的规则、promtool 真跑一遍（5 项，6 秒）
 │   ├── verify-alert-sink-rotate.py # 接收端落盘到点轮转：8MB 滚一份、轮转不丢行、keep 说了算、并发不出半行（6 项，2 秒）
+│   ├── verify-alert-latency-budget.py # 停服务到群里看到要多久：scrape/for/group_wait 四段逐段量，另有 150 秒硬上限（6 项，约 2 分 20 秒，会 pause 再 unpause user-service）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -365,6 +366,7 @@ python3 scripts/verify-alertmanager-config-guard.py           # 改坏配置会�
 python3 scripts/verify-alert-label-coverage.py               # 新服务上线后 application 还在不在：targets 与 label_replace 逐一对上、线上实例一致（5 项，0.3 秒，只读）
 python3 scripts/verify-alert-rule-test-coverage.py           # 每条告警规则都有 promtool 用例：规则改名/漏测/阈值写成 >= 都能抓到（5 项，6 秒，只读 + 容器内 promtool）
 python3 scripts/verify-alert-sink-rotate.py                   # 接收端落盘轮转：默认 8MB/留 1 份，轮转后行数不丢、keep 生效、并发无半行（6 项，2 秒，自己起 sink 不碰容器）
+python3 scripts/verify-alert-latency-budget.py                # 报警有多慢：停 user-service 逐段量 scrape/for/group_wait，端到端 ≤150 秒（6 项，约 2 分 20 秒，会 pause 再 unpause 该容器）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）

@@ -5671,3 +5671,41 @@ python3 scripts/verify-alert-label-coverage.py --rules /tmp/rules-notpl.yml
 + `inhibitedBy`，源头 resolve 后自动 `active` 并补发），但没留：收益只有一条 5xx，
 而 `equal` 写错一个键就会把一个服务的问题静音成"没问题"。结论记在 CHANGELOG，
 配置未改。
+
+## 报警要 100 秒才到群里，这 100 秒花在哪
+
+`scripts/verify-alert-latency-budget.py`（6 项，约 2 分 20 秒）真把 user-service
+`docker pause` 掉，按秒轮询三个观测点，把链路拆成四段量出来：
+
+| 段 | 实测 | 配置 |
+| --- | --- | --- |
+| 停 → `up=0` 可见 | +20.4s | `scrape_interval: 15s` |
+| `up=0` → AM firing | +73.2s | `for: 1m` + `evaluation_interval: 15s` |
+| AM firing → 落盘 | +9.8s | `group_wait: 10s` |
+| 端到端 | 103.5s | 硬上限 150s |
+| 恢复 → AM 消失 | +5.1s | `resolve_timeout: 1m` |
+| 恢复 → 落盘 resolved | +24.8s | 同上 + `group_interval` |
+
+结论：100 秒里 60 秒是 `for`、15 秒是抓取、10 秒是攒一页，适配器毫秒级。
+
+### 为什么必须有绝对上限
+
+所有段的上限若都从配置读，`for: 5m` 时账本会**跟着变慢并自洽**——全绿，但人还是要等五分钟。
+所以另有 `E2E_BUDGET = 150`：C 取 `min(for+eval+40, 150)`，D/F2 用剩余预算，耗尽即判红。
+
+### 反证
+
+```bash
+# for: 1m → for: 5m，原地写 + docker exec ... kill -HUP 1
+# → A/C/D/E/F2 五项红，3 分钟收工（还原后 6/6）
+```
+
+### 一个把假红和假绿同时造出来的判据
+
+首版用 `status.state == "firing"` 判"还在响"。AM v2 只有
+`unprocessed / active / suppressed`，没有 `firing`：
+
+- C 项超时判红（像是链路慢）；
+- F1 因为"查不到"→ `+0.0s` 假通过。
+
+改成 `state == "active"` 且 `endsAt` 不在过去之后，两边同时正常。

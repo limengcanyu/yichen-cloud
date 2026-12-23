@@ -639,6 +639,18 @@ jobs:
         timeout-minutes: 3
         run: python3 scripts/verify-outbox-retention.py
 
+      # 值班只会说"报警太慢"，不会说慢在哪一段。这条链路是 scrape → for → group_wait
+      # 四段串起来的，每段都由一个配置数字决定；脚本真停一个服务，把四段逐段量出来。
+      # 放最后：它会 pause user-service 两分多钟，虽然 finally 一定 unpause，
+      # 也不该让别的用例在旁边看着一个"莫名其妙停了"的服务。
+      - name: 停服务到群里看到要多久（四段账本 + 绝对上限）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-latency-budget.py --yes 2>&1 \
+            | tee /tmp/logs/alert-latency-budget.log
+
       # 定时任务共用一条线程：Boot 默认 spring.task.scheduling.pool.size=1，
       # 中继在 Kafka 不可达时每轮占满 20 秒，关单、对账全排在它后面。
       # 脚本会停 Kafka、灌 1200 条积压、造 50 单过期，量关单是否还在 90 秒内跑完。
