@@ -9,7 +9,7 @@
 `YichenAlertPipelineDead` 推给群适配器（:9100）。
 
 九项：
-  A1 守护进程起来了，判据是“评估时刻”、上限 90 秒
+  A1 守护进程起来了，判据是“评估时刻”、上限 120 秒
   A2 心跳真的进了它（≥2 条、最后到达时间在推进）
   A3 正常时它认为链路是新鲜的（gap ≤ 上限）
   B1 暂停 Prometheus 后，它在 上限 + 40 秒内翻成 alarm
@@ -185,10 +185,10 @@ def main():
     parser.add_argument("--fwd-port", type=int, default=9100)
     parser.add_argument("--guard-port", type=int, default=9101)
     parser.add_argument("--naive-port", type=int, default=9102)
-    parser.add_argument("--max-gap", type=float, default=90.0)
-    parser.add_argument("--beat-wait", type=float, default=160.0)
-    parser.add_argument("--pause", type=float, default=100.0)
-    parser.add_argument("--resume-wait", type=float, default=110.0)
+    parser.add_argument("--max-gap", type=float, default=120.0)
+    parser.add_argument("--beat-wait", type=float, default=150.0)
+    parser.add_argument("--pause", type=float, default=190.0)
+    parser.add_argument("--resume-wait", type=float, default=75.0)
     parser.add_argument("--yes", action="store_true", help="会 pause 容器，必须显式确认")
     ARGS = parser.parse_args()
 

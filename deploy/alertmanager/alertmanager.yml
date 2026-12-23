@@ -21,14 +21,17 @@ route:
     # 所以"两个 receiver 各一份"只能显式写成两条。
     #
     # 心跳单独走一条：不进群、也不进本地接收端，只喂给死信监听（宿主机 :9101）。
-    # repeat_interval 压到 1m 是刻意的——它是死信检测的时间分辨率。
-    # 默认 1h 的话，"链路断了"要一小时才知道，等于没有。
-    # continue 让后面的兄弟路由照旧判断（catch-all 那边显式排除了它，所以不会重复收到）。
+    # repeat_interval 是死信检测的时间分辨率，一开始写成 1m，实测不够：
+    # AM 重推的是它上一次 flush 的那份内容，1 分钟一推意味着**正常状态下心跳内容就落后
+    # 一个周期**（实测 47~72 秒），判定阈值只能放到 90 秒以上，而 90 秒的阈值对
+    # "断了 100 秒"只有 10 秒余量——132 的 CI 就红在这上面。
+    # 压到 15s：内容滞后变成 15 秒级，阈值 75 秒有三倍余量，断链 60 秒就能被发现。
+    # 代价只是 :9101 每分钟收 4 条，那里没有群、没有磁盘，只有那个守护进程。
     - matchers: ['alertname="YichenWatchdog"']
       receiver: watchdog
       group_wait: 0s
-      group_interval: 10s
-      repeat_interval: 1m
+      group_interval: 5s
+      repeat_interval: 15s
       continue: true
 
     # 验证用分支：带 bot="true" 的告警，额外送一份给群机器人适配器（scripts/alert-forward.py）

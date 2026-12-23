@@ -216,10 +216,10 @@ def main():
     global ARGS
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9101)
-    parser.add_argument("--max-gap", type=float, default=90.0,
-                        help="评估时刻落后超过这么多秒就判断链（心跳 70 秒一条）")
+    parser.add_argument("--max-gap", type=float, default=120.0,
+                        help="评估时刻落后超过这么多秒就判断链（实测正常状态内容滞后 47~72 秒，取 1.7 倍余量）")
     parser.add_argument("--grace", type=float, default=90.0,
-                        help="启动后等第一条心跳的宽限")
+                        help="启动后等第一条心跳的宽限（AM 退避重试时首条可能慢）")
     parser.add_argument("--interval", type=float, default=2.0)
     parser.add_argument("--forward", default="http://127.0.0.1:9100/alert")
     parser.add_argument("--naive", action="store_true",

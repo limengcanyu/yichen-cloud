@@ -68,7 +68,8 @@ SELF_DOWN = "YichenPrometheusSelfDown"
 # 心跳注解里的"评估时刻"最多允许落后这么多秒。
 # 别按"评估 15 秒"来定这个数：AM 重推的是它上一次 flush 时那份内容，正常状态下实测
 # 就会落后 47~53 秒（一个 repeat 周期）。这正好说明"只看有没有心跳"毫无意义——
-# 常态下心跳的内容就差了一分钟，但它还在按点到达。90 = repeat 60s + 半个周期余量。
+# 常态下心跳的内容就差了一个周期（132 把 repeat 压到 15s 后实测 26~67 秒），但它还在按点到达。
+# 90 = 最坏滞后之上再留 20 余秒，只用来判“新鲜”，不承担断链判定（那是 132 的 watchdog-guard）。
 FRESH_MAX = 90.0
 # 暂停期间允许的落后下限：低于这个就说明"冻住"没被测出来
 STALE_MIN = 60.0
@@ -329,7 +330,7 @@ def main():
     beats = heartbeats(ARGS.beat_out)
     if len(beats) >= 2:
         gaps = [round(beats[i][0] - beats[i - 1][0], 1) for i in range(1, len(beats))]
-        ok("C1 心跳到达", "{} 条，间隔 {} 秒（repeat_interval 1m）".format(len(beats), gaps))
+        ok("C1 心跳到达", "{} 条，间隔 {} 秒（repeat_interval 15s）".format(len(beats), gaps))
     else:
         bad("C1 心跳到达", "{} 秒只收到 {} 条".format(int(ARGS.beat_wait), len(beats)))
 
