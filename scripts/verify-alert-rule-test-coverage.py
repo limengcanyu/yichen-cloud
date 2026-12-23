@@ -32,6 +32,8 @@ DEFAULT_RULES = ROOT / "deploy" / "prometheus" / "rules.yml"
 DEFAULT_TESTS = ROOT / "deploy" / "prometheus" / "rules_test.yml"
 DEFAULT_CONTAINER = os.environ.get("PROM_CONTAINER", "yichen-cloud-prometheus-1")
 PREFIX = "Yichen"
+# 设计上永远 firing 的心跳（vector(1) 类）：不存在"不触发"这种情形，豁免两处断言
+ALWAYS_FIRING = {"YichenWatchdog"}
 
 FAILS = []
 
@@ -158,9 +160,10 @@ def main():
     thin = []
     for n in sorted(known):
         c = refs.get(n, 0)
-        if c == 1:
+        if c == 1 and n not in ALWAYS_FIRING:
             thin.append(n)
-        print(f"    {c:>2}  {n}")
+        mark = " (永真)" if n in ALWAYS_FIRING else ""
+        print(f"    {c:>2}  {n}{mark}")
     say("D1", not thin, "每条规则至少两处断言" if not thin
         else f"只断言了一次（要么只测触发、要么只测不触发）：{thin}")
 

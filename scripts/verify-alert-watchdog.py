@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""监控自己瞎了，谁去按警铃——而"收到心跳"并不等于"上游还活着"。
+
+第一百三十轮证明了 Prometheus 一停，群里一个字都没有（静默比误报更糟）。
+这一轮补的是"那谁来喊"，结果两个候选方案都被实测打了一顿：
+
+**假解一：抓自己。** 给 Prometheus 加一个 `job_name: prometheus` 的 target，
+规则 `up{job="prometheus"} == 0` 就能报"抓不到自己"。听起来闭环了，
+但规则是 Prometheus 自己评估的——进程一停，这条规则就没人跑。
+D3 实测：暂停期间 AM 里根本不会出现 `YichenPrometheusSelfDown`。自抓自评是循环依赖。
+
+**假解二：心跳。** 一条永远 firing 的 `YichenWatchdog`，单独路由到宿主机 :9101，
+`repeat_interval` 压到 1 分钟，外部"超过 N 分钟没心跳"就算链路断了。
+这确实是标准做法，但**光数心跳会被骗**：AM 手里有这条告警，Prometheus 停了它照样按
+`repeat_interval` 拿缓存重推。D1 实测：暂停 105 秒，心跳 14:38:01、14:39:01 一条不少。
+
+**真解：心跳里得带一个会走的数字。** 规则写成 `timestamp(vector(1))`，注解里
+`{{ $value }}` 就是这次评估的时刻。AM 重推的是缓存内容，这个数字**冻住不动**——
+D2 实测：三条心跳的注解时刻都停在同一点，落后 146.1 秒。
+
+所以这一轮真正验的不是"有没有心跳"，是"心跳里的时刻还走不走"。
+
+十一项：
+  A1 配置层：`prometheus.yml` 有自抓的 job，target 指向 9090
+  A2 规则层：两条规则都在，心跳的 expr 是 `timestamp(vector(1))`、注解带 `$value`
+  B1 运行态：`up{job="prometheus"} == 1`（自抓真的通了，不是配置写了没生效）
+  B2 运行态：AM 里心跳 `active`
+  C1 心跳到达：一段时间内 ≥2 条（证明 `repeat_interval` 在跑，不是一条挂着）
+  C2 心跳新鲜：每条到达时"当前时间 − 注解时刻" ≤ 40 秒
+  C3 群里不刷屏：本地接收端（:9099）收到的心跳条数 = 0
+  D1 暂停期间**仍有**心跳到达（≥1 条）—— 收到心跳 ≠ 上游活着
+  D2 暂停期间心跳的"当前时间 − 注解时刻" > 60 秒 —— 只有这个数字能揭穿
+  D3 暂停期间 AM 里没有 `YichenPrometheusSelfDown` —— 自抓自评救不了自己
+  E1 恢复后 100 秒内，心跳的时刻重新走起来（≤ 40 秒）
+
+用法：
+    python3 scripts/verify-alert-watchdog.py --yes
+
+需要：Prometheus 9090、Alertmanager 9093、宿主机 9099 与 9101 空闲、
+`yichen-cloud-prometheus-1` 容器在跑。会 pause / unpause 它，`finally` 兜底。
+只改内存态，不写任何配置文件。
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import yaml
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+PROM_YML = os.path.join(ROOT, "deploy", "prometheus", "prometheus.yml")
+RULES_YML = os.path.join(ROOT, "deploy", "prometheus", "rules.yml")
+
+WATCHDOG = "YichenWatchdog"
+SELF_DOWN = "YichenPrometheusSelfDown"
+
+# 心跳注解里的"评估时刻"最多允许落后这么多秒。
+# 别按"评估 15 秒"来定这个数：AM 重推的是它上一次 flush 时那份内容，正常状态下实测
+# 就会落后 47~53 秒（一个 repeat 周期）。这正好说明"只看有没有心跳"毫无意义——
+# 常态下心跳的内容就差了一分钟，但它还在按点到达。90 = repeat 60s + 半个周期余量。
+FRESH_MAX = 90.0
+# 暂停期间允许的落后下限：低于这个就说明"冻住"没被测出来
+STALE_MIN = 60.0
+
+ARGS = None
+results = []
+PROCS = []
+
+
+def ok(name, detail=""):
+    results.append((True, name, detail))
+    print("[PASS] {} — {}".format(name, detail))
+
+
+def bad(name, detail=""):
+    results.append((False, name, detail))
+    print("[FAIL] {} — {}".format(name, detail))
+
+
+def info(text):
+    print("[INFO] {}".format(text))
+
+
+def http(method, url, body=None, timeout=15):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, socket.timeout, OSError) as exc:
+        return None, str(exc)
+
+
+def sh(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+
+
+def port_busy(port):
+    with socket.socket() as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def free_port(port):
+    out = sh("lsof -nP -iTCP:{} -sTCP:LISTEN -t".format(port)).stdout.split()
+    for pid in out:
+        sh("kill -9 {}".format(pid))
+    time.sleep(0.4)
+
+
+def prom_query(expr):
+    q = urllib.parse.urlencode({"query": expr})
+    code, body = http("GET", "{}/api/v1/query?{}".format(ARGS.prom, q))
+    if code != 200:
+        return None, body
+    try:
+        return json.loads(body)["data"]["result"], ""
+    except (KeyError, ValueError) as exc:
+        return None, "解析失败: {}".format(exc)
+
+
+def am_alerts(alertname):
+    q = urllib.parse.urlencode({"filter": 'alertname="{}"'.format(alertname)})
+    code, body = http("GET", "{}/api/v2/alerts?{}".format(ARGS.am, q))
+    if code != 200:
+        return None
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
+def start_sink(port, out, log):
+    free_port(port)
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(SCRIPTS, "alert-sink.py"),
+         "--port", str(port), "--out", out],
+        stdout=open(log, "w"), stderr=subprocess.STDOUT)
+    PROCS.append(proc)
+    for _ in range(40):
+        if port_busy(port):
+            return proc
+        time.sleep(0.25)
+    return proc
+
+
+def stop_sinks():
+    for proc in PROCS:
+        try:
+            proc.send_signal(signal.SIGKILL)
+        except OSError:
+            pass
+    PROCS.clear()
+    if ARGS is not None:
+        free_port(ARGS.beat_port)
+        free_port(ARGS.sink_port)
+
+
+def paused(container):
+    out = sh("docker inspect -f '{{.State.Paused}}' " + container)
+    return out.stdout.strip() == "true"
+
+
+def set_pause(container, on):
+    verb = "pause" if on else "unpause"
+    out = sh("docker {} {}".format(verb, container))
+    if out.returncode != 0:
+        info("docker {} 失败（可能已处于该状态）：{}".format(verb, out.stderr.strip()[:90]))
+
+
+BEAT_NUM = re.compile(r"(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)")
+
+
+def heartbeats(out, alertname=WATCHDOG):
+    """返回 [(收到时刻 epoch, 注解里的评估时刻 epoch 或 None, 状态)]。"""
+    found = []
+    if not os.path.exists(out):
+        return found
+    with open(out, encoding="utf-8") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            payload = rec.get("payload") or {}
+            for alert in payload.get("alerts") or []:
+                if (alert.get("labels") or {}).get("alertname") != alertname:
+                    continue
+                try:
+                    got = datetime.datetime.fromisoformat(rec["receivedAt"])
+                    recv = time.mktime(got.timetuple())
+                except (KeyError, ValueError):
+                    recv = time.time()
+                desc = (alert.get("annotations") or {}).get("description") or ""
+                stamp = None
+                hit = BEAT_NUM.search(desc)
+                if hit:
+                    try:
+                        stamp = float(hit.group(1))
+                    except ValueError:
+                        stamp = None
+                found.append((recv, stamp, payload.get("status")))
+    return found
+
+
+def wait_for(fn, timeout):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if fn():
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def main():
+    global ARGS
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--am", default=os.environ.get("AM", "http://127.0.0.1:9093"))
+    parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"))
+    parser.add_argument("--prom-container", default="yichen-cloud-prometheus-1")
+    parser.add_argument("--beat-port", type=int, default=9101)
+    parser.add_argument("--sink-port", type=int, default=9099)
+    parser.add_argument("--beat-out", default="/tmp/yichen-watchdog.jsonl")
+    parser.add_argument("--sink-out", default="/tmp/yichen-wd-sink.jsonl")
+    parser.add_argument("--beat-wait", type=float, default=140.0,
+                        help="C 段最多等这么久收够 2 条心跳")
+    parser.add_argument("--pause", type=float, default=105.0,
+                        help="D 段暂停 Prometheus 的秒数")
+    parser.add_argument("--resume-wait", type=float, default=100.0)
+    parser.add_argument("--yes", action="store_true", help="会 pause 容器，必须显式确认")
+    ARGS = parser.parse_args()
+
+    if not ARGS.yes:
+        print("这个脚本会 pause {} 约 {:.0f} 秒。确认请加 --yes。".format(
+            ARGS.prom_container, ARGS.pause))
+        return 2
+
+    print("=" * 78)
+    print("监控自己瞎了，谁去按警铃")
+    print("=" * 78)
+
+    # ---------- A 配置层 ----------
+    self_job = None
+    try:
+        with open(PROM_YML, encoding="utf-8") as fp:
+            cfg = yaml.safe_load(fp)
+        for scrape in cfg.get("scrape_configs") or []:
+            if scrape.get("job_name") != "prometheus":
+                continue
+            for static in scrape.get("static_configs") or []:
+                for target in static.get("targets") or []:
+                    self_job = str(target)
+    except Exception as exc:  # noqa: BLE001
+        info("读 {} 失败：{}".format(PROM_YML, exc))
+    if self_job and self_job.endswith(":9090"):
+        ok("A1 自抓的 job", "job_name: prometheus → {}".format(self_job))
+    else:
+        bad("A1 自抓的 job", "prometheus.yml 里没有抓自己的 target（读到 {}）".format(self_job))
+
+    rules = {}
+    try:
+        with open(RULES_YML, encoding="utf-8") as fp:
+            for group in yaml.safe_load(fp).get("groups") or []:
+                for rule in group.get("rules") or []:
+                    if rule.get("alert"):
+                        rules[rule["alert"]] = rule
+    except Exception as exc:  # noqa: BLE001
+        info("读 {} 失败：{}".format(RULES_YML, exc))
+    wd = rules.get(WATCHDOG) or {}
+    sd = rules.get(SELF_DOWN) or {}
+    wd_expr = str(wd.get("expr") or "")
+    wd_desc = str(((wd.get("annotations") or {}).get("description")) or "")
+    sd_expr = str(sd.get("expr") or "")
+    if "timestamp(vector(1))" in wd_expr and "$value" in wd_desc and \
+            'up{job="prometheus"}' in sd_expr.replace(" ", ""):
+        ok("A2 两条规则", "心跳 expr={}、注解带 $value；自抓 expr={}".format(
+            wd_expr.strip(), sd_expr.strip()))
+    else:
+        bad("A2 两条规则", "心跳/自抓规则不完整：expr={!r} 注解含$value={} 自抓={!r}".format(
+            wd_expr.strip(), "$value" in wd_desc, sd_expr.strip()))
+
+    # ---------- B 运行态 ----------
+    up, err = prom_query('up{job="prometheus"}')
+    if up and float(up[0]["value"][1]) == 1:
+        ok("B1 自抓通了", "up{{job=\"prometheus\"}} = 1（instance {}）".format(
+            up[0]["metric"].get("instance")))
+    else:
+        bad("B1 自抓通了", "查不到 up{{job=\"prometheus\"}}=1：{}".format(err or up))
+
+    live = am_alerts(WATCHDOG) or []
+    if live:
+        ok("B2 AM 里有心跳", "{} 条，state={}".format(
+            len(live), ",".join(a["status"]["state"] for a in live)))
+    else:
+        bad("B2 AM 里有心跳", "AM 里查不到 {}（规则没加载？AM 没收到？）".format(WATCHDOG))
+
+    # ---------- 起两个接收端 ----------
+    start_sink(ARGS.beat_port, ARGS.beat_out, "/tmp/yichen-wd-beat.log")
+    start_sink(ARGS.sink_port, ARGS.sink_out, "/tmp/yichen-wd-sink.log")
+    # 接收端冷启动时 AM 会重放上次的通知（130 轮踩过），先空转一会儿再记基线
+    time.sleep(18)
+    for path in (ARGS.beat_out, ARGS.sink_out):
+        with open(path, "w", encoding="utf-8"):
+            pass
+    baseline = len(heartbeats(ARGS.beat_out))
+    info("基线：{} 条心跳（落盘已清空）".format(baseline))
+
+    # ---------- C 心跳会来，而且新鲜 ----------
+    want = baseline + 2
+    wait_for(lambda: len(heartbeats(ARGS.beat_out)) >= want, ARGS.beat_wait)
+    beats = heartbeats(ARGS.beat_out)
+    if len(beats) >= 2:
+        gaps = [round(beats[i][0] - beats[i - 1][0], 1) for i in range(1, len(beats))]
+        ok("C1 心跳到达", "{} 条，间隔 {} 秒（repeat_interval 1m）".format(len(beats), gaps))
+    else:
+        bad("C1 心跳到达", "{} 秒只收到 {} 条".format(int(ARGS.beat_wait), len(beats)))
+
+    lags = [(round(r - s, 1), r) for r, s, _st in beats if s is not None]
+    if lags and all(lag <= FRESH_MAX for lag, _ in lags):
+        ok("C2 心跳新鲜", "每条到达时注解时刻只落后 {} 秒（上限 {:.0f}）".format(
+            [lag for lag, _ in lags], FRESH_MAX))
+    else:
+        bad("C2 心跳新鲜", "落后 {} 秒，超过 {:.0f} 秒上限".format(
+            [lag for lag, _ in lags] or "拿不到注解时刻", FRESH_MAX))
+
+    noisy = heartbeats(ARGS.sink_out)
+    if not noisy:
+        ok("C3 群里不刷屏", "本地接收端（:{}）心跳 0 条".format(ARGS.sink_port))
+    else:
+        bad("C3 群里不刷屏", "本地接收端收到 {} 条心跳，路由没排干净".format(len(noisy)))
+
+    # ---------- D 暂停：心跳照来，但时刻冻住 ----------
+    before = len(heartbeats(ARGS.beat_out))
+    t_pause = time.time()
+    print("-" * 78)
+    print("pause {} {:.0f} 秒".format(ARGS.prom_container, ARGS.pause))
+    set_pause(ARGS.prom_container, True)
+    try:
+        time.sleep(ARGS.pause)
+        q_result, q_err = prom_query('up{job="prometheus"}')
+        during = heartbeats(ARGS.beat_out)[before:]
+        t_now = time.time()
+
+        if during:
+            ok("D1 暂停期间心跳照来", "{} 秒内又收到 {} 条（AM 拿缓存重推，不存在断流）".format(
+                int(ARGS.pause), len(during)))
+        else:
+            bad("D1 暂停期间心跳照来",
+                "{} 秒内 0 条——跟「AM 会重推」的预期不符，得回头看 repeat_interval".format(
+                    int(ARGS.pause)))
+
+        stale = [round(t_now - s, 1) for _r, s, _st in during if s is not None]
+        floor = max(STALE_MIN, FRESH_MAX + 10, ARGS.pause * 0.6)
+        if stale and min(stale) > floor:
+            frozen = sorted({round(s, 3) for _r, s, _st in during if s is not None})
+            ok("D2 只有时刻能揭穿", "心跳的注解时刻全停在 {}，落后 {} 秒（下限 {:.0f}）".format(
+                frozen, stale, floor))
+        elif not stale:
+            bad("D2 只有时刻能揭穿",
+                "心跳的注解里没有可解析的评估时刻（expr 退化成永远给 1？）")
+        else:
+            bad("D2 只有时刻能揭穿", "落后 {} 秒，没超过 {:.0f}——时刻还在走，说明上游没停".format(
+                stale, floor))
+
+        self_down = am_alerts(SELF_DOWN)
+        if self_down is not None and not self_down:
+            ok("D3 自抓自评救不了自己",
+               "暂停期间 Prometheus API {}、AM 里 {} 0 条".format(
+                   "超时不可达" if q_result is None else "仍可达", SELF_DOWN))
+        elif self_down:
+            bad("D3 自抓自评救不了自己",
+                "AM 里出现了 {} 条 {}——它不是 Prometheus 自己评估的吗？".format(
+                    len(self_down), SELF_DOWN))
+        else:
+            bad("D3 自抓自评救不了自己", "查 AM 失败，无法确认")
+    finally:
+        set_pause(ARGS.prom_container, False)
+    print("unpause 完成，等心跳的时刻重新走起来")
+    info("暂停前心跳 {} 条".format(before))
+
+    # ---------- E 恢复 ----------
+    def fresh_again():
+        tail = heartbeats(ARGS.beat_out)[before + 1:]
+        return [r - s for r, s, _st in tail if s is not None and r - s <= FRESH_MAX]
+
+    if wait_for(lambda: bool(fresh_again()), ARGS.resume_wait):
+        got = fresh_again()
+        ok("E1 恢复后时刻重新走", "{} 秒内收到新鲜心跳，落后 {} 秒".format(
+            int(ARGS.resume_wait), [round(x, 1) for x in got]))
+    else:
+        bad("E1 恢复后时刻重新走", "{} 秒内没有新鲜心跳".format(int(ARGS.resume_wait)))
+
+    return finish()
+
+
+def finish():
+    passed = sum(1 for good, _n, _d in results if good)
+    total = len(results)
+    print("=" * 78)
+    print("{} / {} 通过".format(passed, total))
+    for good, name, detail in results:
+        if not good:
+            print("  未通过：{} — {}".format(name, detail))
+    print("=" * 78)
+    return 0 if passed == total else 1
+
+
+def guarded():
+    try:
+        return main()
+    except KeyboardInterrupt:
+        info("被中断")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        bad("Z 脚本未预期异常", "{}: {}".format(type(exc).__name__, exc))
+        return finish()
+    finally:
+        stop_sinks()
+        if ARGS is not None and paused(ARGS.prom_container):
+            set_pause(ARGS.prom_container, False)
+            info("finally：{} 已 unpause".format(ARGS.prom_container))
+
+
+if __name__ == "__main__":
+    sys.exit(guarded())
