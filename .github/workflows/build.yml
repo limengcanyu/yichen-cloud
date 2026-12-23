@@ -649,6 +649,16 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-storm.py 2>&1 | tee /tmp/logs/alert-storm.log
 
+      # 129 数的是「一次故障响几条」，这一条问反面：Prometheus 停掉的那两分钟，
+      # 群里一个字都没有——告警还挂在 firing 列表里，看起来像「问题还在」，
+      # 实际是「没人看着」。停的是自己这台监控，跑完务必恢复（脚本 finally 兜底）。
+      - name: 监控自己瞎了群里是什么（停 Prometheus 110 秒 · 静默比误报更糟）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-blind.py --yes 2>&1 | tee /tmp/logs/alert-blind.log
+
       # 127 那本账里有一段没算：Prometheus 自己算这 19 条规则要多久。规则写得贵
       # （大范围 count_over_time、对 __name__ 做聚合）会把整个 group 卡住，group 是串行的，
       # 于是"下一轮评估"被推迟，告警比账本上算的还晚。现在只有 5ms，但要有上限、会变红。
