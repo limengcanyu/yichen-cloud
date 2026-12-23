@@ -1,5 +1,70 @@
 # 变更记录
 
+## 2026-12-23（第一百二十八轮）：规则写得贵，告警就来得晚——这段没人量过
+
+127 把"停服务到群里看到"拆成 scrape / for / group_wait 三段，加起来 100 秒。
+但那段账里漏了一段：**Prometheus 自己算这 19 条规则也要时间**。
+
+规则是按 group 串行评估的。一条 `expr` 写得贵（大范围 `count_over_time`、
+对 `__name__=~".+"` 做聚合），它会把整组卡住；整组卡住，下一轮评估就推迟；
+下一轮推迟，`for` 的计时起点也跟着推迟——账本上算的 100 秒就不作数了。
+
+实测当前是 5.06 毫秒：
+
+| group | 条数 | 评估耗时 | 单条均 |
+| --- | --- | --- | --- |
+| yichen-api-quality | 5 | 1.69ms | 0.34ms |
+| yichen-refund-query | 4 | 1.07ms | 0.27ms |
+| yichen-service-availability | 1 | 0.92ms | 0.92ms |
+| yichen-business-backlog | 5 | 0.59ms | 0.12ms |
+| yichen-query-job-gate | 2 | 0.49ms | 0.24ms |
+| yichen-scheduler-liveness | 2 | 0.30ms | 0.15ms |
+| **合计** | **19** | **5.06ms** | — |
+
+占 `evaluation_interval: 15s` 的 **0.034%**——可以忽略，但现在"可以忽略"是有数字、
+有上限、会变红的。
+
+### 五项
+
+| 项 | 查什么 |
+| --- | --- |
+| A1/A2 | 运行中的组名、每组规则数与 `rules.yml` 一致 |
+| B | 每组 ≤ 50ms |
+| C | 最贵那组单条平均 ≤ 15ms |
+| D1/D2 | 合计 ≤ 100ms，且 ≤ 评估周期的 5% |
+| E1/E2 | `/metrics` 的 `prometheus_rule_group_last_duration_seconds` 与 API 的 `evaluationTime` 组名一致、比值 0.1~10 |
+
+A2 顺手把"改完配置忘了 reload"也管住了：规则文件改了、Prometheus 还在跑旧规则时，
+运行态条数与配置条数对不上，这一项立刻红。
+
+### 两组反证
+
+**一、塞 5 条昂贵规则**（`sum by (__name__, instance, job) (count_over_time({__name__=~".+"}[1d]))`）：
+
+```
+B 最贵 probe-eval-cost 348.92ms（上限 50ms）        ← 红
+C 最贵 probe-eval-cost 单条均 69.78ms（上限 15ms）   ← 红
+D1 合计 352.77ms（上限 100ms）                      ← 红
+D2 占评估周期 2.352%（上限 5%）                      ← 仍然绿
+```
+
+D2 绿而 D1 红，正说明两个阈值在看不同的事：352ms 对 15 秒的周期还能忍（2.3%），
+但对"一次评估该在几十毫秒内算完"这件事已经不可接受了。两个都要有。
+
+**二、改完不 reload**：往 `yichen-scheduler-liveness` 里加一条规则、不 `kill -HUP`：
+
+```
+A2 条数不符：[('yichen-scheduler-liveness', 2, 3)]  ← 红
+```
+
+运行态 2 条、配置 3 条——这正是"我改了啊"和"线上没生效"之间那道缝。
+
+反证跑完都按字节还原，`git status --porcelain deploy/prometheus/` 干净，
+Prometheus 里恢复成 6 组 19 条。
+
+动到的文件：`scripts/verify-alert-eval-cost.py`（新增）、`.github/workflows/build.yml`、
+`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-23（第一百二十七轮）：报警要 100 秒才到群里，这 100 秒花在哪
 
 值班只会说"报警太慢"，没人会说慢在哪一段。而这条链路是四段串起来的，

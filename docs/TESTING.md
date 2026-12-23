@@ -5709,3 +5709,32 @@ python3 scripts/verify-alert-label-coverage.py --rules /tmp/rules-notpl.yml
 - F1 因为"查不到"→ `+0.0s` 假通过。
 
 改成 `state == "active"` 且 `endsAt` 不在过去之后，两边同时正常。
+
+## 规则写得贵，告警就来得晚
+
+127 的账本漏了一段：Prometheus 自己算规则也要时间，且是按 group 串行算的。
+一条贵的 `expr` 会推迟下一轮评估，`for` 的计时起点跟着推，账本上算的 100 秒就不作数。
+
+`scripts/verify-alert-eval-cost.py`（5 项，0.2 秒，只读）：
+
+| 项 | 查什么 |
+| --- | --- |
+| A1/A2 | 运行中组名、每组规则数与 `rules.yml` 一致（顺带抓"改完没 reload"） |
+| B | 每组 ≤ 50ms |
+| C | 最贵组单条均 ≤ 15ms |
+| D1/D2 | 合计 ≤ 100ms，且 ≤ 评估周期 5% |
+| E1/E2 | `/metrics` 的 `last_duration_seconds` 与 API 的 `evaluationTime` 口径一致 |
+
+现状：6 组 19 条合计 5.06ms，占 15s 周期的 0.034%。
+
+### 反证
+
+```bash
+# 1) 塞 5 条 sum by (__name__, instance, job) (count_over_time({__name__=~".+"}[1d]))
+#    → 组 348.92ms / 单条均 69.78ms / 合计 352.77ms，B/C/D1 红；D2 仍绿（2.352%）
+# 2) 往已有组加一条规则但不 kill -HUP
+#    → A2 红：运行态 2 条、配置 3 条
+```
+
+第 1 组里 D2 绿而 D1 红是有意的：352ms 对 15 秒周期还能忍，但"一次评估几十毫秒内算完"
+已经不成立了——两种阈值看的是不同的事。
