@@ -1,5 +1,100 @@
 # 变更记录
 
+## 2026-12-23（第一百三十一轮）：监控自己瞎了，谁来喊
+
+130 是"Prometheus 停了，群里一个字都没有"。这一轮补它的下一句：
+**那谁负责发现这件事。** 两个看起来都对的方案，都被实测打了一顿。
+
+### 假解一：让 Prometheus 抓自己
+
+给 `prometheus.yml` 加了一个 `job_name: prometheus` → `localhost:9090`，规则
+`up{job="prometheus"} == 0`（`for: 2m`）。配置生效、`up` 等于 1，看着闭环了。
+
+但规则是 Prometheus **自己**评估的。它一停，这条规则就没人跑——B 段实测：
+暂停 105 秒后，Prometheus API 超时不可达，而 AM 里 `YichenPrometheusSelfDown` **0 条**。
+自抓自评是循环依赖，D3 专门断言这一点。
+
+### 假解二：发心跳
+
+一条永远 firing 的 `YichenWatchdog`，单独路由到宿主机 :9101、`repeat_interval` 压到
+1 分钟，外部"超过 N 分钟没心跳"就算链路断了。这是标准做法。
+
+问题是**光数心跳会被骗**：AM 手里攥着这条告警，Prometheus 停了它照样按
+`repeat_interval` 拿缓存重推。实测停止后 14:38:01、14:39:01 两条心跳一条不少。
+
+| 时刻 | 心跳 | 实际 |
+| --- | --- | --- |
+| 正常 | 每 70 秒一条（repeat 60s + group_interval 10s） | 上游在评估 |
+| Prometheus 暂停 105 秒 | **仍然一条不少** | AM 在念旧 |
+| 看心跳内容 | 注解里的评估时刻**冻住不动** | 只有这个数字说真话 |
+
+### 真解：心跳里得带一个会走的数字
+
+规则从 `vector(1)` 改成 `timestamp(vector(1))`，注解里 `{{ $value }}` 就是这次评估的
+时刻（webhook 载荷里没有 `value` 字段，只有注解能带出来）。
+
+- 正常：到达时落后 7.7 ~ 52.7 秒（AM 重推的是它上一次 flush 的那份内容，
+  所以常态就差半个周期——这本身已经说明"有没有心跳"毫无信息量）。
+- 暂停 105 秒：三条心跳的注解时刻全停在 `1798008633.336`，落后 **133.9 秒**。
+
+### 十一项
+
+| 项 | 查什么 | 实测 |
+| --- | --- | --- |
+| A1 | 配置层有自抓的 job | `job_name: prometheus → localhost:9090` |
+| A2 | 两条规则都在、心跳 expr 是 `timestamp(vector(1))` | 注解带 `$value` |
+| B1 | 运行态自抓真的通了 | `up{job="prometheus"} = 1` |
+| B2 | AM 里有心跳 | 1 条，`active` |
+| C1 | 心跳真的按周期来 | 2 条，间隔 **70.0 秒** |
+| C2 | 心跳内容新鲜 | 落后 7.7 / 12.7 秒（上限 90） |
+| C3 | 群里不刷屏 | 本地接收端 0 条（catch-all 已排除它） |
+| D1 | 暂停期间心跳照来 | 105 秒内又 2 条——不存在断流 |
+| D2 | 只有时刻能揭穿 | 三条的注解时刻全停在同一点，落后 133.9 秒 |
+| D3 | 自抓自评救不了自己 | API 超时、AM 里 `YichenPrometheusSelfDown` 0 条 |
+| E1 | 恢复后时刻重新走 | 100 秒内新鲜心跳，落后 7.7 秒 |
+
+### 反证：把心跳退回 `vector(1)`
+
+只改一处（`expr: timestamp(vector(1))` → `vector(1)`，注解去掉 `$value`），
+`kill -HUP` 后重跑：
+
+```
+A2 规则不完整（expr='vector(1)'，注解没有 $value）      ← 红
+C2 注解里拿不到评估时刻                                  ← 红
+D2 拿不到时刻，暂停 105 秒也没法判定                     ← 红
+E1 恢复后同样没东西可判                                  ← 红
+7 / 11 通过
+```
+
+B1/B2/C1/C3/D1/D3 全绿——**心跳照来、自抓照通、群里照静**，一切看起来正常。
+这就是这一轮真正扎人的地方：假解不是"不工作"，它工作得很好，只是分不出生死。
+
+配置文件已按字节还原（`/tmp/rules-before-flip.yml` → `rules.yml`），`kill -HUP` 后
+最后一遍 11/11 全绿。
+
+### 两个坑
+
+- 阈值别按"评估 15 秒"定。第一版把新鲜度上限写成 40 秒，直接红了：正常状态实测
+  落后 52.7 秒——AM 重推的是上一次 flush 的内容，不是最新那份。改成 90 秒
+  （repeat 60s + 半周期），并把这一点写进注释：常态就差一分钟，别指望靠"有没有"判活。
+- `YichenWatchdog` 永远 firing，promtool 里写不出"不触发"的用例，
+  `verify-alert-rule-test-coverage.py` 的"每条规则至少两处断言"必然红。
+  加了一个 `ALWAYS_FIRING` 白名单（只有它），并在逐条清单里标 `(永真)`——
+  豁免要写在明面上，不能靠调低门槛。
+
+### 下一步
+
+心跳现在能证明"链路还活着"。下一个空白：**心跳断了之后谁通知人**。
+现在得有人（或某个外部脚本）盯着 :9101，本地这套里没有这个东西——
+真上线时这是另一个团队的监控，或者一个定期打卡的服务。
+
+动到的文件：`scripts/verify-alert-watchdog.py`（新增）、
+`scripts/verify-alert-rule-test-coverage.py`（永真心跳豁免）、
+`deploy/prometheus/prometheus.yml`（自抓）、`deploy/prometheus/rules.yml`（两条元监控规则）、
+`deploy/prometheus/rules_test.yml`（+2 组）、`deploy/alertmanager/alertmanager.yml`
+（watchdog 路由 + receiver，catch-all 排除心跳）、`.github/workflows/build.yml`、
+`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-23（第一百三十轮）：监控自己瞎了，群里一个字都没有
 
 129 数的是「一次故障群里响几条」。这一轮问它的反面：**Prometheus 停掉的那两分钟，

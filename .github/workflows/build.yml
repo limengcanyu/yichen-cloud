@@ -659,6 +659,17 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-blind.py --yes 2>&1 | tee /tmp/logs/alert-blind.log
 
+      # 130 证明「Prometheus 瞎了群里没声音」，这一条补的是「那谁来喊」。两个候选都被实测打了：
+      # 抓自己（up{job="prometheus"}）救不了自己——规则是它自己评估的，它一停没人跑；
+      # 心跳（YichenWatchdog）会被 AM 拿缓存重推——暂停 105 秒，心跳一条不少。只有心跳注解里
+      # 那个评估时刻会冻住。脚本会再 pause 一次 Prometheus，finally 兜底 unpause。
+      - name: 监控自己瞎了谁来喊（自抓自评是循环依赖 · 心跳得带会走的数字）
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-watchdog.py --yes 2>&1 | tee /tmp/logs/alert-watchdog.log
+
       # 127 那本账里有一段没算：Prometheus 自己算这 19 条规则要多久。规则写得贵
       # （大范围 count_over_time、对 __name__ 做聚合）会把整个 group 卡住，group 是串行的，
       # 于是"下一轮评估"被推迟，告警比账本上算的还晚。现在只有 5ms，但要有上限、会变红。

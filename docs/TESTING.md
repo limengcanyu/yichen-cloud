@@ -5794,3 +5794,55 @@ python3 scripts/verify-alert-blind.py --yes --flip
 
 两个坑写进脚本注释了：接收端冷启动会重放历史通知（要先等 15 秒、清空落盘再记基线）；
 `endsAt` 不能当判据（AM 对 active 的告警会把 endsAt 一直推在未来）。
+
+## 监控自己瞎了，谁来喊
+
+130 证明 Prometheus 停掉时群里静默。这一节验"那谁负责发现"，两个候选方案都被实测打回：
+`scripts/verify-alert-watchdog.py`（11 项，约 6 分钟，会 `docker pause` Prometheus）。
+
+### 方案一：让 Prometheus 抓自己（假解）
+
+`prometheus.yml` 加 `job_name: prometheus` → `localhost:9090`，规则
+`up{job="prometheus"} == 0`（`for: 2m`）。配置生效、运行态 `up` 等于 1，看着闭环了。
+
+但规则是 Prometheus 自己评估的。暂停 105 秒后：Prometheus API 超时不可达，
+AM 里 `YichenPrometheusSelfDown` **0 条**（D3 断言）。自抓自评是循环依赖。
+
+### 方案二：发心跳（会骗人，得加东西）
+
+`YichenWatchdog`（永远 firing）单独路由到宿主机 :9101、`repeat_interval: 1m`，
+外部"超过 N 分钟没心跳"就算链路断了。问题：AM 会拿缓存重推。
+
+| 项 | 实测 |
+| --- | --- |
+| A1 自抓的 job | `prometheus → localhost:9090` |
+| A2 两条规则 | 心跳 `timestamp(vector(1))`、注解带 `$value` |
+| B1 自抓通了 | `up{job="prometheus"} = 1` |
+| B2 AM 里有心跳 | 1 条 `active` |
+| C1 心跳到达 | 2 条，间隔 70.0 秒（repeat 60s + group_interval 10s） |
+| C2 心跳新鲜 | 落后 7.7 ~ 17.7 秒（上限 90） |
+| C3 群里不刷屏 | 本地接收端 0 条（catch-all 已用 `alertname!="YichenWatchdog"` 排除） |
+| D1 暂停期间心跳照来 | 105 秒内又 2 条——不存在断流 |
+| D2 只有时刻能揭穿 | 三条心跳的注解时刻全停在同一点，落后 133.9 秒 |
+| D3 自抓自评救不了自己 | API 超时、AM 里 0 条 |
+| E1 恢复后时刻重新走 | 100 秒内新鲜心跳，落后 7.7 秒 |
+
+关键：webhook 载荷里没有 `value` 字段，只有注解能带出评估时刻——所以规则写成
+`timestamp(vector(1))`，注解里 `{{ $value }}`。
+
+### 反证
+
+```bash
+# 只改一处：expr 退回 vector(1)，注解去掉 {{ $value }}
+cp deploy/prometheus/rules.yml /tmp/rules-before-flip.yml
+# …改完 kill -HUP…
+python3 scripts/verify-alert-watchdog.py --yes
+#   7 / 11：A2 / C2 / D2 / E1 红
+#   B1/B2/C1/C3/D1/D3 全绿——心跳照来、自抓照通、群里照静，假解"工作得很好，只是分不出生死"
+cp /tmp/rules-before-flip.yml deploy/prometheus/rules.yml && \
+  docker exec yichen-cloud-prometheus-1 kill -HUP 1
+```
+
+两个坑：新鲜度阈值不能按评估周期（15 秒）定——AM 重推的是上一次 flush 的内容，
+正常状态实测落后 52.7 秒，改 90 秒；`YichenWatchdog` 永远 firing，promtool 写不出
+"不触发"用例，`verify-alert-rule-test-coverage.py` 加了 `ALWAYS_FIRING` 白名单（只它一个）。
