@@ -55,6 +55,17 @@
 动到的文件：`scripts/alert-sink.py`（`--max-bytes`/`--keep`/`rotate()`/`append_record()`/`WRITE_LOCK`）、
 `scripts/verify-alert-sink-rotate.py`（新增）、`.github/workflows/build.yml`、`README.md`、`docs/TESTING.md`。
 
+### CI 验收（run 51199419606，提交 d9cce36）
+
+`verify` 8 步 65 秒、`integration-business` 44 步 17 分 17 秒、`integration-ops` **50 步 30 分 49 秒**，
+整轮 **32 分 21 秒**，全绿。
+
+新步骤「接收端落盘到点轮转」在第 40 位，**1 秒**——它自己起五个临时 sink（9330~9335），
+每个只写十几到几十条就收工，不碰 Alertmanager、不碰任何容器，所以放在 `integration-ops`
+最稳的一段里也不会被别的用例干扰。
+
+同一轮里已有的 5xx / 分组 / 适配器脚本全部照旧通过，说明默认 8MB 上限下行为与从前一致。
+
 ## 2026-12-22（第一百二十五轮）：规则写了，不等于测过
 
 `promtool test rules` 只跑"测试文件里写了什么"。它**不会**告诉你 `rules.yml` 里有一条规则
