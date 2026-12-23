@@ -5846,3 +5846,38 @@ cp /tmp/rules-before-flip.yml deploy/prometheus/rules.yml && \
 两个坑：新鲜度阈值不能按评估周期（15 秒）定——AM 重推的是上一次 flush 的内容，
 正常状态实测落后 52.7 秒，改 90 秒；`YichenWatchdog` 永远 firing，promtool 写不出
 "不触发"用例，`verify-alert-rule-test-coverage.py` 加了 `ALWAYS_FIRING` 白名单（只它一个）。
+
+## 心跳断了，谁去喊人
+
+131 把心跳发到 :9101，但那一头是 `alert-sink.py`——哑的落盘器，链路断了只会安静地少写几行。
+这一节验 `scripts/watchdog-guard.py`：一个坐在 :9101 上、真会喊人的外人
+（`scripts/verify-alert-deadman.py`，8 项，约 5 分钟，会 `docker pause` Prometheus）。
+
+它读心跳里的**评估时刻**（不是收到时间），超过 `--max-gap`（默认 90 秒）不往前走，
+就绕过 Alertmanager 直接把 `YichenAlertPipelineDead` 推给群适配器（:9100）。
+
+| 项 | 实测 |
+| --- | --- |
+| A1 守护进程起来了 | 判据=评估时刻，上限 90 秒 |
+| A2 心跳真的进了它 | 2 条，评估时刻 `1798018938.336` |
+| A3 正常时判为新鲜 | 落后 31.8 秒 |
+| B1 暂停后翻 alarm | 140 秒内，落后 91.9 秒（刚过上限） |
+| B2 推到群适配器 | guard 日志「已推群 firing」+ 适配器收到文案 |
+| B3 没走 AM | AM 里 `YichenAlertPipelineDead` 0 条 |
+| C1 恢复后翻回 ok | 110 秒内，补一条 resolved |
+| D1 两种判据的分水岭 | 同一份心跳：默认判 92.3 秒、`--naive` 判 1.3 秒 |
+
+### 内建反证
+
+D1 就是反证：同一份"陈旧心跳"（到达=现在、评估时刻=300 秒前）同时 POST 给
+:9101（默认）和 :9102（`--naive`）：
+
+```bash
+python3 scripts/verify-alert-deadman.py --yes
+#   默认：gap 92.3 → alarm → 推群
+#   --naive：gap 1.3 → ok → 什么都不做（这就是 130/131 那个坑搬进新组件）
+```
+
+两个实例吃同一份载荷，唯一的变量是判据。三个坑：naive 实例收不到真心跳（AM 只往 :9101 推），
+D1 得自己喂一份；刚起来没收到心跳时不能立刻喊（`--grace` 90 秒，状态 `starting` 而非 `ok`）；
+适配器 `--dry-run` 不真发，B2 只能靠日志断言——这条链路的产物本来就是一段话。

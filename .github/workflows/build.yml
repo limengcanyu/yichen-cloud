@@ -670,6 +670,17 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-watchdog.py --yes 2>&1 | tee /tmp/logs/alert-watchdog.log
 
+      # 131 把心跳发到了 :9101，可那一头是哑的落盘器——链路断了也没人喊。
+      # 这一步让 scripts/watchdog-guard.py 坐上去：读心跳里的评估时刻，超时就绕过
+      # Alertmanager 直接推群（B3 断言 AM 里查不到这条）。D1 是内建反证：
+      # 同一份陈旧心跳，--naive 只看「有没有收到」，会被 AM 念旧骗。
+      - name: 心跳断了谁去喊人（外人坐在 :9101 · 绕过 AM 直接推群）
+        timeout-minutes: 10
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-deadman.py --yes 2>&1 | tee /tmp/logs/alert-deadman.log
+
       # 127 那本账里有一段没算：Prometheus 自己算这 19 条规则要多久。规则写得贵
       # （大范围 count_over_time、对 __name__ 做聚合）会把整个 group 卡住，group 是串行的，
       # 于是"下一轮评估"被推迟，告警比账本上算的还晚。现在只有 5ms，但要有上限、会变红。
