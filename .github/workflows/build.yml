@@ -613,6 +613,42 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-label-coverage.py 2>&1 | tee /tmp/logs/alert-label-coverage.log
 
+
+      # 定时任务共用一条线程：Boot 默认 spring.task.scheduling.pool.size=1，
+      # 中继在 Kafka 不可达时每轮占满 20 秒，关单、对账全排在它后面。
+      # 脚本会停 Kafka、灌 1200 条积压、造 50 单过期，量关单是否还在 90 秒内跑完。
+      - name: 定时任务线程池隔离（中继卡住时关单仍然准点）
+        # 停 Kafka 10s + 灌数据 5s + 下单 5s + 采样最多 90s + 清理起 Kafka 30s，给到 6 分钟
+        timeout-minutes: 6
+        run: python3 scripts/verify-scheduler-isolation.py
+
+      # 退款自动查单自己坏掉是静默的：开关被关 / 开着没跑 / 跑出错，三种表现都是
+      # "悬单数不降"，YichenRefundUnsettled 分不清是哪一种。这一步验四条防它的规则真的在管。
+      # 脚本会重启 payment 和 prometheus（TSDB 没挂卷，重启即清空），把上一轮的
+      # increase 窗口清掉——否则「看到告警在 firing」可能只是上一轮留下的。所以它必须
+      # 站在所有依赖抓取历史的步骤之后。
+      - name: 退款查单的失效信号真的会响（开关被关 / 停摆 / 金额不一致）
+        # 重启 payment 40s + 重启 prometheus + 等抓取 30s + 造场景 20s + 等告警 90s，给到 6 分钟
+        timeout-minutes: 6
+        run: python3 scripts/verify-refund-query-alerts.py
+
+      # Redis 停掉时：查询必须降级查库（200），下单必须 fail-closed（503）。
+      # 放在最后，因为它是唯一会主动停基础设施的用例。
+      - name: Redis 挂掉降级（查询退化为查库 · 下单 503 不重复扣款）
+        # 最坏链路：等 Redis 真停 60s + B/C 各 45s + D 30s + E 45s + F 40s，给到 6 分钟
+        timeout-minutes: 6
+        run: python3 scripts/verify-redis-down.py
+
+      # 127 那本账里有一段没算：Prometheus 自己算这 19 条规则要多久。规则写得贵
+      # （大范围 count_over_time、对 __name__ 做聚合）会把整个 group 卡住，group 是串行的，
+      # 于是"下一轮评估"被推迟，告警比账本上算的还晚。现在只有 5ms，但要有上限、会变红。
+      - name: 规则评估耗时（Prometheus 自己算要多久 · 顺带查有没有改完没 reload）
+        timeout-minutes: 2
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-eval-cost.py 2>&1 | tee /tmp/logs/alert-eval-cost.log
+
       # 规则写了不等于测过：promtool 只跑"测试文件里有的"，它不会告诉你哪条规则压根没人管。
       # 新加一条规则、忘了加用例，CI 照样绿——而没被测过的规则，最容易写错 label 名或阈值方向。
       - name: 每条告警规则都有 promtool 用例（且用例真能跑）
@@ -650,31 +686,6 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-latency-budget.py --yes 2>&1 \
             | tee /tmp/logs/alert-latency-budget.log
-
-      # 定时任务共用一条线程：Boot 默认 spring.task.scheduling.pool.size=1，
-      # 中继在 Kafka 不可达时每轮占满 20 秒，关单、对账全排在它后面。
-      # 脚本会停 Kafka、灌 1200 条积压、造 50 单过期，量关单是否还在 90 秒内跑完。
-      - name: 定时任务线程池隔离（中继卡住时关单仍然准点）
-        # 停 Kafka 10s + 灌数据 5s + 下单 5s + 采样最多 90s + 清理起 Kafka 30s，给到 6 分钟
-        timeout-minutes: 6
-        run: python3 scripts/verify-scheduler-isolation.py
-
-      # 退款自动查单自己坏掉是静默的：开关被关 / 开着没跑 / 跑出错，三种表现都是
-      # "悬单数不降"，YichenRefundUnsettled 分不清是哪一种。这一步验四条防它的规则真的在管。
-      # 脚本会重启 payment 和 prometheus（TSDB 没挂卷，重启即清空），把上一轮的
-      # increase 窗口清掉——否则「看到告警在 firing」可能只是上一轮留下的。所以它必须
-      # 站在所有依赖抓取历史的步骤之后。
-      - name: 退款查单的失效信号真的会响（开关被关 / 停摆 / 金额不一致）
-        # 重启 payment 40s + 重启 prometheus + 等抓取 30s + 造场景 20s + 等告警 90s，给到 6 分钟
-        timeout-minutes: 6
-        run: python3 scripts/verify-refund-query-alerts.py
-
-      # Redis 停掉时：查询必须降级查库（200），下单必须 fail-closed（503）。
-      # 放在最后，因为它是唯一会主动停基础设施的用例。
-      - name: Redis 挂掉降级（查询退化为查库 · 下单 503 不重复扣款）
-        # 最坏链路：等 Redis 真停 60s + B/C 各 45s + D 30s + E 45s + F 40s，给到 6 分钟
-        timeout-minutes: 6
-        run: python3 scripts/verify-redis-down.py
 
       - name: 失败时导出容器日志
         if: failure()
