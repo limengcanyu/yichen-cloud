@@ -71,6 +71,19 @@ F2 落盘 3.0s 内没收到 resolved           ← 红（从没响过，就没�
 动到的文件：`scripts/verify-alert-latency-budget.py`（新增）、
 `.github/workflows/build.yml`（放在 `integration-ops` 最后一步）、`README.md`、`docs/TESTING.md`。
 
+### CI 验收（run 51212032387，提交 3fe6669）
+
+`verify` 8 步 51 秒、`integration-business` 44 步 17 分 56 秒、`integration-ops` **51 步 34 分 30 秒**，
+整轮 **34 分 32 秒**，全绿。
+
+新步骤「停服务到群里看到要多久」在第 42 位，**121 秒**——比本地那几次（103~110 秒）
+略长，因为 CI 里 `pause` 之后第一个 `up=0` 要多等一次抓取。它占了整轮时间的三分之一，
+但换来的是"每一段都有实测秒数"这件事；真出问题时，日志里那四行数字比任何推测都直接。
+
+放在 `integration-ops` 最后一步是有意的：它会 pause `user-service` 两分钟，
+虽然 `finally` 一定 unpause、`if: always()` 也在，但不该让别的用例在旁边
+看着一个"莫名其妙停了"的服务。
+
 ## 2026-12-23（第一百二十六轮）：接收端只涨不跌，先撑死的是它自己
 
 `scripts/alert-sink.py` 从第 21 轮开始就把每一条 webhook 追加进 `/tmp/yichen-alerts.jsonl`，
