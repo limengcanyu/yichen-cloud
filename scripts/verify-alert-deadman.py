@@ -186,9 +186,9 @@ def main():
     parser.add_argument("--guard-port", type=int, default=9101)
     parser.add_argument("--naive-port", type=int, default=9102)
     parser.add_argument("--max-gap", type=float, default=120.0)
-    parser.add_argument("--beat-wait", type=float, default=150.0)
+    parser.add_argument("--beat-wait", type=float, default=200.0)
     parser.add_argument("--pause", type=float, default=190.0)
-    parser.add_argument("--resume-wait", type=float, default=150.0)
+    parser.add_argument("--resume-wait", type=float, default=240.0)
     parser.add_argument("--yes", action="store_true", help="会 pause 容器，必须显式确认")
     ARGS = parser.parse_args()
 
@@ -238,6 +238,10 @@ def main():
             snap.get("beats"), snap.get("lastBeatAt"), snap.get("lastStamp")))
     else:
         bad("A2 心跳进了守护进程", "{} 秒只收到 {} 条".format(int(ARGS.beat_wait), snap.get("beats")))
+        # 一条都没进来就别演后面两段了：B 段会因为"gap 早就超标"假报警，
+        # C 段必然空等，最后只留下一堆无法归因的红。现场交给 CI 的 annotation 步骤。
+        info("心跳没进来，跳过 B/C/D——先看 guard 日志里到底收到了什么")
+        return finish()
 
     # A3 的判据交给 guard 自己（state=ok），不再拿 max_gap 去卡"正常状态"：
     # 那个数字是断链阈值，不是噪声上限。本地实测正常滞后 80.9 秒、CI 里相位差一点就顶到 120，

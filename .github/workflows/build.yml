@@ -685,6 +685,19 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-deadman.py --yes 2>&1 | tee /tmp/logs/alert-deadman.log
 
+      # job 日志匿名 403 拿不到（这仓库只有 SSH 推送，没有 API token）。判据红了就把脚本自己的
+      # 现场贴到 annotation 上——脚本每项结果都在日志尾部，加上 guard 自己的日志尾部，
+      # 才能分清是"unpause 后没恢复"、还是"AM 根本没再推"、还是"guard 崩了"。
+      - name: 死信判据红了就把现场贴到 annotation
+        if: failure()
+        run: |
+          for f in /tmp/logs/alert-deadman.log /tmp/yichen-deadman-guard.log \
+                   /tmp/yichen-deadman-naive.log; do
+            [ -f "$f" ] || continue
+            msg=$(tail -22 "$f" | tr '\n' '~' | cut -c1-3200)
+            echo "::error title=$(basename "$f")::${msg}"
+          done
+
       # 127 那本账里有一段没算：Prometheus 自己算这 19 条规则要多久。规则写得贵
       # （大范围 count_over_time、对 __name__ 做聚合）会把整个 group 卡住，group 是串行的，
       # 于是"下一轮评估"被推迟，告警比账本上算的还晚。现在只有 5ms，但要有上限、会变红。
