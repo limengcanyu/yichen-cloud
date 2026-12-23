@@ -121,6 +121,7 @@ yichen-cloud
 │   ├── verify-alert-sink-rotate.py # 接收端落盘到点轮转：8MB 滚一份、轮转不丢行、keep 说了算、并发不出半行（6 项，2 秒）
 │   ├── verify-alert-latency-budget.py # 停服务到群里看到要多久：scrape/for/group_wait 四段逐段量，另有 150 秒硬上限（6 项，约 2 分 20 秒，会 pause 再 unpause user-service）
 │   ├── verify-alert-eval-cost.py # 规则评估耗时：每组 ≤50ms、单条均 ≤15ms、合计 ≤100ms，顺带查「改完没 reload」（5 项，0.2 秒，只读）
+│   ├── verify-alert-storm.py # 一次故障风暴：三十条告警 → 三十条消息，或二十条挤一条（9 项，约 40 秒）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -369,6 +370,7 @@ python3 scripts/verify-alert-rule-test-coverage.py           # 每条告警规�
 python3 scripts/verify-alert-sink-rotate.py                   # 接收端落盘轮转：默认 8MB/留 1 份，轮转后行数不丢、keep 生效、并发无半行（6 项，2 秒，自己起 sink 不碰容器）
 python3 scripts/verify-alert-latency-budget.py                # 报警有多慢：停 user-service 逐段量 scrape/for/group_wait，端到端 ≤150 秒（6 项，约 2 分 20 秒，会 pause 再 unpause 该容器）
 python3 scripts/verify-alert-eval-cost.py                       # Prometheus 算规则要多久：6 组 19 条合计 5ms，占周期 0.03%；配置与运行态对不上会红（5 项，0.2 秒，只读）
+python3 scripts/verify-alert-storm.py                           # 往 AM 塞三十条：分组细=三十条消息，分组粗=一条只展开二十条（9 项，约 40 秒，用 9099/9100）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）
