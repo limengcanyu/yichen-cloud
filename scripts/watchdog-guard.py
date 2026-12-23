@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""心跳断了，谁去喊人——一个真的会喊的外人。
+
+130 证明了 Prometheus 停掉时群里静默；131 补了心跳（`YichenWatchdog` 每分钟推到
+宿主机 :9101）和“心跳里必须带一个会走的数字”。但 :9101 那头**没有任何东西在听**：
+心跳落进一个哑的落盘器，链路断了也没人喊——等于把死信接收端放在了死人手里。
+
+这个进程就是那个“外人”。它坐在 :9101 上冒充接收端，做的只有两件事：
+
+1. 记下最后一次心跳里那个**评估时刻**（131 的成果，不是“最后一次收到”的时间）。
+2. 这个时刻超过 `--max-gap` 秒没往前走，就**绕过 Alertmanager 和 Prometheus**，
+   直接把一条 `YichenAlertPipelineDead` 推到群适配器（:9100）。
+
+绕过是刻意的：这条通知的存在意义就是“告警链路断了”，再经 AM 转发等于让病人自己
+开诊断书。B3 断言：AM 里查不到这条告警。
+
+`--naive` 是反证用的退化模式：只看“最后一次收到心跳的时间”，不看内容里的时刻。
+它和默认模式吃同一份心跳、跑同一段暂停，区别只有判据——D1 把两种结果摆在一起。
+
+用法：
+    python3 scripts/watchdog-guard.py                       # 起在 :9101，默认判据
+    python3 scripts/watchdog-guard.py --port 9102 --naive    # 反证实例
+    curl -s 127.0.0.1:9101/status                            # 看它现在怎么想
+
+注意：它是常驻进程，不起后台线程做重活，判断循环 2 秒一拍。
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ARGS = None
+STATE = {
+    "state": "starting",
+    "lastBeatAt": None,      # 最后一次收到心跳的本地时刻
+    "lastStamp": None,       # 心跳里带的评估时刻（epoch 秒）
+    "gap": None,             # 判据用的“落后多少秒”
+    "beats": 0,
+    "sent": 0,               # 发出去的通知条数（firing + resolved）
+    "lastSendAt": None,
+    "note": "",
+}
+LOCK = threading.Lock()
+STARTED = time.time()
+
+STAMP_RE = re.compile(r"(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)")
+
+
+def say(text):
+    print("[guard] {}".format(text), flush=True)
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_stamp(alert):
+    """从心跳的注解里抓出评估时刻。抓不到返回 None——那说明上游退化了。"""
+    for value in (alert.get("annotations") or {}).values():
+        hit = STAMP_RE.search(str(value))
+        if hit:
+            try:
+                return float(hit.group(1))
+            except ValueError:
+                continue
+    return None
+
+
+def post_forward(status, description):
+    now = time.time()
+    start = datetime.fromtimestamp(now, tz=timezone.utc)
+    alert = {
+        "status": status,
+        "labels": {
+            "alertname": "YichenAlertPipelineDead",
+            "severity": "critical",
+            "application": "yichen-monitoring",
+            "instance": "watchdog-guard",
+            "bot": "true",
+        },
+        "annotations": {
+            "summary": "告警链路心跳断了——这条不经过 Alertmanager",
+            "description": description,
+        },
+        "startsAt": iso(start),
+        "endsAt": iso(start) if status == "resolved" else "0001-01-01T00:00:00Z",
+        "generatorURL": "watchdog-guard",
+    }
+    body = json.dumps({"version": "4", "status": status, "alerts": [alert]},
+                      ensure_ascii=False).encode()
+    req = urllib.request.Request(ARGS.forward, data=body, method="POST")
+    req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            code = resp.status
+    except (urllib.error.URLError, OSError) as exc:
+        say("推群失败：{}".format(exc))
+        return False
+    with LOCK:
+        STATE["sent"] += 1
+        STATE["lastSendAt"] = datetime.now().isoformat(timespec="seconds")
+    say("已推群 {}：{}（HTTP {}）".format(status, description[:60], code))
+    return True
+
+
+def judge():
+    """算一次“现在算不算断”，返回 (state, gap, 说明)。"""
+    now = time.time()
+    with LOCK:
+        last_beat = STATE["lastBeatAt"]
+        last_stamp = STATE["lastStamp"]
+        naive = ARGS.naive
+
+    if naive:
+        anchor = last_beat
+        what = "最后一次收到心跳"
+    else:
+        anchor = last_stamp
+        what = "心跳里的评估时刻"
+
+    if anchor is None:
+        # 从没收到过：给一个宽限期，别刚起来就喊
+        waited = now - STARTED
+        if waited > ARGS.grace:
+            return "alarm", waited, "启动 {:.0f} 秒还没收到任何心跳".format(waited)
+        return "starting", waited, "等第一条心跳（宽限 {:.0f} 秒）".format(ARGS.grace)
+
+    gap = now - anchor
+    if gap > ARGS.max_gap:
+        return "alarm", gap, "{}落后 {:.1f} 秒（上限 {:.0f}）".format(what, gap, ARGS.max_gap)
+    return "ok", gap, "{}落后 {:.1f} 秒".format(what, gap)
+
+
+def check_loop():
+    while True:
+        try:
+            state, gap, note = judge()
+            with LOCK:
+                previous = STATE["state"]
+                STATE["state"] = state
+                STATE["gap"] = round(gap, 1) if gap is not None else None
+                STATE["note"] = note
+            if state == "alarm" and previous != "alarm":
+                post_forward("firing", note)
+            elif state == "ok" and previous == "alarm":
+                post_forward("resolved", "心跳恢复：" + note)
+        except Exception as exc:  # noqa: BLE001
+            say("判断循环异常：{}: {}".format(type(exc).__name__, exc))
+        time.sleep(ARGS.interval)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):  # noqa: A003
+        return
+
+    def do_POST(self):
+        if not self.path.startswith("/alert"):
+            self.send_error(404, "only /alert")
+            return
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            say("收到非法 JSON：{}".format(exc))
+            self.send_error(400, "invalid json")
+            return
+        beats = 0
+        for alert in payload.get("alerts") or []:
+            if (alert.get("labels") or {}).get("alertname") != "YichenWatchdog":
+                continue
+            beats += 1
+            stamp = parse_stamp(alert)
+            with LOCK:
+                STATE["lastBeatAt"] = time.time()
+                STATE["beats"] += 1
+                if stamp is not None:
+                    STATE["lastStamp"] = stamp
+        if beats:
+            with LOCK:
+                say("收到心跳 {} 条（累计 {}，评估时刻 {}）".format(
+                    beats, STATE["beats"], STATE["lastStamp"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b'{"ok":true}')
+
+    def do_GET(self):
+        if not self.path.startswith("/status"):
+            self.send_error(404, "only /status")
+            return
+        with LOCK:
+            body = dict(STATE)
+            body.update({
+                "naive": ARGS.naive,
+                "maxGap": ARGS.max_gap,
+                "sinceStart": round(time.time() - STARTED, 1),
+            })
+        data = json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def main():
+    global ARGS
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=9101)
+    parser.add_argument("--max-gap", type=float, default=90.0,
+                        help="评估时刻落后超过这么多秒就判断链（心跳 70 秒一条）")
+    parser.add_argument("--grace", type=float, default=90.0,
+                        help="启动后等第一条心跳的宽限")
+    parser.add_argument("--interval", type=float, default=2.0)
+    parser.add_argument("--forward", default="http://127.0.0.1:9100/alert")
+    parser.add_argument("--naive", action="store_true",
+                        help="反证用：只看最后一次收到的时间，不看内容里的时刻")
+    ARGS = parser.parse_args()
+
+    if ARGS.naive:
+        say("退化模式：只看「有没有收到」，不看内容——AM 念旧时它会被骗")
+    threading.Thread(target=check_loop, daemon=True).start()
+
+    server = ThreadingHTTPServer(("127.0.0.1", ARGS.port), Handler)
+    say("监听 :{}，判据={}，上限 {:.0f} 秒，推 {} ".format(
+        ARGS.port, "收到时间" if ARGS.naive else "评估时刻", ARGS.max_gap, ARGS.forward))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        say("退出")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
