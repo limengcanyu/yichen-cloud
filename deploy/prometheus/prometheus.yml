@@ -29,3 +29,14 @@ scrape_configs:
           - payment-service:8205
         labels:
           env: local
+
+  # 自己抓自己：第一百三十一轮的 YichenPrometheusSelfDown 依赖这条 job。
+  # 它只能覆盖「进程活着、但自抓的 target 不通/被删了」；
+  # 「整个 Prometheus 没了」它救不了——规则是它自己评估的，它一停就没人跑这条规则。
+  # 那种情况只能靠外部心跳（YichenWatchdog + 死信接收端）。
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090
+        labels:
+          env: local

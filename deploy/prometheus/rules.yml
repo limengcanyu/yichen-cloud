@@ -272,3 +272,41 @@ groups:
         annotations:
           summary: "{{ $labels.application }} 有 {{ $value }} 笔取消订单一直没回补库存"
           description: "pending 连续 15 分钟不为 0：库存回补重试任务停了，或者库存服务一直拒绝。stuck 规则看不到这种情况——重试不出手，attempts 也不会涨。人工入口：GET /internal/orders/stock-release/stuck?maxAttempts=5、POST /internal/orders/stock-release/retry"
+
+  # 第一百三十一轮：监控自己瞎了，靠谁来喊？
+  # 上一轮证明了 Prometheus 一停，群里只剩静默。这一组补两件"元监控"：
+  # 一条永远 firing 的心跳，一条盯着 Prometheus 自己的规则。
+  - name: yichen-meta-monitoring
+    rules:
+      # Watchdog 不表达任何故障：它永远 firing，专门路由到一个独立的死信接收端
+      # （alertmanager.yml 里的 watchdog → 宿主机 :9101），repeat_interval 压到 1 分钟。
+      # 它的价值全在"没收到"上：谁负责看这条心跳，超过 N 分钟没心跳就说明告警链路断了——
+      # Prometheus 挂了、AM 挂了、网络断了、reload 把路由改哑了，都能被这一条兜住。
+      # 群里不能收到它，所以带 bot="false"，并且 catch-all 路由显式排除了它。
+      # expr 不用 vector(1) 而用 timestamp(vector(1))：前者永远给 1，AM 拿缓存重推时
+      # 载荷跟真推的一模一样，外部根本分不出"上游还在评估"和"AM 在念旧"。
+      # 改成评估时刻后，`{{ $value }}` 会写进注解——这个数字不往前走，就说明上游已经不新鲜了。
+      # 实测（第一百三十一轮 D1/D2）：pause Prometheus 后心跳照来 68 秒一条，
+      # 只有注解里这个时刻冻住不动。
+      - alert: YichenWatchdog
+        expr: timestamp(vector(1))
+        labels:
+          severity: none
+          bot: "false"
+        annotations:
+          summary: "告警链路心跳"
+          description: "评估时刻 {{ $value }}——这个数字不往前走，就是上游不新鲜了。"
+
+      # 抓不到自己就报警——但它救不了「Prometheus 整个挂了」：
+      # 规则由 Prometheus 自己评估，它一停这条规则就没人跑，
+      # 所以暂停期间 AM 里根本不会出现它（verify-alert-watchdog.py 的 D2 就是证明这一点）。
+      # 它的真正用途是另一种情形：进程活着，但自抓的 target 不通、或 scrape 配置被删。
+      - alert: YichenPrometheusSelfDown
+        expr: up{job="prometheus"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          application: yichen-monitoring
+        annotations:
+          summary: "Prometheus 抓不到自己"
+          description: "up{job=\"prometheus\"} 连续 2 分钟为 0：进程还在评估规则，但自抓 target 不通或配置被删。"

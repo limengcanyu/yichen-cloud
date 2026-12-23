@@ -556,3 +556,43 @@ tests:
       - eval_time: 24m
         alertname: YichenOrderSlow
         exp_alerts: []
+
+  # ---------- 28. 心跳：永远是 firing，注解里带评估时刻 ----------
+  # 这条规则验的不是"会不会报"，而是"报出来的东西里那个会走的数字对不对"。
+  # promtool 的测试时间线从 0 开始，所以 eval_time: 1m 时 timestamp() 就是 60。
+  - interval: 30s
+    input_series: []
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YichenWatchdog
+        exp_alerts:
+          - exp_labels:
+              severity: none
+              bot: "false"
+            exp_annotations:
+              summary: "告警链路心跳"
+              description: "评估时刻 60——这个数字不往前走，就是上游不新鲜了。"
+
+  # ---------- 29. 抓不到自己 ----------
+  # 自抓的 target 挂了：for 2m 之后报，标签里带 application 方便定位是谁的监控。
+  - interval: 30s
+    input_series:
+      - series: 'up{job="prometheus",instance="localhost:9090",env="local"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: YichenPrometheusSelfDown
+        # 变 0 才 1 分钟，没满 for: 2m
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: YichenPrometheusSelfDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              application: yichen-monitoring
+              job: prometheus
+              instance: localhost:9090
+              env: local
+            exp_annotations:
+              summary: "Prometheus 抓不到自己"
+              description: "up{job=\"prometheus\"} 连续 2 分钟为 0：进程还在评估规则，但自抓 target 不通或配置被删。"
