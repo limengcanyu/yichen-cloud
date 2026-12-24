@@ -676,27 +676,33 @@ jobs:
 
       # 131 把心跳发到了 :9101，可那一头是哑的落盘器——链路断了也没人喊。
       # 这一步让 scripts/watchdog-guard.py 坐上去：读心跳里的评估时刻，超时就绕过
-      # Alertmanager 直接推群（B3 断言 AM 里查不到这条）。D1 是内建反证：
-      # 同一份陈旧心跳，--naive 只看「有没有收到」，会被 AM 念旧骗。
+      # Alertmanager 直接推群（B3 断言 AM 里查不到这条）。A0 专门从宿主非 loopback
+      # 地址灌心跳：132 头三次推全红就红在这——守护进程绑了 127.0.0.1，本地 Docker
+      # Desktop 把 host.docker.internal 转发到 loopback 所以绿，runner 上 AM 从
+      # docker0 网关连宿主 loopback 直接拒，于是流水线里 0 条心跳、本地 9/9。
       - name: 心跳断了谁去喊人（外人坐在 :9101 · 绕过 AM 直接推群）
-        timeout-minutes: 12
+        timeout-minutes: 10
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-deadman.py --yes 2>&1 | tee /tmp/logs/alert-deadman.log
 
       # job 日志匿名 403 拿不到（这仓库只有 SSH 推送，没有 API token）。判据红了就把脚本自己的
-      # 现场贴到 annotation 上——脚本每项结果都在日志尾部，加上 guard 自己的日志尾部，
-      # 才能分清是"unpause 后没恢复"、还是"AM 根本没再推"、还是"guard 崩了"。
+      # 现场贴到 annotation 上——脚本每项结果都在日志尾部，加上 guard 与 AM 的现场，
+      # 才能分清是"容器方向进不来"、"AM 根本没推"、还是"恢复后没翻回来"。
+      # 132 靠这一步才拿到的真相：前三轮只能靠耗时反推，反推错了两次。
       - name: 死信判据红了就把现场贴到 annotation
         if: failure()
         run: |
           for f in /tmp/logs/alert-deadman.log /tmp/yichen-deadman-guard.log \
                    /tmp/yichen-deadman-naive.log; do
             [ -f "$f" ] || continue
-            msg=$(tail -22 "$f" | tr '\n' '~' | cut -c1-3200)
+            msg=$(tail -22 "$f" | tr '\n' '~' | cut -c1-2800)
             echo "::error title=$(basename "$f")::${msg}"
           done
+          msg=$(docker logs --since 15m yichen-cloud-alertmanager-1 2>&1 \
+                 | grep -iE 'watchdog|notify|error' | tail -12 | tr '\n' '~' | cut -c1-2800)
+          echo "::error title=alertmanager.log::${msg:-（AM 日志里没有 watchdog/notify 相关行）}"
 
       # 127 那本账里有一段没算：Prometheus 自己算这 19 条规则要多久。规则写得贵
       # （大范围 count_over_time、对 __name__ 做聚合）会把整个 group 卡住，group 是串行的，

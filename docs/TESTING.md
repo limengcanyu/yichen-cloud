@@ -5851,21 +5851,23 @@ cp /tmp/rules-before-flip.yml deploy/prometheus/rules.yml && \
 
 131 把心跳发到 :9101，但那一头是 `alert-sink.py`——哑的落盘器，链路断了只会安静地少写几行。
 这一节验 `scripts/watchdog-guard.py`：一个坐在 :9101 上、真会喊人的外人
-（`scripts/verify-alert-deadman.py`，8 项，约 5 分钟，会 `docker pause` Prometheus **190 秒**）。
+（`scripts/verify-alert-deadman.py`，9 项，约 4 分钟，会 `docker pause` Prometheus **190 秒**）。
 
 它读心跳里的**评估时刻**（不是收到时间），超过 `--max-gap`（默认 120 秒）不往前走，
 就绕过 Alertmanager 直接把 `YichenAlertPipelineDead` 推给群适配器（:9100）。
+启动后 `--grace`（默认 240 秒）内收不到任何心跳时状态是 `starting`，不是 `ok`。
 
 | 项 | 实测 |
 | --- | --- |
-| A1 守护进程起来了 | 判据=评估时刻，上限 120 秒，状态 `starting` |
-| A2 心跳真的进了它 | 2 条，评估时刻 `1798025493.336` |
-| A3 正常时判为新鲜 | 落后 81.2 秒（上限 120） |
-| B1 暂停后翻 alarm | 230 秒内，落后 120.3 秒（刚过上限） |
+| A1 守护进程起来了 | 判据=评估时刻，上限 120 秒、宽限 240 秒、绑 `0.0.0.0`，状态 `starting` |
+| A0 容器方向进得来 | 从 `192.168.0.104:9101` 灌「5 秒前」，收下、判 ok |
+| A2 容器里够得着 | `alertmanager` 容器内 `wget host.docker.internal:9101/status` 200 |
+| A3 AM 真的推来了 | 60 秒内 beats `2 → 3`，评估时刻 `1798072263.336`，gap 37.8 秒 |
+| B1 暂停后翻 alarm | 230 秒内，落后 121.9 秒（刚过上限） |
 | B2 推到群适配器 | guard 日志「已推群 firing」+ 适配器收到文案 |
 | B3 没走 AM | AM 里 `YichenAlertPipelineDead` 0 条 |
-| C1 恢复后翻回 ok | 75 秒内，补一条 resolved |
-| D1 两种判据的分水岭 | 同一份心跳：默认判 623.7 秒、`--naive` 判 1.4 秒 |
+| C1 恢复后翻回 ok | 12.0 秒（unpause 后 AM 自己推回来），补一条 resolved |
+| D1 两种判据的分水岭 | 同一份心跳：默认判 301.5 秒、`--naive` 判 1.4 秒 |
 
 ### 内建反证
 
@@ -5874,13 +5876,36 @@ D1 就是反证：同一份"陈旧心跳"（到达=现在、评估时刻=300 秒
 
 ```bash
 python3 scripts/verify-alert-deadman.py --yes
-#   默认：gap 623.7 → alarm → 推群
+#   默认：gap 301.5 → alarm → 推群
 #   --naive：gap 1.4 → ok → 什么都不做（这就是 130/131 那个坑搬进新组件）
 ```
 
-两个实例吃同一份载荷，唯一的变量是判据。三个坑：naive 实例收不到真心跳（AM 只往 :9101 推），
-D1 得自己喂一份；刚起来没收到心跳时不能立刻喊（`--grace` 90 秒，状态 `starting` 而非 `ok`）；
-适配器 `--dry-run` 不真发，B2 只能靠日志断言——这条链路的产物本来就是一段话。
+两个实例吃同一份载荷，唯一的变量是判据。两个坑：naive 实例收不到真心跳（AM 只往 :9101 推），
+D1 得自己喂一份；适配器 `--dry-run` 不真发，B2 只能靠日志断言——这条链路的产物本来就是一段话。
+
+### 判据得站在对方会来的那一侧
+
+守护进程收的是 **Alertmanager 从容器里**推来的心跳，compose 给 AM 配的是
+`host.docker.internal:host-gateway`。同一行配置两个平台两个意思：
+
+| 绑定 | Mac（Docker Desktop 转发到 loopback） | Linux runner（host-gateway = docker0 网关） |
+| --- | --- | --- |
+| `127.0.0.1` | 通 | **直接被拒** |
+| `0.0.0.0` | 通 | 通 |
+
+132 头三次推 CI 全红就红在这：`watchdog-guard.py` 绑了 `127.0.0.1`，本地 9/9、
+流水线里 9101 / 9102 都是 **0 条心跳**。同类的 `alert-sink.py` / `alert-forward.py`
+一直绑 `0.0.0.0`，所以 131 在 CI 里是绿的。本地反向证明：
+
+```bash
+LAN=$(ipconfig getifaddr en0)
+python3 scripts/watchdog-guard.py --port 9101 --bind 127.0.0.1 &
+curl -s -o /dev/null -w '%{http_code}\n' "http://$LAN:9101/status"   # 000（连不上）
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9101/status # 200
+```
+
+所以 A0 从**非 loopback 地址**灌心跳、A2 从**真的 AM 容器里**探一次：
+只从 `127.0.0.1` 测的判据，测的是"我能不能连上自己"，不是"对方能不能连上我"。
 
 ### 阈值怎么定的：先量噪声，再定线
 
@@ -5898,17 +5923,9 @@ D1 得自己喂一份；刚起来没收到心跳时不能立刻喊（`--grace` 9
 复跑要 9100/9101/9102 空闲（脚本自己 `free_port`）、`--yes` 必带，
 跑完核对 `docker inspect -f '{{.State.Paused}}' yichen-cloud-prometheus-1` 应为 `false`。
 
-## 内建反证
+### 手造心跳的时刻要写全
 
-D1 就是反证：同一份"陈旧心跳"（到达=现在、评估时刻=300 秒前）同时 POST 给
-:9101（默认）和 :9102（`--naive`）：
-
-```bash
-python3 scripts/verify-alert-deadman.py --yes
-#   默认：gap 92.3 → alarm → 推群
-#   --naive：gap 1.3 → ok → 什么都不做（这就是 130/131 那个坑搬进新组件）
-```
-
-两个实例吃同一份载荷，唯一的变量是判据。三个坑：naive 实例收不到真心跳（AM 只往 :9101 推），
-D1 得自己喂一份；刚起来没收到心跳时不能立刻喊（`--grace` 90 秒，状态 `starting` 而非 `ok`）；
-适配器 `--dry-run` 不真发，B2 只能靠日志断言——这条链路的产物本来就是一段话。
+`"{:e}".format(stamp)` 只有 6 位小数位：`1798072228` 会变成 `1.798072e+09`，
+解析回来差 228 秒——刚灌进去的"5 秒前"被判成落后 244.7 秒。用 `{:.12e}`。
+这个精度坑原本藏在 D1 里没暴露（D1 只要求"落后 > 120 秒"，丢 200 秒也照样过），
+是 A0 要求"刚灌的得判 ok"才把它逼出来的。
