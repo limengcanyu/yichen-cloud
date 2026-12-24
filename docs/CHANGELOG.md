@@ -1,5 +1,75 @@
 # 变更记录
 
+## 2026-12-24（第一百三十六轮）：链路上还有哪一跳没人看
+
+135 之后每一环都补过了。可"这条链上一共几个进程、每个都有谁在看"从来没被**逐个数过**。
+这一轮先数，再补，再证。
+
+### 数出来的洞
+
+`prometheus.yml` 里 5 个 job，逐个对 up 规则：服务、Prometheus 自抓、guard、升级进程
+都有，**`alert-forward` 没有**。它看着有——134 的 `YichenAlertChannelDead` 好像是看住它了。
+
+其实那条规则看的是**渠道**，不是进程。判据 `now_seconds - last_success_seconds > 900`
+成立的前提是进程还活着：两个数字里至少一个在动。适配器整个死掉时，Prometheus 抓不到
+`/metrics`，两条时间序列**一起冻在死前那一刻**，差值恒等于死那一瞬（通常是 0）；5 分钟
+后序列过期，规则连样本都没有。promtool 已经证过：喂 `now=1000x10`、`last=1000x10`，
+`YichenAlertChannelDead` 的 `exp_alerts` 是空的。
+
+**一个人的两个死法，是两套判据**：
+
+| 坏法 | 进程 | 该看什么 | 之前 |
+| --- | --- | --- | --- |
+| 渠道哑了（机器人被踢 / token 过期 / 群解散） | 活着 | 两个时钟的差 | `YichenAlertChannelDead` ✅ |
+| 进程没了（崩溃 / 被 kill / OOM / 部署失败） | 死了 | `up{job="alert-forward"} == 0` | **没有** ❌ |
+
+### 补的规则刻意不带 bot
+
+适配器死了，`alertmanager.yml` 里指向它的两个 receiver 一起死：`group-bot` →
+`:9100/alert`、`group-bot-secondary` → `:9100/alert?channel=dingtalk`，**同一个主机端口**。
+134 那条"换渠道喊"在这个场景里不再是换渠道，还是打同一台关机的机器——和 132 拒绝
+"让 AM 报告 AM 挂了"是同一个错误。
+
+所以 `YichenAlertForwardDown` 不带 `bot`，落到父 route 的 catch-all → `local-sink`
+（`:9099`，`alert-sink.py`，独立进程）落盘。这是这条链上唯一一个不经过适配器也能留下
+痕迹的出口。
+
+### 六项与实测
+
+`scripts/verify-chain-coverage.py`（6 项，本机 49 秒 / 首次 1 分 55 秒）：
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| A1 | `prometheus.yml` 解析出 5 个 job | `yichen-services`…`alert-escalate` |
+| A2 | 5 条 up 规则覆盖 5 个 job | 逐条打印 alert→job |
+| B1 | `alert-forward` 有 up 规则且**不带 bot** | 走 catch-all → local-sink |
+| B2 | 覆盖 ∪ 白名单 == 全部 job，理由不许写空话 | 5 = 5 + 0，另有 2 个没被抓的进程写明理由 |
+| C1 | 规则引用的 job 都真实存在 | 5 条，无指向空气 |
+| D1 | **行为**：真起适配器 → `up=1` → kill → `up=0` → 1 分钟后 sink 落盘收到 | 收到 `YichenAlertForwardDown` |
+
+静态三条反证都真跑红：删规则（2/5）、带 `bot="true"`（4/5）、job 名拼错（2/5）。
+D1 也真红过一次——因为它踩到了下面第一个坑。
+
+### 两个坑
+
+1. **改完 `rules.yml` 忘了让 Prometheus 重载**。D1 第一次红，日志一句 `up=0`、一句
+   "没收到"，看着像规则写错，实际 Prometheus 里还挂着 24 条旧规则（本机没开
+   `--web.enable-lifecycle`，要 `docker exec … kill -HUP 1`）。脚本因此加了预检：
+   先查 `/api/v1/rules` 有没有这条规则，没有就几秒红并提示 HUP，不再干等 240 秒。
+2. **Prometheus 刚重启时 `up` 是 `unknown` 不是 0**，规则没样本不响——15 秒空窗，认下。
+
+### 认下的边界
+
+- `alert-sink.py` 自己死了没人知道（它是最后的落盘口，再往上加就是"观察者的观察者的
+  观察者"）。`chain-coverage.yml` 的 `unscraped` 把它和 AM 列出来，写明理由，而不是装不存在。
+- `up` 只说明"抓得到"，不说明"在干正事"——适配器活着但每轮 502 是 134 的账。
+
+### CI
+
+`integration-ops` 在「消息到了群里但没人管」之后新增第 49 步
+「链路上每一跳都要有人看（up 覆盖审计 · 真 kill 一次）」（`timeout-minutes: 8`），
+`timeout-minutes: 75 → 80`，诊断步骤日志清单加 sink 与适配器的两个日志。
+
 ## 2026-12-24（第一百三十五轮）：消息到了群里，但没人管
 
 134 把最后一跳也接上了：渠道哑了会从另一条渠道喊。可"喊到了"和"有人管"之间，

@@ -6107,3 +6107,48 @@ python3 scripts/verify-alert-escalation.py
 复跑：需要 Prometheus 已加载 `job_name: alert-escalate`（本机没开
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
+
+## 链路上还有哪一跳没人看
+
+`scripts/verify-chain-coverage.py`（6 项，本机 49 秒；首次跑 1 分 55 秒）。
+前三项对静态账（读 `prometheus.yml` / `rules.yml` / `chain-coverage.yml`），
+后一项真 kill 一次进程。它自己拉起 `alert-sink.py`（`:9099`）与 `alert-forward.py`
+（`:9100`），跑完自己清掉，不动别人的容器。
+
+### 判据
+
+| 项 | 断言 | 说明 |
+| --- | --- | --- |
+| A1 | `prometheus.yml` 有 5 个 job | 加/删 job 要同步改断言，不许"少一个也无所谓" |
+| A2 | 5 条 `up{job="X"} == 0` 覆盖 5 个 job | 逐条打印 alert→job |
+| B1 | `alert-forward` 有 up 规则且**不带 `bot`** | 带着就打到已经死掉的 `:9100` |
+| B2 | 覆盖 ∪ `exempt` == 全部 job，且理由 ≥20 字 | 白名单不许写空话 |
+| C1 | 规则里的 job 都在 `prometheus.yml` 里 | 改名即红 |
+| D1 | 真起适配器 → `up=1` → kill → `up=0` → sink 收到 `YichenAlertForwardDown` | 唯一"它真的会喊"的证据 |
+
+`chain-coverage.yml` 里另有一份 `unscraped`：`alert-sink.py` 与 `alertmanager` 两个
+**没有被 Prometheus 抓**的进程，写明为什么这一轮不设规则。它不参与 A/B 断言，
+意思是"让人看得见还有谁没有观察者"，不是"已经覆盖了"。
+
+### 反向证明
+
+```bash
+# 静态三条，几秒出结果（只对账，不起进程）
+python3 scripts/verify-chain-coverage.py --static-only
+
+# 一：把 YichenAlertForwardDown 从 rules.yml 删掉 → A2 覆盖 4 个、B1 红、B2 红（2/5）
+# 二：给它加 bot: "true" → B1 红（4/5）
+# 三：把 job="alert-forward" 拼成 "alert-foward" → C1 红、B2 红（2/5）
+```
+
+行为那条（D1）的红靠真 kill，改文件造不出来。
+
+### 两个坑
+
+- **改完 `rules.yml` 不重载 Prometheus，D1 会干等 240 秒才红**。本机没开
+  `--web.enable-lifecycle`，要 `docker exec yichen-cloud-prometheus-1 kill -HUP 1`。
+  脚本已加预检：`/api/v1/rules` 里没有这条规则时几秒内红并直接提示 HUP。
+- **刚重启的 Prometheus 里 `up` 是 `unknown` 不是 `0`**，那 15 秒规则没有样本。
+
+复跑：需要 9090/9093 可达、9099 与 9100 空闲（脚本会先 `kill -9` 占着这两个端口的
+监听进程——本机跑之前确认那不是你的东西）。

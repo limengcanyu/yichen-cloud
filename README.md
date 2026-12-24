@@ -129,6 +129,7 @@ yichen-cloud
 │   ├── verify-alert-guard-liveness.py # guard 自己挂了谁去喊人：Prometheus 抓它的 /metrics，kill 掉 up=0 → 规则进群（9 项，约 5 分钟，会真 kill 一次）
 │   ├── verify-alert-channel-dead.py # 投递成功≠被看见：按渠道记 last_success，哑了就让另一条渠道喊（10 项，约 90 秒，自起假机器人）
 │   ├── verify-alert-escalation.py # 消息到了群里但没人管：按时间升级、只升一次、恢复后清账；两条反证（2 分钟的不升、心跳不升）（9 项，约 90 秒，自起三件）
+│   ├── verify-chain-coverage.py # 链路上每一跳都要有人看：5 个 job 逐个对 up 规则，缺口必须登记；再真 kill 一次适配器看它会不会喊（6 项，约 50 秒，自起 sink+适配器）
 │   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群；A0 从非 loopback 地址灌心跳、A2 从 AM 容器里探（9 项，约 4 分钟，pause Prometheus 190s）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
@@ -385,6 +386,7 @@ python3 scripts/verify-alert-deadman.py --yes                   # 心跳断了�
 python3 scripts/verify-alert-guard-liveness.py --yes           # guard 自己挂了谁喊人：Prometheus 抓 /metrics，kill 后 up=0 进群（9 项，用 9100/9101）
 python3 scripts/verify-alert-channel-dead.py                   # 投递成功≠被看见：断掉一个渠道只它记账，另一条渠道把通知喊出来（10 项，用 9100/9112）
 python3 scripts/verify-alert-escalation.py                     # 消息到了群里但没人管：11 分钟前的升级、2 分钟的不升、心跳不升、恢复后能再升（9 项，用 9100/9103/9113）
+python3 scripts/verify-chain-coverage.py --static-only         # 链路存活覆盖静态账：5 个 job 是否有 up 规则、缺口是否登记（不真起进程，几秒）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）
