@@ -16,7 +16,7 @@ catch-all → `local-sink`（`:9099`，独立的 alert-sink 进程）。
 
 六项：
   A1 `prometheus.yml` 解析出 5 个 job（一个不少）
-  A2 所有 `up{job="X"} == 0` 覆盖到 4 个 job
+  A2 所有 `up{job="X"} == 0` 覆盖到 5 个 job
   B1 `alert-forward` 被 up 规则覆盖，且那条规则**不带 bot**
   B2 覆盖集合 ∪ exempt == 全部 job（不多不少，白名单不许写空话）
   C1 规则里引用的 job 都真实存在（改名即红）
@@ -31,6 +31,7 @@ catch-all → `local-sink`（`:9099`，独立的 alert-sink 进程）。
 """
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -104,8 +105,12 @@ def wait_for(fn, seconds, step=2.0):
 def free_port(port):
     """只清自己会用到的端口。占着它的是上一轮验证脚本留下的进程时，
     `docker compose up` 之后的重跑会因为残留而假红——所以这里先收掉。"""
-    out = subprocess.run(["lsof", "-nP", "-iTCP:{}".format(port), "-sTCP:LISTEN", "-t"],
-                         capture_output=True, text=True)
+    try:
+        out = subprocess.run(["lsof", "-nP", "-iTCP:{}".format(port), "-sTCP:LISTEN", "-t"],
+                             capture_output=True, text=True)
+    except FileNotFoundError:
+        info("没有 lsof，跳过 :{} 的端口清理（CI 镜像一般有）".format(port))
+        return
     for pid in out.stdout.split():
         subprocess.run(["kill", "-9", pid], capture_output=True)
 
@@ -135,9 +140,32 @@ def loaded_rules(prom):
     return {rule.get("name") for group in groups for rule in group.get("rules") or []}
 
 
+def am_has(am, alertname):
+    """AM 里有没有这条告警（只看 active 那批）。读不到返回 None——
+
+    不能把"读不到"当成"没有"：那样 D1 的基线检查会在 AM 挂掉时假绿。
+    """
+    code, body = http("GET", "{}/api/v2/alerts?filter=alertname%3D{}".format(am, alertname))
+    if code != 200:
+        return None
+    try:
+        items = json.loads(body)
+    except ValueError:
+        return None
+    return any((item.get("labels") or {}).get("alertname") == alertname for item in items)
+
+
+def parse_epoch(text):
+    """RFC3339 → epoch 秒。解析不了返回 0（于是它永远"不晚于 kill 时刻"）。"""
+    try:
+        return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except (ValueError, AttributeError, TypeError):
+        return 0.0
+
+
 def sink_alerts():
-    """sink 落盘里出现过的告警名（按条统计，不按页）。"""
-    names = []
+    """sink 落盘里的告警条目：名字 + startsAt（判断是不是这次 kill 引发的那一条）。"""
+    found = []
     try:
         with open(SINK_OUT, encoding="utf-8", errors="replace") as fp:
             for line in fp:
@@ -149,51 +177,136 @@ def sink_alerts():
                 except ValueError:
                     continue
                 for alert in (record.get("payload") or {}).get("alerts") or []:
-                    names.append((alert.get("labels") or {}).get("alertname"))
+                    labels = alert.get("labels") or {}
+                    found.append({"alertname": labels.get("alertname"),
+                                  "startsAt": alert.get("startsAt") or ""})
+
     except FileNotFoundError:
         pass
-    return names
-
-
-def load_yaml(path):
-    import yaml
-
-    with open(path, encoding="utf-8") as fp:
-        return yaml.safe_load(fp) or {}
-
-
-def parse_jobs():
-    doc = load_yaml(PROM_YML)
-    return [cfg.get("job_name") for cfg in doc.get("scrape_configs") or []]
-
-
-def parse_up_rules():
-    """所有 `up{job="X"} == 0` 形式的规则：alert 名、job、bot 标签值。"""
-    doc = load_yaml(RULES_YML)
-    found = []
-    pattern = re.compile(r'up\{\s*job\s*=\s*"([^"]+)"\s*\}\s*==\s*0')
-    for group in doc.get("groups") or []:
-        for rule in group.get("rules") or []:
-            expr = rule.get("expr") or ""
-            match = pattern.search(expr)
-            if not match:
-                continue
-            labels = rule.get("labels") or {}
-            found.append({"alert": rule.get("alert"), "job": match.group(1),
-                          "bot": labels.get("bot"), "group": group.get("name")})
     return found
 
 
+def read_text(path):
+    with open(path, encoding="utf-8") as fp:
+        return fp.read()
+
+
+# 三个解析器都不依赖 PyYAML。136 第一次推送就是栽在这里：本机沙箱解释器带 yaml，
+# CI 的 python3 没有，脚本 3.5 秒崩在 `import yaml`，退出码又被 `| tee` 吞掉，
+# 于是步骤 4 秒绿——"验证跑过了"其实是没跑。装了 yaml 才跑得通的验证等于没跑。
+def parse_jobs():
+    """`prometheus.yml` 里所有 job_name，按出现顺序。"""
+    jobs = []
+    for line in read_text(PROM_YML).splitlines():
+        match = re.match(r'\s*-?\s*job_name:\s*"?([^"\s#]+)"?\s*$', line)
+        if match:
+            jobs.append(match.group(1))
+    return jobs
+
+
+def parse_up_rules():
+    """所有 `up{job="X"} == 0` 形式的规则：alert 名、job、bot 标签值。
+
+    按缩进走：`  - name:` 是组、`      - alert:` 是规则、`        expr:` 是表达式、
+    `          bot:` 落在 labels 段里。rules.yml 只有这一种写法，够用；哪天写歪了
+    就解析不出来，A2 会因为"少覆盖一个 job"红，而不是悄悄绿。
+    """
+    pattern = re.compile(r'up\{\s*job\s*=\s*"([^"]+)"\s*\}\s*==\s*0')
+    found = []
+    group = None
+    cur = None
+    labels_indent = None
+    expr_indent = None
+    for raw in read_text(RULES_YML).splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        line = raw.strip()
+        if indent == 2 and line.startswith("- name:"):
+            group = line.split(":", 1)[1].strip().strip('"')
+            continue
+        if indent == 6 and line.startswith("- alert:"):
+            if cur:
+                found.append(cur)
+            cur = {"alert": line.split(":", 1)[1].strip().strip('"'), "expr": "",
+                   "bot": None, "group": group}
+            labels_indent = None
+            expr_indent = None
+            continue
+        if cur is None:
+            continue
+        if line.startswith("expr:") and expr_indent is None:
+            value = line.split(":", 1)[1].strip()
+            # `expr: |` 是块标量（YichenServiceDown 就是这么写的：label_replace 套两层）。
+            # 当成空表达式处理就会漏掉这条规则，A2 直接少算一个 job。
+            if value in ("|", ">", "|-", ">-", ""):
+                expr_indent = indent
+                cur["expr"] = ""
+            else:
+                cur["expr"] = value
+            continue
+        if expr_indent is not None:
+            if indent > expr_indent:
+                cur["expr"] = (cur["expr"] + " " + line).strip()
+                continue
+            expr_indent = None
+        if line == "labels:":
+            labels_indent = indent
+            continue
+        if labels_indent is not None:
+            if indent > labels_indent and line.startswith("bot:"):
+                cur["bot"] = line.split(":", 1)[1].strip().strip('"')
+            elif indent <= labels_indent:
+                labels_indent = None
+    if cur:
+        found.append(cur)
+    rules = []
+    for rule in found:
+        match = pattern.search(rule["expr"])
+        if match:
+            rules.append({"alert": rule["alert"], "job": match.group(1),
+                          "bot": rule["bot"], "group": rule["group"]})
+    return rules
+
+
 def parse_coverage():
-    doc = load_yaml(COVERAGE_YML)
-    exempt = doc.get("exempt") or []
-    unscraped = doc.get("unscraped") or []
+    """白名单与"没被抓的进程"。理由写空话，B2 会红。"""
     reasons = {}
-    for item in exempt:
-        if isinstance(item, dict):
-            reasons[item.get("job")] = (item.get("reason") or "").strip()
-        else:
-            reasons[item] = ""
+    unscraped = []
+    section = None
+    job = None
+    buf = []
+
+    def flush():
+        if job is not None:
+            text = " ".join(part.strip() for part in buf if part.strip())
+            reasons[job] = re.sub(r"^>-?", "", text).strip()
+
+    for raw in read_text(COVERAGE_YML).splitlines():
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip())
+        line = raw.strip()
+        if indent == 0 and line.startswith("exempt:"):
+            flush()
+            job, buf, section = None, [], "exempt"
+            continue
+        if indent == 0 and line.startswith("unscraped:"):
+            flush()
+            job, buf, section = None, [], "unscraped"
+            continue
+        if section == "exempt":
+            if line.startswith("- job:") or line.startswith("- name:"):
+                flush()
+                job = line.split(":", 1)[1].strip().strip('"')
+                buf = []
+            elif line.startswith("reason:"):
+                buf = [line.split(":", 1)[1]]
+            elif job is not None:
+                buf.append(line)
+        elif section == "unscraped" and line.startswith("- process:"):
+            unscraped.append(line.split(":", 1)[1].strip())
+    flush()
     return reasons, unscraped
 
 
@@ -231,6 +344,9 @@ def main():
     parser.add_argument("--bot-port", type=int, default=9114)
     parser.add_argument("--wait-up", type=float, default=90.0)
     parser.add_argument("--wait-firing", type=float, default=240.0)
+    # 等基线干净：起进程后 up=1，规则转 inactive，AM 再等一个 resolve_timeout（1m）
+    # 才把那条从 /api/v2/alerts 里摘掉。本机留着上一轮的 firing 时要走这条路。
+    parser.add_argument("--wait-baseline", type=float, default=180.0)
     # 反向证明用：只对账不起进程，几秒出结果
     parser.add_argument("--static-only", action="store_true")
     ARGS = parser.parse_args()
@@ -330,6 +446,20 @@ def main():
             "（job 配了没？端口对不对？）".format(int(ARGS.wait_up)))
         return finish()
 
+    # 基线必须干净。这条告警如果早在 firing，AM 每 group_interval 会重推一次，
+    # "sink 里出现过这个名字"就成立了——那证明的是"它一直在响"，不是"这次 kill 引发的"。
+    # 136 改完去 yaml 后在本机 26 秒就绿了，正是踩这个：for 1m 根本没过去。
+    # 读不到 AM 不算干净（None != False），宁可红也不假绿。
+    clean = wait_for(lambda: am_has(ARGS.am, "YichenAlertForwardDown") is False,
+                     ARGS.wait_baseline)
+    if not clean:
+        bad("D1 适配器死了会被喊",
+            "基线不干净：{} 秒内 AM 里 YichenAlertForwardDown 没清掉（或读不到 AM）——"
+            "分不清\"早就 firing 的重推\"和\"这次 kill 引发的\"".format(int(ARGS.wait_baseline)))
+        return finish()
+    info("基线干净：AM 里没有 YichenAlertForwardDown，接下来这一次只能是 kill 引发的")
+
+    killed_at = time.time()
     forward.send_signal(signal.SIGKILL)
     forward.wait(timeout=5)
     info("已经 kill 掉适配器，等 Prometheus 把它读成 up=0")
@@ -341,15 +471,17 @@ def main():
             "{} 秒内 up 没变成 0：Prometheus 还在读旧值".format(int(ARGS.wait_up)))
         return finish()
 
-    hit = wait_for(lambda: "YichenAlertForwardDown" in sink_alerts() or None,
+    hit = wait_for(lambda: next((item for item in sink_alerts()
+                                if item["alertname"] == "YichenAlertForwardDown"
+                                and parse_epoch(item["startsAt"]) >= killed_at - 5), None),
                    ARGS.wait_firing)
     if hit:
         ok("D1 适配器死了会被喊",
-           "kill 掉之后 local-sink 落盘收到 YichenAlertForwardDown——"
-           "这条规则不带 bot，正因为带着就发不出去")
+           "kill 之后 local-sink 落盘收到一条 startsAt 在这次 kill 之后的 YichenAlertForwardDown"
+           "（{}）——这条规则不带 bot，正因为带着就发不出去".format(hit["startsAt"]))
     else:
         bad("D1 适配器死了会被喊",
-            "{} 秒内 sink 没收到 YichenAlertForwardDown；看 {} 与 {}".format(
+            "{} 秒内 sink 没收到\"这次 kill 引发\"的 YichenAlertForwardDown；看 {} 与 {}".format(
                 int(ARGS.wait_firing), SINK_OUT, SINK_LOG))
 
     return finish()
@@ -366,6 +498,9 @@ def finish():
     passed = sum(1 for good, _, _ in RESULTS if good)
     print("-" * 78)
     print("{} / {} 通过".format(passed, len(RESULTS)))
+    # 自证串：CI 步骤 grep 这一行。136 第一次推送时脚本崩在 import yaml，步骤却绿了
+    # （4 秒），只能靠耗时反推"可能没跑"。耗时是间接证据，这一行是直接证据。
+    print("CHECKS={} PASS={}".format(len(RESULTS), passed))
     if passed != len(RESULTS):
         for good, name, detail in RESULTS:
             if not good:
