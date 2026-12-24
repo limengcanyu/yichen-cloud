@@ -315,11 +315,18 @@ def main():
         bad("B3 AM 里查得到这条告警", "AM 里查不到 {}——Prometheus 没推过去，或路由没匹配到".format(ALERT))
 
     # ---------- B4 群里真收到 ----------
-    fwd_text = open(fwd_log, encoding="utf-8").read() if os.path.exists(fwd_log) else ""
-    if "死信守护进程没了" in fwd_text:
+    # 别读一次就判：AM 的 group_wait 5 秒、加上投递重试，日志往往晚十几秒才落。
+    # 一次性读会在「适配器刚起来、日志还是 49 字节 banner」那一刻判死（CI 就栽在这）。
+    def fwd_has_guard_down():
+        if not os.path.exists(fwd_log):
+            return False
+        return "死信守护进程没了" in open(fwd_log, encoding="utf-8").read()
+
+    if wait_for(fwd_has_guard_down, 90):
         ok("B4 群里真收到", "适配器日志里有「死信守护进程没了」——bot=\"true\" 走了 group-bot 路由")
     else:
-        bad("B4 群里真收到", "适配器日志里没有这条文案（日志长度 {}）".format(len(fwd_text)))
+        size = os.path.getsize(fwd_log) if os.path.exists(fwd_log) else 0
+        bad("B4 群里真收到", "等了 90 秒适配器日志里仍没有这条文案（日志 {} 字节）".format(size))
 
     # ---------- C1 拉回来 ----------
     start_guard(guard_log)
