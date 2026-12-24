@@ -84,6 +84,19 @@ yichen_alert_forward_now_seconds{channel}              适配器自己的时钟
   所以 `now_seconds` 必须带 `channel`——不带就只能 `ignoring(channel)`，
   而那样结果里也就没有渠道名了。
 
+### 审计认不得脚本写的指标
+
+`verify-metric-coverage.py`（第 90 轮那步"每个指标都要有归宿"）只扫 Java 源码里的
+`"yichen_xxx"` 字面量。这一轮 CI 在第 24 步红了：B 报 `yichen_watchdog_*` 四个
+"线上有样本却没人看"，D 报 `yichen_alert_forward_last_success_seconds` 与
+`..._now_seconds` "规则引用了不存在的指标名"——它们都是 Python 脚本在 `/metrics`
+里现写的，Java 扫描永远看不见。
+
+修法是给这份清单加一个 `declared_extra`：脚本写的指标也是"声明过的"，一并参与
+A/B/D 的判定；同时把 7 个"不该单独设规则"的写进白名单并说明理由（次数只做取证、
+`now_seconds` 只为做差、`gap/sent/state` 是 guard 的判据输入而不是给别人设规则的量）。
+本地重跑：声明 29 个（Java 21 + 脚本 8）、白名单 16 条，六项全过。
+
 ### 顺带修掉 133 的偶发红
 
 这一轮的 CI 里，3d69dae 那次在第 46 步（133 的 guard 自证）红了：A2 报

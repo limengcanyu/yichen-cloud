@@ -9,6 +9,9 @@
 deploy/prometheus/metric-coverage.yml 里写清楚为什么不设规则"：
 
 A 代码里声明的每个 yichen_ 指标，都被 rules.yml 引用或被白名单登记；
+  这里的"代码"除了 Java 源码，还包括 metric-coverage.yml 里的 declared_extra——
+  有些指标是 Python 脚本在 /metrics 里现写的（群的适配器、死信守护进程），
+  Java 扫描永远看不到它们，但它们是真实存在的指标，也要有归宿；
 B 线上真有样本的每个 yichen_ 指标，同样被引用或被登记（防动态注册绕过 A 的静态扫描）；
 C 白名单自身自洽：键必须是真实存在的指标名，理由不能是空话（>= 12 字）；
 D 规则引用的 yichen_ 指标名必须真的存在（改错名会让规则静默失明，promtool 拦不住）；
@@ -96,13 +99,17 @@ def referenced_metrics():
     return set(re.findall(r"yichen_[a-z0-9_]+", text))
 
 
-def load_whitelist():
+def load_coverage():
     import yaml
 
     with open(COVERAGE, encoding="utf-8") as fp:
         doc = yaml.safe_load(fp) or {}
     items = doc.get("whitelist") or []
-    return {item.get("metric"): (item.get("reason") or "").strip() for item in items}
+    whitelist = {item.get("metric"): (item.get("reason") or "").strip() for item in items}
+    # 脚本现写的指标（alert-forward.py / watchdog-guard.py 的 /metrics）。
+    # 只扫 Java 源码的话，它们在 D 里会被判成"规则引用了不存在的指标名"。
+    extra = set(doc.get("declared_extra") or [])
+    return whitelist, extra
 
 
 def check_uri_cardinality():
@@ -122,11 +129,13 @@ def main():
     declared = declared_metrics()
     live = live_metrics()
     referenced = referenced_metrics()
-    whitelist = load_whitelist()
+    whitelist, extra = load_coverage()
+    declared |= extra
 
     watched = referenced | set(whitelist)
-    print("统计：源码声明 %d 个 / 线上有样本 %d 个 / 规则引用 %d 个 / 白名单 %d 个"
-          % (len(declared), len(live), len(referenced), len(whitelist)))
+    print("统计：声明 %d 个（Java %d + 脚本 %d）/ 线上有样本 %d 个 / 规则引用 %d 个 / 白名单 %d 个"
+          % (len(declared), len(declared) - len(extra), len(extra), len(live),
+             len(referenced), len(whitelist)))
 
     # A：声明过的指标一个都不能没人看
     missing = sorted(declared - watched)

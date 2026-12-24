@@ -7,6 +7,19 @@
 #
 # 只有"确实不该设规则"的才进这里。写不出理由，就说明缺一条规则。
 
+# 脚本现写的指标：alert-forward.py（群的适配器）与 watchdog-guard.py（死信守护进程）
+# 在各自的 /metrics 里输出，Java 源码里没有，A 的静态扫描看不到它们。
+# 不登记的话，D 会把规则里引用的这些名字判成"不存在的指标名"。
+declared_extra:
+  - yichen_alert_forward_delivery_total
+  - yichen_alert_forward_last_success_seconds
+  - yichen_alert_forward_consecutive_failures
+  - yichen_alert_forward_now_seconds
+  - yichen_watchdog_state
+  - yichen_watchdog_beats_total
+  - yichen_watchdog_gap_seconds
+  - yichen_watchdog_sent_total
+
 whitelist:
   - metric: yichen_inventory_reconcile_reconciled_total
     reason: >-
@@ -52,3 +65,38 @@ whitelist:
     reason: >-
       暂停期间跳过的轮数。暂停本身已有两条规则（10 分钟 warning / 1 小时 critical），
       跳过轮数是它的派生量，再报一次等于同一件事喊三遍。
+
+  - metric: yichen_alert_forward_delivery_total
+    reason: >-
+      按渠道分的投递次数，回答"投了几次"而不是"最近一次成功是什么时候"。
+      判据取 last_success 的时刻差（次数会被偶尔成功一次骗过去），这一项只做现场取证。
+
+  - metric: yichen_alert_forward_consecutive_failures
+    reason: >-
+      连续失败次数，成功一次即归零。它能被"偶尔成功一次"抹平，
+      所以判据是时刻差；这一项在排查时回答"这条渠道挂了多久"。
+
+  - metric: yichen_alert_forward_now_seconds
+    reason: >-
+      适配器自己的时钟，只为和 last_success 做差用（规则里已经引用）。
+      它不是独立判据：单独看一个 epoch 秒数说明不了任何事。
+
+  - metric: yichen_watchdog_state
+    reason: >-
+      guard 自己怎么看这条链路（ok/alarm/starting）。规则判据取 up
+      （进程在不在），因为 state 回答的是"它怎么想"，报警要的是"它在不在"。
+
+  - metric: yichen_watchdog_beats_total
+    reason: >-
+      收到过多少条心跳。累计量只回答"它还在收东西"，停不停由 gap 与 up 判断；
+      按 rate 设规则会在 AM 每次 reload 后误报。
+
+  - metric: yichen_watchdog_gap_seconds
+    reason: >-
+      最近一条心跳里评估时刻落后多少秒，starting 阶段报 -1。它是 guard 的判据输入，
+      不是给人设规则的量：同一件事已经由 YichenAlertPipelineDead 直接推群覆盖。
+
+  - metric: yichen_watchdog_sent_total
+    reason: >-
+      guard 绕过 AM 推了几条群消息，是"它替我喊过几次"的记账。
+      为 0 恰恰说明链路一直正常，按它为 0 报警就是反着来的。
