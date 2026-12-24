@@ -23,6 +23,14 @@
     curl -s 127.0.0.1:9101/status                            # 看它现在怎么想
 
 注意：它是常驻进程，不起后台线程做重活，判断循环 2 秒一拍。
+
+绑定地址是 0.0.0.0 而不是 127.0.0.1——这不是随手写的。心跳是 Alertmanager
+**从容器里**推过来的：compose 给 AM 配的是 host.docker.internal:host-gateway。
+Mac 的 Docker Desktop 把这个名字转发到宿主 loopback，所以绑 127.0.0.1 本地照样能进；
+Linux runner 上 host-gateway 是 docker0 网关（172.17.0.1），连宿主 127.0.0.1 直接被拒。
+132 头三次推 CI 都是 0 条心跳，本地 8/8 全绿，差的就是这一个字节——同类脚本
+（alert-sink.py / alert-forward.py）一直绑 0.0.0.0，只有新写的这个绑了 loopback。
+验证脚本的 A0 专门从**非 loopback 地址**灌一条心跳，就是为了让这个错再犯时立刻变红。
 """
 
 import argparse
@@ -130,7 +138,7 @@ def judge():
         # 从没收到过：给一个宽限期，别刚起来就喊
         waited = now - STARTED
         if waited > ARGS.grace:
-            return "alarm", waited, "启动 {:.0f} 秒还没收到任何心跳".format(waited)
+            return "alarm", waited, "启动 {:.0f} 秒仍没收到任何心跳（可能是断在它起来之前）".format(waited)
         return "starting", waited, "等第一条心跳（宽限 {:.0f} 秒）".format(ARGS.grace)
 
     gap = now - anchor
@@ -202,6 +210,8 @@ class Handler(BaseHTTPRequestHandler):
             body.update({
                 "naive": ARGS.naive,
                 "maxGap": ARGS.max_gap,
+                "grace": ARGS.grace,
+                "bind": ARGS.bind,
                 "sinceStart": round(time.time() - STARTED, 1),
             })
         data = json.dumps(body, ensure_ascii=False).encode()
@@ -216,10 +226,15 @@ def main():
     global ARGS
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9101)
+    parser.add_argument("--bind", default="0.0.0.0",
+                        help="监听地址。默认 0.0.0.0：心跳从 AM 容器经 host-gateway 进来，"
+                             "Linux 上源地址不是 loopback，绑 127.0.0.1 会一条都收不到")
     parser.add_argument("--max-gap", type=float, default=120.0,
                         help="评估时刻落后超过这么多秒就判断链（实测正常状态内容滞后 47~72 秒，取 1.7 倍余量）")
-    parser.add_argument("--grace", type=float, default=90.0,
-                        help="启动后等第一条心跳的宽限（AM 退避重试时首条可能慢）")
+    parser.add_argument("--grace", type=float, default=240.0,
+                        help="启动后等第一条心跳的宽限。别调小：宽限期内收不到第一拍，"
+                             "分不清是「链路断在它起来之前」还是「AM 首包还没到」，"
+                             "而 132 头三次推 CI 就是在宽限期上误报了")
     parser.add_argument("--interval", type=float, default=2.0)
     parser.add_argument("--forward", default="http://127.0.0.1:9100/alert")
     parser.add_argument("--naive", action="store_true",
@@ -230,9 +245,9 @@ def main():
         say("退化模式：只看「有没有收到」，不看内容——AM 念旧时它会被骗")
     threading.Thread(target=check_loop, daemon=True).start()
 
-    server = ThreadingHTTPServer(("127.0.0.1", ARGS.port), Handler)
-    say("监听 :{}，判据={}，上限 {:.0f} 秒，推 {} ".format(
-        ARGS.port, "收到时间" if ARGS.naive else "评估时刻", ARGS.max_gap, ARGS.forward))
+    server = ThreadingHTTPServer((ARGS.bind, ARGS.port), Handler)
+    say("监听 {}:{}，判据={}，上限 {:.0f} 秒，推 {} ".format(
+        ARGS.bind, ARGS.port, "收到时间" if ARGS.naive else "评估时刻", ARGS.max_gap, ARGS.forward))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

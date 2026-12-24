@@ -9,9 +9,14 @@
 `YichenAlertPipelineDead` 推给群适配器（:9100）。
 
 九项：
-  A1 守护进程起来了，判据是“评估时刻”、上限 120 秒
-  A2 心跳真的进了它（≥2 条、最后到达时间在推进）
-  A3 正常时它认为链路是新鲜的（gap ≤ 上限）
+  A1 守护进程起来了，判据是“评估时刻”、上限 120 秒、宽限 240 秒、绑 0.0.0.0
+  A0 从**宿主非 loopback 地址**灌一条心跳，它得收下并判成新鲜
+     —— 这一项是 132 头三次推全红换来的：guard 一开始绑 127.0.0.1，
+        Mac 上 AM 经 Docker Desktop 转发照样进得来，Linux runner 上 AM 从
+        docker0 网关（172.17.0.1）连宿主 loopback 直接被拒，于是流水线里 0 条心跳、
+        本地 8/8。只从 127.0.0.1 测的判据永远是绿的，必须从容器会来的那个地址测。
+  A2 从 Alertmanager 容器里确实够得着它（容器内 wget /status）
+  A3 AM 真的把心跳推来了（beats 增长；这一步没来，A0 说明的是 guard 的错，不是链路的错）
   B1 暂停 Prometheus 后，它在 上限 + 40 秒内翻成 alarm
   B2 翻 alarm 时真的往适配器推了一条 firing（绕过了 AM）
   B3 AM 里**查不到**这条告警——证明它没走告警链路
@@ -116,6 +121,24 @@ def am_alerts(alertname):
         return None
 
 
+def am_hints():
+    """A3 落了的时候，把 AM 侧的现场捞出来——不然只能靠耗时反推，那已经错过一次了。"""
+    hints = []
+    beats = am_alerts(WATCHDOG)
+    if beats is None:
+        hints.append("AM API 查 {} 失败".format(WATCHDOG))
+    else:
+        hints.append("AM 里 {} 共 {} 条".format(WATCHDOG, len(beats)))
+    hosts = sh("docker exec {} getent hosts host.docker.internal".format(ARGS.am_container))
+    hints.append("容器内 host.docker.internal → {}".format(
+        (hosts.stdout or hosts.stderr).strip()[:60] or "(解析不到)"))
+    logs = sh("docker logs --since 5m {} 2>&1 | grep -iE 'watchdog|notify|error' | tail -6"
+              .format(ARGS.am_container))
+    for line in (logs.stdout or "").splitlines()[-6:]:
+        hints.append("日志 " + line.strip()[:120])
+    return hints
+
+
 def start(cmd, log):
     proc = subprocess.Popen(cmd, stdout=open(log, "w"), stderr=subprocess.STDOUT)
     PROCS.append(proc)
@@ -154,8 +177,20 @@ def wait_for(fn, timeout, step=1.0):
     return None
 
 
-def stale_beat(target_port, age=300.0):
-    """造一条“刚到达、但内容里的时刻是 300 秒前”的心跳，直接塞给某个 guard。"""
+def host_addr():
+    """宿主的非 loopback 地址——容器里的 AM 就是从这个方向连过来的。"""
+    for cmd in ("ipconfig getifaddr en0", "ipconfig getifaddr en1",
+                "hostname -I", "ip -4 -o addr show scope global"):
+        out = sh(cmd).stdout.split()
+        for token in out:
+            ip = token.split("/")[0]
+            if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip) and not ip.startswith("127."):
+                return ip
+    return None
+
+
+def beat(host, target_port, age=5.0):
+    """灌一条心跳：到达时间是现在，内容里的评估时刻是 age 秒前。"""
     stamp = time.time() - age
     payload = {
         "version": "4",
@@ -166,7 +201,7 @@ def stale_beat(target_port, age=300.0):
                        "application": "yichen-monitoring"},
             "annotations": {
                 "summary": "告警链路心跳",
-                "description": "评估时刻 {:e}——这个数字不往前走，就是上游不新鲜了。".format(stamp),
+                "description": "评估时刻 {:.12e}——这个数字不往前走，就是上游不新鲜了。".format(stamp),
             },
             "startsAt": datetime.now(tz=timezone.utc)
                             .isoformat(timespec="seconds").replace("+00:00", "Z"),
@@ -174,7 +209,12 @@ def stale_beat(target_port, age=300.0):
             "generatorURL": "verify-alert-deadman",
         }],
     }
-    return http("POST", "http://127.0.0.1:{}/alert".format(target_port), payload)
+    return http("POST", "http://{}:{}/alert".format(host, target_port), payload)
+
+
+def stale_beat(target_port, age=300.0):
+    """造一条“刚到达、但内容里的时刻是 300 秒前”的心跳，直接塞给某个 guard。"""
+    return beat("127.0.0.1", target_port, age)
 
 
 def main():
@@ -182,13 +222,18 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--am", default=os.environ.get("AM", "http://127.0.0.1:9093"))
     parser.add_argument("--prom-container", default="yichen-cloud-prometheus-1")
+    parser.add_argument("--am-container", default="yichen-cloud-alertmanager-1")
     parser.add_argument("--fwd-port", type=int, default=9100)
     parser.add_argument("--guard-port", type=int, default=9101)
     parser.add_argument("--naive-port", type=int, default=9102)
     parser.add_argument("--max-gap", type=float, default=120.0)
-    parser.add_argument("--beat-wait", type=float, default=200.0)
+    parser.add_argument("--beat-wait", type=float, default=60.0,
+                        help="等 AM 推来第一拍心跳的上限。别再拉到 200：A0 已经从容器方向"
+                             "证明 guard 收得下，这里等的是 AM 的时序，60 秒够它重推 4 次")
     parser.add_argument("--pause", type=float, default=190.0)
-    parser.add_argument("--resume-wait", type=float, default=240.0)
+    parser.add_argument("--resume-wait", type=float, default=60.0,
+                        help="unpause 后先等 AM 自己推一回；等不到就自灌一条新鲜心跳，"
+                             "别让 AM 的首包时序决定这一项的生死")
     parser.add_argument("--yes", action="store_true", help="会 pause 容器，必须显式确认")
     ARGS = parser.parse_args()
 
@@ -220,39 +265,68 @@ def main():
         bad("A1 守护进程起来了", "30 秒内 :{} 没有 /status".format(ARGS.guard_port))
         return finish()
     guard = status_of(ARGS.guard_port)
-    if abs(float(guard.get("maxGap", 0)) - ARGS.max_gap) < 0.5 and not guard.get("naive"):
-        ok("A1 守护进程起来了", "判据=评估时刻，上限 {:.0f} 秒，状态 {}".format(
-            guard["maxGap"], guard["state"]))
+    if (abs(float(guard.get("maxGap", 0)) - ARGS.max_gap) < 0.5
+            and abs(float(guard.get("grace", 0)) - 240.0) < 0.5
+            and guard.get("bind") == "0.0.0.0" and not guard.get("naive")):
+        ok("A1 守护进程起来了", "判据=评估时刻，上限 {:.0f} 秒，宽限 {:.0f} 秒，绑 {}，状态 {}".format(
+            guard["maxGap"], guard["grace"], guard["bind"], guard["state"]))
     else:
         bad("A1 守护进程起来了", "上线参数不对：{}".format(guard))
 
-    # ---------- A 心跳真的进来了 ----------
-    def got_two():
-        snap = status_of(ARGS.guard_port) or {}
-        return int(snap.get("beats") or 0) >= 2 and snap.get("state") == "ok"
+    # ---------- A0 从容器会来的那个地址，敲得进来吗 ----------
+    # 这一项就是 132 头三次推全红的原因：guard 绑的是 127.0.0.1，本地 Docker Desktop
+    # 把 host.docker.internal 转发到 loopback 所以进得来，Linux runner 上 AM 从 docker0
+    # 网关连宿主 loopback 直接被拒。只从 127.0.0.1 测的判据，永远发现不了这件事。
+    lan = host_addr()
+    if not lan:
+        info("拿不到宿主非 loopback 地址，A0 跳过——但这条判据就是为了它才有的，别长期靠跳过")
+    else:
+        code, _body = beat(lan, ARGS.guard_port, age=5.0)
+        snap = wait_for(lambda: status_of(ARGS.guard_port)
+                        if int((status_of(ARGS.guard_port) or {}).get("beats") or 0) >= 1
+                        and (status_of(ARGS.guard_port) or {}).get("state") == "ok" else None, 10)
+        snap = snap or status_of(ARGS.guard_port) or {}
+        if code == 200 and int(snap.get("beats") or 0) >= 1 and snap.get("state") == "ok":
+            ok("A0 容器方向的连接进得来", "从 {}:{} 灌了一条（评估时刻=5 秒前），"
+                                        "它收下、判 ok、beats={}".format(
+                                            lan, ARGS.guard_port, snap.get("beats")))
+        else:
+            bad("A0 容器方向的连接进得来",
+                "从 {}:{} 灌心跳 HTTP={}、beats={}、state={}——绑 loopback 的话容器里永远够不着".format(
+                    lan, ARGS.guard_port, code, snap.get("beats"), snap.get("state")))
+            info("入口都不通，B/C/D 的结论没有意义，先修绑定地址")
+            return finish()
 
-    snap = wait_for(lambda: status_of(ARGS.guard_port) if got_two() else None, ARGS.beat_wait)
+    # ---------- A2 从 Alertmanager 容器里确实够得着 ----------
+    probe = sh("docker exec {} wget -q -T 5 -O- http://host.docker.internal:{}/status"
+               .format(ARGS.am_container, ARGS.guard_port))
+    if probe.returncode == 0 and '"beats"' in probe.stdout:
+        ok("A2 容器里够得着它", "{} 内 wget host.docker.internal:{} 拿到 /status".format(
+            ARGS.am_container, ARGS.guard_port))
+    else:
+        bad("A2 容器里够得着它", "容器内探测失败 rc={}：{}".format(
+            probe.returncode, (probe.stderr or probe.stdout).strip()[:120]))
+
+    # ---------- A3 AM 真的把心跳推来了 ----------
+    base = int((status_of(ARGS.guard_port) or {}).get("beats") or 0)
+    snap = wait_for(lambda: status_of(ARGS.guard_port)
+                    if int((status_of(ARGS.guard_port) or {}).get("beats") or 0) > base else None,
+                    ARGS.beat_wait)
     snap = snap or status_of(ARGS.guard_port) or {}
-    if int(snap.get("beats") or 0) >= 2:
-        ok("A2 心跳进了守护进程", "{} 条，最后到达 {}，评估时刻 {}".format(
-            snap.get("beats"), snap.get("lastBeatAt"), snap.get("lastStamp")))
+    if int(snap.get("beats") or 0) > base:
+        ok("A3 AM 真的把心跳推来了", "{} 秒内 beats {} → {}，评估时刻 {}".format(
+            int(ARGS.beat_wait), base, snap.get("beats"), snap.get("lastStamp")))
+        if snap.get("state") != "ok":
+            bad("A3 顺带：正常时判为新鲜", "state={}、gap={}——正常时就判成断链了".format(
+                snap.get("state"), snap.get("gap")))
+        else:
+            info("A3 顺带：收到真心跳后 judge=ok、gap={} 秒（断链阈值 {:.0f}，只作参考）".format(
+                snap.get("gap"), ARGS.max_gap))
     else:
-        bad("A2 心跳进了守护进程", "{} 秒只收到 {} 条".format(int(ARGS.beat_wait), snap.get("beats")))
-        # 一条都没进来就别演后面两段了：B 段会因为"gap 早就超标"假报警，
-        # C 段必然空等，最后只留下一堆无法归因的红。现场交给 CI 的 annotation 步骤。
-        info("心跳没进来，跳过 B/C/D——先看 guard 日志里到底收到了什么")
-        return finish()
-
-    # A3 的判据交给 guard 自己（state=ok），不再拿 max_gap 去卡"正常状态"：
-    # 那个数字是断链阈值，不是噪声上限。本地实测正常滞后 80.9 秒、CI 里相位差一点就顶到 120，
-    # 用同一个数字两头卡，等于把断链判据变成了误报源（132 第一次推就是这么红的）。
-    gap = snap.get("gap")
-    if snap.get("state") == "ok":
-        ok("A3 正常时判为新鲜", "state=ok、落后 {} 秒（断链阈值 {:.0f}，只作参考）".format(
-            gap, ARGS.max_gap))
-    else:
-        bad("A3 正常时判为新鲜", "state={}、gap={}——正常时就判成断链了".format(
-            snap.get("state"), gap))
+        bad("A3 AM 真的把心跳推来了", "{} 秒内 beats 停在 {}（A0/A2 都通，那是 AM 侧没推）".format(
+            int(ARGS.beat_wait), base))
+        for line in am_hints():
+            info("  AM: " + line)
 
     naive_snap = status_of(ARGS.naive_port) or {}
     if naive_snap.get("state") != "ok":
@@ -297,16 +371,25 @@ def main():
     t_resume = time.time()
     back = wait_for(
         lambda: (status_of(ARGS.guard_port) or {}).get("state") == "ok", ARGS.resume_wait)
+    how = "unpause 后 AM 自己推回来的"
+    if not back:
+        # AM 的时序不该成为这一项的判据：C1 验的是"新鲜的时刻进来，它会不会翻回去"。
+        # unpause 后 AM 迟迟不来（首包慢、组内无变更、或者 A3 那条本来就没通），
+        # 就自己灌一条新鲜的顶上——判据仍是 guard 自己的状态机和推群日志。
+        how = "脚本自灌一条新鲜心跳（AM 那 {} 秒没推来）".format(int(ARGS.resume_wait))
+        beat("127.0.0.1", ARGS.guard_port, age=3.0)
+        back = wait_for(
+            lambda: (status_of(ARGS.guard_port) or {}).get("state") == "ok", 20)
     waited = round(time.time() - t_resume, 1)
     after = status_of(ARGS.guard_port) or {}
     info("恢复等待：{} 秒后 state={}、gap={}".format(waited, after.get("state"), after.get("gap")))
     guard_text = open(guard_log, encoding="utf-8").read()
     if back and "已推群 resolved" in guard_text:
-        ok("C1 恢复后翻回 ok 并补 resolved", "{} 秒内回到 ok（gap={}），日志有「已推群 resolved」".format(
-            waited, after.get("gap")))
+        ok("C1 恢复后翻回 ok 并补 resolved", "{} 秒内回到 ok（gap={}，{}），日志有「已推群 resolved」".format(
+            waited, after.get("gap"), how))
     else:
-        bad("C1 恢复后翻回 ok 并补 resolved", "回到 ok={}，resolved 日志={}".format(
-            bool(back), "已推群 resolved" in guard_text))
+        bad("C1 恢复后翻回 ok 并补 resolved", "回到 ok={}（{}），resolved 日志={}".format(
+            bool(back), how, "已推群 resolved" in guard_text))
 
     # ---------- D1 同一份陈旧心跳，两种判据 ----------
     before_sent = int((status_of(ARGS.guard_port) or {}).get("sent") or 0)
