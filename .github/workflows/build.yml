@@ -345,7 +345,7 @@ jobs:
     # 风暴 23 秒、盲区 259 秒、心跳 252 秒、死人开关约 300 秒。46 分钟在第一百三十二轮
     # 第一次被撑破——job 超时的表现是 **cancelled**，不是 failure：没有红叉、失败步骤为空，
     # 只在最底下写一句 cancelled，很容易被当成"被人手动取消"。
-    timeout-minutes: 75
+    timeout-minutes: 80
     needs: verify
     # 与 A 完全同一套环境变量。用锚点而不是复制：两边一旦漂移，同一个脚本在 A 绿在 B 红，
     # 排障时最容易被误判成"脚本有问题"
@@ -722,6 +722,19 @@ jobs:
           python3 scripts/verify-alert-escalation.py 2>&1 \
             | tee /tmp/logs/alert-escalation.log
 
+      # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
+      # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
+      # （promtool 用例已证）。这一步先对静态账：5 个 job 每个都要有 up 规则；
+      # 再真起一个适配器、kill 掉，等 1 分钟 for 过去，看 local-sink 有没有落盘。
+      # 补的规则刻意不带 bot：指着它的两个 receiver 都是 :9100 自己。
+      - name: 链路上每一跳都要有人看（up 覆盖审计 · 真 kill 一次）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-chain-coverage.py 2>&1 \
+            | tee /tmp/logs/chain-coverage.log
+
       # job 日志匿名 403 拿不到（这仓库只有 SSH 推送，没有 API token）。判据红了就把脚本自己的
       # 现场贴到 annotation 上——脚本每项结果都在日志尾部，加上 guard 与 AM 的现场，
       # 才能分清是"容器方向进不来"、"AM 根本没推"、还是"恢复后没翻回来"。
@@ -734,7 +747,8 @@ jobs:
                    /tmp/yichen-guard-liveness-guard.log /tmp/yichen-guard-liveness-fwd.log \
                    /tmp/logs/alert-channel-dead.log /tmp/yichen-channel-dead-fwd.log \
                    /tmp/logs/alert-escalation.log /tmp/yichen-escalation-esc.log \
-                   /tmp/yichen-escalation-fwd.log; do
+                   /tmp/yichen-escalation-fwd.log /tmp/logs/chain-coverage.log \
+                   /tmp/yichen-chain-coverage-sink.jsonl /tmp/yichen-chain-coverage-fwd.log; do
             [ -f "$f" ] || continue
             msg=$(tail -22 "$f" | tr '\n' '~' | cut -c1-2800)
             echo "::error title=$(basename "$f")::${msg}"
