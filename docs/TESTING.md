@@ -5930,3 +5930,56 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9101/status # 200
 解析回来差 228 秒——刚灌进去的"5 秒前"被判成落后 244.7 秒。用 `{:.12e}`。
 这个精度坑原本藏在 D1 里没暴露（D1 只要求"落后 > 120 秒"，丢 200 秒也照样过），
 是 A0 要求"刚灌的得判 ok"才把它逼出来的。
+
+## guard 自己挂了，谁去喊人
+
+132 让 guard 绕过 AM 喊人，可它自己一死，链条 `Prometheus → AM → guard → 群` 就断在
+最后一跳——群里一片安静，和 130 一模一样。这一节验
+`scripts/verify-alert-guard-liveness.py`（9 项，约 5 分钟，会真 kill 一次自己起的 guard）：
+
+guard 暴露 `/metrics`，`prometheus.yml` 里 `job_name: watchdog-guard` 抓它
+（`host.docker.internal:9101`），规则 `up{job="watchdog-guard"} == 0` 报
+`YichenWatchdogGuardDown`（`bot="true"`，走正常告警通道进群）。两条路刻意不重叠：
+guard 那条绕开 AM，Prometheus 这条走 AM。
+
+| 项 | 实测 |
+| --- | --- |
+| A0 `/metrics` 读得出来 | 四项指标都在（state / beats_total / gap_seconds / sent_total） |
+| A1 Prometheus 抓到了它 | `up{job="watchdog-guard"} == 1` |
+| A2 指标是活的 | 灌一条 5 秒前的心跳后 `beats_total=1`、`state{state="ok"}=1` |
+| B1 杀掉它 `up` 变 0 | 90 秒内 `up=0`（scrape 抓到连接被拒） |
+| B2 规则响起来 | 200 秒内 `YichenWatchdogGuardDown` 进 firing（满 `for: 1m`） |
+| B3 AM 里查得到 | AM 里 1 条——正常通道，和 132 的 B3 正好相反 |
+| B4 群里真收到 | 适配器日志有「死信守护进程没了」 |
+| C1 拉回来就恢复 | 150 秒内 `up` 回 1、告警消失、适配器收到恢复 |
+| D1 内建反证 | guard 正判 alarm 时 `up` 仍是 1、这条规则不响 |
+
+### 内建反证：拿错指标就会双喊
+
+灌一条评估时刻是 300 秒前的心跳，guard 的 `state{alarm}` 变 1、`up` 仍是 1：
+
+```bash
+# 这一轮用的判据
+up{job="watchdog-guard"} == 0              # 不响（人还在）
+# 看起来更"语义化"但会误报的判据
+yichen_watchdog_state{state="alarm"} == 1  # 响（而它正在替你喊）
+```
+
+`state` 回答"它怎么想"，`up` 回答"它在不在"。报警要的是后者。
+
+### 三个坑
+
+- **PromQL 的 `== 0` 在 Python 是假值**：`wait_for(lambda: prom_one('up{job="x"} == 0'))`
+  会一路等到超时（序列值是 `0.0`，判假），而别的项却响了。查询写 `up{job="x"}`，
+  在 Python 侧比 `== 0`。
+- **scrape 间隔 15 秒，指标不是实时的**：灌完心跳 `sleep(4)` 断言读到的是旧值，
+  要等一轮抓取（最多 60 秒）。
+- **Mac 上无法反向验证 loopback**：绑 `127.0.0.1` 时 `curl 127.0.0.1:9101/metrics` 是 200、
+  Prometheus 的 `up` 也还是 1（Docker Desktop 把 `host.docker.internal` 转发到 loopback）。
+  本地能证明的是 `curl http://<lan-ip>:9101/metrics` 的 000；"绑错就抓不到"只在
+  Linux runner 上真的暴露——132 的四次红就是它。
+
+复跑：需要 Prometheus 已加载 `job_name: watchdog-guard`（改过 `prometheus.yml` 要重启
+容器，本机没开 `--web.enable-lifecycle`，`POST /-/reload` 返回 403）、
+9100/9101 空闲、`--yes` 必带。跑完 `up{job="watchdog-guard"}` 应为 0（脚本会 kill 掉
+自己起的 guard），下次起 guard 才回 1。

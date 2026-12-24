@@ -597,3 +597,29 @@ tests:
             exp_annotations:
               summary: "Prometheus 抓不到自己"
               description: "up{job=\"prometheus\"} 连续 2 分钟为 0：进程还在评估规则，但自抓 target 不通或配置被删。"
+
+  # ---------- 30. 死信守护进程没了 ----------
+  # 132 的 guard 由 Prometheus 抓（job=watchdog-guard）：抓不到就是它死了，
+  # 而它死了上游真断了也没人喊。for 1m 之后报，bot="true" 才会走群路由。
+  - interval: 30s
+    input_series:
+      - series: 'up{job="watchdog-guard",instance="host.docker.internal:9101",env="local"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YichenWatchdogGuardDown
+        # 刚变 0，还没满 for: 1m
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: YichenWatchdogGuardDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bot: "true"
+              application: yichen-monitoring
+              job: watchdog-guard
+              instance: host.docker.internal:9101
+              env: local
+            exp_annotations:
+              summary: "死信守护进程没了"
+              description: "up{job=\"watchdog-guard\"} 连续 1 分钟为 0：心跳没人接，上游真断了也不会有人喊，先把它拉起来。"

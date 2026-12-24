@@ -1,0 +1,371 @@
+#!/usr/bin/env python3
+"""guard 自己挂了，谁去喊人——133 补的是 132 剩下的那一跳。
+
+132 让一个"外人"坐在 :9101 上收心跳：上游（Prometheus / Alertmanager）死了，
+它绕过 AM 直接推群。可它自己一死，链条
+`Prometheus → AM → guard → 群` 就断在最后一跳，群里一片安静——和 130 一模一样。
+
+这一轮把那一跳交给 Prometheus：guard 暴露 `/metrics`，`prometheus.yml` 加一个
+`job_name: watchdog-guard`，规则 `up{job="watchdog-guard"} == 0` 报
+`YichenWatchdogGuardDown`（`bot="true"`，走正常告警通道进群）。于是两条链路互补：
+
+    上游死  → guard 喊（绕过 AM，132 的 B3 已证 AM 里查不到）
+    guard 死 → Prometheus 抓不到 → AM 喊（这一轮）
+    两边一起死（宿主机断电、Docker 整个没了）→ 谁都不喊，这是认下的边界
+
+九项：
+  A0 `/metrics` 读得出来，三个关键指标都在
+  A1 Prometheus 抓到了它（`up{job="watchdog-guard"} == 1`）
+  A2 指标是活的（自灌一条心跳后 `beats_total ≥ 1`、`state{state="ok"} == 1`）
+  B1 杀掉它，`up` 变 0
+  B2 规则响起来（`ALERTS{alertname="YichenWatchdogGuardDown"}` 进 firing）
+  B3 AM 里查得到这条告警（它走的是正常通道，和 132 的 B3 正好相反）
+  B4 群里真收到（适配器 dry-run 日志里有「死信守护进程没了」）
+  C1 拉回来：`up` 回 1、告警消失、适配器收到恢复
+  D1 反证：guard 活着但在 alarm —— `up` 仍是 1、这条规则**不响**。
+     它响的是"人不在"，不是"人在喊"；拿 `yichen_watchdog_state{alarm}` 去做规则，
+     就会在 guard 正在替你喊的时候再喊一次。
+
+用法：
+    python3 scripts/verify-alert-guard-liveness.py --yes
+
+需要：Prometheus 9090（已加载 `job_name: watchdog-guard`）、Alertmanager 9093、
+宿主机 9100 / 9101 空闲。会真 kill 一次自己起的 guard 再拉起来，不动任何别人的容器。
+"""
+
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+
+ALERT = "YichenWatchdogGuardDown"
+JOB = "watchdog-guard"
+
+ARGS = None
+results = []
+PROCS = []
+
+
+def ok(name, detail=""):
+    results.append((True, name, detail))
+    print("[PASS] {} — {}".format(name, detail))
+
+
+def bad(name, detail=""):
+    results.append((False, name, detail))
+    print("[FAIL] {} — {}".format(name, detail))
+
+
+def info(text):
+    print("[INFO] {}".format(text))
+
+
+def sh(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+
+
+def http(method, url, body=None, timeout=10):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, socket.timeout, OSError) as exc:
+        return None, str(exc)
+
+
+def free_port(port):
+    for pid in sh("lsof -nP -iTCP:{} -sTCP:LISTEN -t".format(port)).stdout.split():
+        sh("kill -9 {}".format(pid))
+    time.sleep(0.4)
+
+
+def prom(expr):
+    """跑一条 PromQL，返回 [{'metric':..., 'value': float}]。"""
+    q = urllib.parse.urlencode({"query": expr})
+    code, body = http("GET", "{}/api/v1/query?{}".format(ARGS.prom, q))
+    if code != 200:
+        return None
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return None
+    out = []
+    for item in payload.get("data", {}).get("result") or []:
+        try:
+            out.append({"metric": item.get("metric") or {}, "value": float(item["value"][1])})
+        except (KeyError, IndexError, ValueError):
+            continue
+    return out
+
+
+def prom_one(expr):
+    got = prom(expr)
+    if not got:
+        return None
+    return got[0]["value"]
+
+
+def am_alerts():
+    q = urllib.parse.urlencode({"filter": 'alertname="{}"'.format(ALERT)})
+    code, body = http("GET", "{}/api/v2/alerts?{}".format(ARGS.am, q))
+    if code != 200:
+        return None
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
+def beat(target_port, age=5.0):
+    """灌一条心跳：到达时间是现在，注解里的评估时刻是 age 秒前（精度要写全，见 132）。"""
+    stamp = time.time() - age
+    payload = {
+        "version": "4",
+        "status": "firing",
+        "alerts": [{
+            "status": "firing",
+            "labels": {"alertname": "YichenWatchdog", "severity": "none", "bot": "false",
+                       "application": "yichen-monitoring"},
+            "annotations": {
+                "summary": "告警链路心跳",
+                "description": "评估时刻 {:.12e}——这个数字不往前走，就是上游不新鲜了。".format(stamp),
+            },
+            "startsAt": datetime.now(tz=timezone.utc)
+                            .isoformat(timespec="seconds").replace("+00:00", "Z"),
+            "endsAt": "0001-01-01T00:00:00Z",
+            "generatorURL": "verify-alert-guard-liveness",
+        }],
+    }
+    return http("POST", "http://127.0.0.1:{}/alert".format(target_port), payload)
+
+
+def start_guard(guard_log):
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(SCRIPTS, "watchdog-guard.py"),
+         "--port", str(ARGS.guard_port), "--bind", "0.0.0.0",
+         "--forward", "http://127.0.0.1:{}/alert".format(ARGS.fwd_port)],
+        stdout=open(guard_log, "a"), stderr=subprocess.STDOUT)
+    PROCS.append(proc)
+    return proc
+
+
+def wait_for(fn, timeout, step=2.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = fn()
+        if value:
+            return value
+        time.sleep(step)
+    return None
+
+
+def stop_all():
+    for proc in PROCS:
+        try:
+            proc.send_signal(signal.SIGKILL)
+        except OSError:
+            pass
+    PROCS.clear()
+    if ARGS is not None:
+        for port in (ARGS.fwd_port, ARGS.guard_port):
+            free_port(port)
+
+
+def main():
+    global ARGS
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"))
+    parser.add_argument("--am", default=os.environ.get("AM", "http://127.0.0.1:9093"))
+    parser.add_argument("--fwd-port", type=int, default=9100)
+    parser.add_argument("--guard-port", type=int, default=9101)
+    parser.add_argument("--scrape-wait", type=float, default=90.0)
+    parser.add_argument("--fire-wait", type=float, default=200.0)
+    parser.add_argument("--recover-wait", type=float, default=150.0)
+    parser.add_argument("--yes", action="store_true", help="会真 kill 自己起的 guard，必须显式确认")
+    ARGS = parser.parse_args()
+
+    if not ARGS.yes:
+        print("这个脚本会起一个 guard 再 kill 掉它，确认请加 --yes。")
+        return 2
+
+    print("=" * 78)
+    print("guard 自己挂了，谁去喊人")
+    print("=" * 78)
+
+    fwd_log = "/tmp/yichen-guard-liveness-fwd.log"
+    guard_log = "/tmp/yichen-guard-liveness-guard.log"
+    for path in (fwd_log, guard_log):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    free_port(ARGS.fwd_port)
+    free_port(ARGS.guard_port)
+    fwd = subprocess.Popen(
+        [sys.executable, os.path.join(SCRIPTS, "alert-forward.py"),
+         "--port", str(ARGS.fwd_port), "--dry-run", "--verbose",
+         "--feishu", "http://127.0.0.1:9/none"],
+        stdout=open(fwd_log, "w"), stderr=subprocess.STDOUT)
+    PROCS.append(fwd)
+    guard_proc = start_guard(guard_log)
+
+    # ---------- A0 /metrics 读得出来 ----------
+    def metrics_text():
+        code, body = http("GET", "http://127.0.0.1:{}/metrics".format(ARGS.guard_port), timeout=5)
+        return body if code == 200 else None
+
+    wait_for(metrics_text, 20)
+    code, body = http("GET", "http://127.0.0.1:{}/metrics".format(ARGS.guard_port), timeout=5)
+    need = ("yichen_watchdog_state", "yichen_watchdog_beats_total",
+            "yichen_watchdog_gap_seconds", "yichen_watchdog_sent_total")
+    missing = [n for n in need if n not in (body or "")]
+    if code == 200 and not missing:
+        ok("A0 /metrics 读得出来", "四项指标都在（state / beats_total / gap_seconds / sent_total）")
+    else:
+        bad("A0 /metrics 读得出来", "HTTP={}，缺 {}".format(code, missing or "全部"))
+        info("没有 /metrics，Prometheus 就只能看到 up=0 或干脆看不到 target，后面不用演了")
+        return finish()
+
+    # ---------- A1 Prometheus 抓到了它 ----------
+    up = wait_for(lambda: prom_one('up{job="%s"} == 1' % JOB), ARGS.scrape_wait)
+    if up == 1:
+        ok("A1 Prometheus 抓到了它", 'up{job="%s"} == 1（scrape 间隔 15 秒）' % JOB)
+    else:
+        bad("A1 Prometheus 抓到了它", "{} 秒内 up 不是 1（当前 {}）——先看 targets 页".format(
+            int(ARGS.scrape_wait), up))
+
+    # ---------- A2 指标是活的 ----------
+    beat(ARGS.guard_port, age=5.0)
+    time.sleep(2)
+    beats = prom_one('yichen_watchdog_beats_total{job="%s"}' % JOB)
+    ok_state = prom_one('yichen_watchdog_state{job="%s",state="ok"}' % JOB)
+    if beats is not None and beats >= 1 and ok_state == 1:
+        ok("A2 指标是活的", "beats_total={}、state{{state=\"ok\"}}=1（灌了一条 5 秒前的心跳）".format(
+            int(beats)))
+    else:
+        bad("A2 指标是活的", "beats_total={}、state{{ok}}={}——抓到了但指标没动".format(beats, ok_state))
+
+    # ---------- B1 杀掉它 ----------
+    try:
+        guard_proc.kill()
+    except OSError:
+        pass
+    free_port(ARGS.guard_port)
+    # 注意别写成 wait_for(lambda: prom_one('up{job="x"} == 0'))：PromQL 的 `== 0` 会返回
+    # 值为 0 的序列，Python 里 0.0 是假值，wait_for 会一路等到超时。
+    gone = wait_for(lambda: prom_one('up{job="%s"}' % JOB) == 0, ARGS.scrape_wait)
+    if gone:
+        ok("B1 杀掉它，up 变 0", "kill 之后 {} 秒内 up=0（scrape 抓到的是连接被拒）".format(
+            int(ARGS.scrape_wait)))
+    else:
+        bad("B1 杀掉它，up 变 0", "{} 秒内 up 没变 0".format(int(ARGS.scrape_wait)))
+
+    # ---------- B2 规则响起来 ----------
+    firing = wait_for(
+        lambda: prom_one('ALERTS{alertname="%s",alertstate="firing"}' % ALERT) == 1, ARGS.fire_wait)
+    if firing:
+        ok("B2 规则响起来", "{} 秒内 {} 进 firing（up=0 满 for: 1m）".format(
+            int(ARGS.fire_wait), ALERT))
+    else:
+        bad("B2 规则响起来", "{} 秒内 ALERTS 里没有 {} 的 firing".format(int(ARGS.fire_wait), ALERT))
+
+    # ---------- B3 AM 里查得到 ----------
+    got = wait_for(lambda: am_alerts() if am_alerts() else None, 60)
+    alerts = got or am_alerts() or []
+    if alerts:
+        ok("B3 AM 里查得到这条告警", "AM 里 {} 共 {} 条——它走的是正常通道（和 132 的 B3 正好相反）".format(
+            ALERT, len(alerts)))
+    else:
+        bad("B3 AM 里查得到这条告警", "AM 里查不到 {}——Prometheus 没推过去，或路由没匹配到".format(ALERT))
+
+    # ---------- B4 群里真收到 ----------
+    fwd_text = open(fwd_log, encoding="utf-8").read() if os.path.exists(fwd_log) else ""
+    if "死信守护进程没了" in fwd_text:
+        ok("B4 群里真收到", "适配器日志里有「死信守护进程没了」——bot=\"true\" 走了 group-bot 路由")
+    else:
+        bad("B4 群里真收到", "适配器日志里没有这条文案（日志长度 {}）".format(len(fwd_text)))
+
+    # ---------- C1 拉回来 ----------
+    start_guard(guard_log)
+    back = wait_for(lambda: prom_one('up{job="%s"} == 1' % JOB) == 1, ARGS.recover_wait)
+    cleared = wait_for(
+        lambda: prom_one('ALERTS{alertname="%s",alertstate="firing"}' % ALERT) is None, 60)
+    def fwd_has(text):
+        if not os.path.exists(fwd_log):
+            return None
+        return text in open(fwd_log, encoding="utf-8").read()
+
+    resolved = wait_for(lambda: fwd_has("告警恢复"), 90)
+    if back and cleared:
+        ok("C1 拉回来就恢复", "{} 秒内 up 回 1、告警消失；适配器收到恢复={}".format(
+            int(ARGS.recover_wait), bool(resolved)))
+    else:
+        bad("C1 拉回来就恢复", "up 回 1={}、告警消失={}、恢复文案={}".format(
+            bool(back), bool(cleared), bool(resolved)))
+
+    # ---------- D1 反证：它响的是"人不在"，不是"人在喊" ----------
+    before = prom_one('up{job="%s"}' % JOB)
+    beat(ARGS.guard_port, age=300.0)
+    # 要等 Prometheus 抓一轮才看得到新状态（scrape 15 秒），别只 sleep 4 秒就断言——
+    # 那读到的是上一轮抓的旧值，看上去像「灌了陈旧心跳它没进 alarm」。
+    alarm_seen = wait_for(
+        lambda: prom_one('yichen_watchdog_state{job="%s",state="alarm"}' % JOB) == 1, 60)
+    after_up = prom_one('up{job="%s"}' % JOB)
+    alarm_state = 1 if alarm_seen else prom_one(
+        'yichen_watchdog_state{job="%s",state="alarm"}' % JOB)
+    wrong_rule = prom_one('ALERTS{alertname="%s",alertstate="firing"}' % ALERT)
+    if after_up == 1 and alarm_state == 1 and not wrong_rule:
+        ok("D1 它响的是「人不在」，不是「人在喊」",
+           "guard 正判 alarm（灌了一条 300 秒前的心跳）而 up 仍是 {}、{} 不响——"
+           "拿 state{{alarm}} 做规则就会在它替你喊的时候再喊一次".format(int(after_up), ALERT))
+    else:
+        bad("D1 它响的是「人不在」，不是「人在喊」",
+            "up={}（原 {}）、state{{alarm}}={}、规则 firing={}".format(
+                after_up, before, alarm_state, wrong_rule))
+
+    return finish()
+
+
+def finish():
+    passed = sum(1 for good, _n, _d in results if good)
+    print("=" * 78)
+    print("{} / {} 通过".format(passed, len(results)))
+    for good, name, detail in results:
+        if not good:
+            print("  未通过：{} — {}".format(name, detail))
+    print("=" * 78)
+    return 0 if passed == len(results) else 1
+
+
+def guarded():
+    try:
+        return main()
+    except KeyboardInterrupt:
+        info("被中断")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        bad("Z 脚本未预期异常", "{}: {}".format(type(exc).__name__, exc))
+        return finish()
+    finally:
+        stop_all()
+
+
+if __name__ == "__main__":
+    sys.exit(guarded())

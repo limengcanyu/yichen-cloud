@@ -313,3 +313,19 @@ groups:
         annotations:
           summary: "Prometheus 抓不到自己"
           description: "up{job=\"prometheus\"} 连续 2 分钟为 0：进程还在评估规则，但自抓 target 不通或配置被删。"
+
+      # 与心跳互补的那一半。132 的 guard 坐在 :9101：上游（Prometheus/AM）死了，
+      # 它绕过 AM 直接推群；可它自己死了，链条断在最后一跳，群里一片安静——和 130 一样。
+      # 这一条把「它还在不在」交给 Prometheus：抓不到就是 up=0，走正常告警通道进群。
+      # 两边一起死（宿主机断电、Docker 整个没了）谁都不喊，这是这套方案认下的边界：
+      # 一个不能自证的观察者，只能从另一个方向来证。
+      - alert: YichenWatchdogGuardDown
+        expr: up{job="watchdog-guard"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          bot: "true"
+          application: yichen-monitoring
+        annotations:
+          summary: "死信守护进程没了"
+          description: "up{job=\"watchdog-guard\"} 连续 1 分钟为 0：心跳没人接，上游真断了也不会有人喊，先把它拉起来。"

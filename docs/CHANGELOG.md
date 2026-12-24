@@ -1,5 +1,93 @@
 # 变更记录
 
+## 2026-12-24（第一百三十三轮）：guard 自己挂了，谁去喊人
+
+132 让一个"外人"坐在 :9101 上：上游（Prometheus / Alertmanager）死了，它绕过 AM
+直接推群。可那个外人自己一死，链条 `Prometheus → AM → guard → 群` 就断在最后一跳，
+群里一片安静——和 130 的状态一模一样。这一轮补的就是这一跳。
+
+### 先排除那个看起来最对称的方案
+
+最直觉的做法是"两个 guard 互看"：A 死了 B 喊。但 B 也得有人看，于是要么无限递归，
+要么承认某处有个不受监控的观察者——只是把单点挪了个位置，没消掉。
+
+真解不是找一个"永远活着"的观察者（不存在），而是让**两个方向互相作证**：
+
+| 谁死了 | 谁喊 | 走哪条路 |
+| --- | --- | --- |
+| 上游（Prometheus / AM / 网络 / reload 把路由改哑） | guard（132） | **绕过 AM**，直接推 :9100 |
+| guard 自己 | Prometheus（这一轮） | 抓不到它 `up=0` → AM → 群，正常通道 |
+
+两条路刻意不重叠：guard 那条绕开 AM，Prometheus 这条走 AM。所以"AM 挂了"由 guard 兜，
+"guard 挂了"由 AM 兜。
+
+两边一起死（宿主机断电、Docker 整个没了）谁都不喊——这是这套方案**认下的边界**，
+不是待修的缺陷：一个不能自证的观察者，只能从另一个方向来证；两个方向同时没了，
+就没有第三个方向了。真要做到那一步，得有一个在机器之外的观察点（另一台机器、
+或云上的心跳接收端），那是另一个量级的东西。
+
+### 九项
+
+`scripts/verify-alert-guard-liveness.py`（9 项，约 5 分钟，会真 kill 一次自己起的 guard）：
+
+| 项 | 查什么 | 实测 |
+| --- | --- | --- |
+| A0 | `/metrics` 读得出来 | 四项指标都在（state / beats_total / gap_seconds / sent_total） |
+| A1 | Prometheus 抓到了它 | `up{job="watchdog-guard"} == 1` |
+| A2 | 指标是活的 | 灌一条 5 秒前的心跳后 `beats_total=1`、`state{state="ok"}=1` |
+| B1 | 杀掉它 `up` 变 0 | 90 秒内 `up=0`（scrape 抓到的是连接被拒） |
+| B2 | 规则响起来 | 200 秒内 `YichenWatchdogGuardDown` 进 firing（`up=0` 满 `for: 1m`） |
+| B3 | AM 里**查得到** | AM 里 1 条——走的是正常通道，和 132 的 B3 正好相反 |
+| B4 | 群里真收到 | 适配器日志有「死信守护进程没了」（`bot="true"` 走了 group-bot） |
+| C1 | 拉回来就恢复 | 150 秒内 `up` 回 1、告警消失、适配器收到恢复 |
+| D1 | 内建反证 | guard 正判 alarm 时 `up` 仍是 1、这条规则**不响** |
+
+### 内建反证：拿错指标就会双喊
+
+D1 构造的是"guard 活着、而且在报警"的状态：灌一条评估时刻是 300 秒前的心跳，
+它的 `state{alarm}` 变 1，而 `up{job="watchdog-guard"}` 仍是 1。
+于是：
+
+```
+up{job="watchdog-guard"} == 0              → 不响（人还在）        ✅ 这一轮用的
+yichen_watchdog_state{state="alarm"} == 1  → 响（人在替你喊）      ❌ 会在它喊的时候再喊一次
+```
+
+这条反证不用改任何配置，它就是这个指标设计的取舍：**`state` 回答"它怎么想"，
+`up` 回答"它在不在"**。报警要的是后者。
+
+### 三个坑
+
+- **PromQL 的 `== 0` 在 Python 里是假值**。第一版写成
+  `wait_for(lambda: prom_one('up{job="x"} == 0'))`，Prometheus 老老实实返回一条值为 0
+  的序列，Python 判 `0.0` 为假，于是 B1 一路等到超时变红——而 B2 却响了（说明 `up`
+  真的变 0 过）。查询写 `up{job="x"}`，用 `== 0` 在 Python 侧比。
+- **scrape 间隔 15 秒，指标不是实时的**。D1 灌完心跳 `sleep(4)` 就断言，读到的是上一轮
+  抓的旧值，`state{alarm}=0`，看着像"灌了陈旧心跳它没进 alarm"。要等一轮抓取（最多 60 秒）。
+- **这条判据在 Mac 上无法反向验证**。绑 `127.0.0.1` 起 guard，`curl 127.0.0.1:9101/metrics`
+  是 200、Prometheus 的 `up` 也还是 1——因为 Docker Desktop 把 `host.docker.internal`
+  转发到宿主 loopback。所以在本地，A1 无法证明"绑 loopback 会红"；能证明的是
+  `curl http://<lan-ip>:9101/metrics` 的 000（132 那轮已实测）。这个差异只有
+  Linux runner 上会真的暴露——132 的四次红就是它。
+
+### 顺带把指标语义钉住
+
+`yichen_watchdog_gap_seconds` 在 `starting` 阶段原本会输出"等了多久"（0.x 秒），
+看着像"链路只落后 0 秒"。改成"没收到过心跳就报 `-1`"，并在 HELP 里写明。
+指标名骗人比没有指标更糟。
+
+### 下一步
+
+`Prometheus → AM → guard → 群` 和 `Prometheus → 群` 两条路现在互相覆盖了。剩下的是
+**"两条路都通、但推出去的话没人看"**：适配器投递失败有补投（127 那一轮），可如果群
+机器人被踢了、token 过期、群解散了，链路一路绿灯、消息全丢。下一步该问的是
+"投递成功之后，谁确认它被看见了"——或者更诚实的版本：`sent` 和 `delivered` 的差。
+
+动到的文件：`scripts/watchdog-guard.py`（新增 `/metrics`）、
+`scripts/verify-alert-guard-liveness.py`（新增，9 项）、`deploy/prometheus/prometheus.yml`
+（新增 job `watchdog-guard`）、`deploy/prometheus/rules.yml`（21 → 22 条）、
+`deploy/prometheus/rules_test.yml`（29 → 30 组）、`README.md`、`docs/TESTING.md`。
+
 ## 2026-12-23（第一百三十二轮）：心跳断了，谁去喊人
 
 131 把心跳发到了宿主机 :9101，但那一头挂着的是 `alert-sink.py`——一个**哑的落盘器**。

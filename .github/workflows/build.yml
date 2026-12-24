@@ -687,6 +687,18 @@ jobs:
           mkdir -p /tmp/logs
           python3 scripts/verify-alert-deadman.py --yes 2>&1 | tee /tmp/logs/alert-deadman.log
 
+      # 132 让 guard 绕过 AM 喊人，可 guard 自己一死，链条就断在最后一跳、群里一片安静。
+      # 这一步把那一跳交给 Prometheus：guard 暴露 /metrics，job=watchdog-guard 抓不到
+      # 就 up=0，规则 YichenWatchdogGuardDown 走正常通道进群。脚本会真 kill 自己起的
+      # guard 再拉起来，B3 断言 AM 里**查得到**（与 132 的 B3 正好相反）。
+      - name: guard 自己挂了谁去喊人（Prometheus 抓它 · up=0 就进群）
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-guard-liveness.py --yes 2>&1 \
+            | tee /tmp/logs/alert-guard-liveness.log
+
       # job 日志匿名 403 拿不到（这仓库只有 SSH 推送，没有 API token）。判据红了就把脚本自己的
       # 现场贴到 annotation 上——脚本每项结果都在日志尾部，加上 guard 与 AM 的现场，
       # 才能分清是"容器方向进不来"、"AM 根本没推"、还是"恢复后没翻回来"。
@@ -695,7 +707,8 @@ jobs:
         if: failure()
         run: |
           for f in /tmp/logs/alert-deadman.log /tmp/yichen-deadman-guard.log \
-                   /tmp/yichen-deadman-naive.log; do
+                   /tmp/yichen-deadman-naive.log /tmp/logs/alert-guard-liveness.log \
+                   /tmp/yichen-guard-liveness-guard.log /tmp/yichen-guard-liveness-fwd.log; do
             [ -f "$f" ] || continue
             msg=$(tail -22 "$f" | tr '\n' '~' | cut -c1-2800)
             echo "::error title=$(basename "$f")::${msg}"

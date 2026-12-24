@@ -202,8 +202,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b'{"ok":true}')
 
     def do_GET(self):
+        if self.path.startswith("/metrics"):
+            self.write_metrics()
+            return
         if not self.path.startswith("/status"):
-            self.send_error(404, "only /status")
+            self.send_error(404, "only /status or /metrics")
             return
         with LOCK:
             body = dict(STATE)
@@ -217,6 +220,46 @@ class Handler(BaseHTTPRequestHandler):
         data = json.dumps(body, ensure_ascii=False).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def write_metrics(self):
+        """把自己交给 Prometheus 抓——这是与心跳互补的那一半。
+
+        132 的心跳只解决"上游死了谁喊"：guard 绕过 AM 直接推群。可 guard 自己一死，
+        链条 `Prometheus → AM → guard → 群` 就断在最后一跳，群里一片安静，和 130 一模一样。
+        这里暴露几个指标，让 Prometheus 的 `up{job="watchdog-guard"}` 来回答"它还在不在"。
+        """
+        with LOCK:
+            state = STATE["state"]
+            beats = STATE["beats"]
+            gap = STATE["gap"]
+            stamp = STATE["lastStamp"]
+            sent = STATE["sent"]
+        lines = [
+            "# HELP yichen_watchdog_state 当前判据状态，值为 1 的那个就是它现在的状态",
+            "# TYPE yichen_watchdog_state gauge",
+        ]
+        for name in ("starting", "ok", "alarm"):
+            lines.append('yichen_watchdog_state{{state="{}"}} {}'.format(
+                name, 1 if state == name else 0))
+        lines += [
+            "# HELP yichen_watchdog_beats_total 收到的心跳条数（累计）",
+            "# TYPE yichen_watchdog_beats_total counter",
+            "yichen_watchdog_beats_total {}".format(beats),
+            "# HELP yichen_watchdog_gap_seconds 评估时刻落后多少秒；-1 表示还没收到过心跳",
+            "# TYPE yichen_watchdog_gap_seconds gauge",
+            # starting 阶段的 gap 是「等了多久」，不是「落后多少」——没收到过心跳就报 -1，
+            # 别让抓指标的人把它误读成「链路落后 0 秒」。
+            "yichen_watchdog_gap_seconds {}".format(-1 if stamp is None or gap is None else gap),
+            "# HELP yichen_watchdog_sent_total 推给群适配器的通知条数（firing + resolved）",
+            "# TYPE yichen_watchdog_sent_total counter",
+            "yichen_watchdog_sent_total {}".format(sent),
+        ]
+        data = ("\n".join(lines) + "\n").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

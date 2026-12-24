@@ -40,3 +40,13 @@ scrape_configs:
           - localhost:9090
         labels:
           env: local
+
+  # 132 的死信守护进程（scripts/watchdog-guard.py）坐在宿主 :9101 上，收 AM 推来的心跳。
+  # 它自己死了没人喊——这一跳由 Prometheus 来补：抓不到它 up=0，规则走正常通道进群。
+  # 注意要经 host.docker.internal 抓：容器里的 localhost 是容器自己。
+  - job_name: watchdog-guard
+    static_configs:
+      - targets:
+          - host.docker.internal:9101
+        labels:
+          env: local
