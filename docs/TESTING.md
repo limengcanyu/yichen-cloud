@@ -5974,9 +5974,9 @@ yichen_watchdog_state{state="alarm"} == 1  # 响（而它正在替你喊）
   在 Python 侧比 `== 0`。
 - **scrape 间隔 15 秒，指标不是实时的**：灌完心跳 `sleep(4)` 断言读到的是旧值，
   要等一轮抓取（最多 60 秒）。
-- **瞬态指标要直连读**：A2/D1 原来经 Prometheus 读 ，scrape 15 秒
-  一轮，而 AM 的下一拍真心跳会把  立刻翻回 ——133 的 CI 就红在这一层读法上
-  （、）。改成直连  解析。
+- **瞬态指标要直连读**：A2/D1 原来经 Prometheus 读 `yichen_watchdog_state`，scrape 15 秒
+  一轮，而 AM 的下一拍真心跳会把 `alarm` 立刻翻回 `ok`——133 的 CI 就红在这一层读法上
+  （`state{ok}=0`、`state{alarm}=0`）。改成直连 `GET :9101/metrics` 解析。
 - **Mac 上无法反向验证 loopback**：绑 `127.0.0.1` 时 `curl 127.0.0.1:9101/metrics` 是 200、
   Prometheus 的 `up` 也还是 1（Docker Desktop 把 `host.docker.internal` 转发到 loopback）。
   本地能证明的是 `curl http://<lan-ip>:9101/metrics` 的 000；"绑错就抓不到"只在
