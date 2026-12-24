@@ -5852,6 +5852,7 @@ cp /tmp/rules-before-flip.yml deploy/prometheus/rules.yml && \
 131 把心跳发到 :9101，但那一头是 `alert-sink.py`——哑的落盘器，链路断了只会安静地少写几行。
 这一节验 `scripts/watchdog-guard.py`：一个坐在 :9101 上、真会喊人的外人
 （`scripts/verify-alert-deadman.py`，9 项，约 4 分钟，会 `docker pause` Prometheus **190 秒**）。
+CI 上这一步实测 **126 秒**（run `51474422741`）；耗时涨回 200 秒以上，说明又有人在某个等待上白等。
 
 它读心跳里的**评估时刻**（不是收到时间），超过 `--max-gap`（默认 120 秒）不往前走，
 就绕过 Alertmanager 直接把 `YichenAlertPipelineDead` 推给群适配器（:9100）。
