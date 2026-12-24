@@ -6173,6 +6173,11 @@ CI 的 `python3` 没有这个包，本机沙箱解释器恰好装了——**"本
 - 用 PyYAML 作对照跑一遍，两边结果必须一致（jobs 5、up 规则 5、coverage 0/2）。
 - 脚本结尾打 `CHECKS=N PASS=M`；CI 那一步 `grep -qE "^CHECKS=6 PASS=6$"`，不匹配就红。
 
+其余老脚本（`verify-scheduler-alerts.py`、`verify-metric-coverage.py`、
+`verify-alert-label-coverage.py`、`verify-alert-watchdog.py`、`verify-alert-rules.sh`）
+仍 `import yaml`，CI 的 B job 开头加了一步 `sudo apt-get install python3-yaml` 兜底——
+它们之前也是 0~2 秒"通过"的（同样崩在 import），退出码透传后会真跑，真跑才可能真红。
+
 ### 步骤写法（不只是这一步）
 
 `build.yml` 里 16 处 `python3 … 2>&1 | tee /tmp/logs/x.log` 全部改成

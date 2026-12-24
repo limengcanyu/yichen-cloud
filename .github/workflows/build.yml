@@ -362,6 +362,14 @@ jobs:
           distribution: temurin
           cache: maven
 
+      # runner 的 python3 没有 PyYAML。以前没人发现，因为 `… 2>&1 | tee log` 会把退出码
+      # 吞掉：verify-scheduler-alerts / verify-metric-coverage / verify-alert-label-coverage
+      # 三个脚本在 CI 上是 0~2 秒"通过"的，其实都崩在 import yaml。改成显式透传退出码
+      # 之后它们会真红，所以这里把包装上——136 的 verify-chain-coverage.py 已经做到零第三方
+      # 依赖（不靠这次安装），这条只为老脚本兜底。
+      - name: 补 python3 的 PyYAML（老脚本要用）
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml
+
       - name: 打包（跳过单测，前面 job 已跑过）
         run: mvn -B -ntp -DskipTests -Dspotless.check.skip=true -Dcheckstyle.skip=true package
 

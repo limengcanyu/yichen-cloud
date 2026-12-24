@@ -107,9 +107,14 @@ D1 也真红过一次——因为它踩到了下面第一个坑。
 
 ### CI
 
-`integration-ops` 在「消息到了群里但没人管」之后新增第 49 步
+`integration-ops` 在「消息到了群里但没人管」之后新增第 50 步
 「链路上每一跳都要有人看（up 覆盖审计 · 真 kill 一次）」（`timeout-minutes: 8`），
 `timeout-minutes: 75 → 80`，诊断步骤日志清单加 sink 与适配器的两个日志。
+
+B 开头另加一步「补 python3 的 PyYAML（老脚本要用）」（`sudo apt-get install python3-yaml`）：
+runner 的 `python3` 没有这个包，`verify-scheduler-alerts` / `verify-metric-coverage` /
+`verify-alert-label-coverage` 三个脚本在 CI 上一直是 0~2 秒"通过"，其实都崩在 `import yaml`。
+退出码改成显式透传后它们会真红，所以先把包装上。136 自己的脚本零依赖，不靠这一步。
 
 这一步同时是**写法样板**：16 处 `… 2>&1 | tee log` 全改成
 `… > log 2>&1; rc=$?; cat log; exit $rc`（不再靠 shell 语义把退出码带出来），
