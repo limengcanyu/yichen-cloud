@@ -165,6 +165,29 @@ def start_guard(guard_log):
     return proc
 
 
+def guard_metric(name, label=None):
+    """直连 guard 的 /metrics 读一个值。
+
+    为什么不经 Prometheus：scrape 15 秒一轮，而 guard 的状态是**瞬态**——
+    AM 一直在推真心跳，灌一条陈旧心跳把状态翻成 alarm 之后，下一拍真心跳就把它
+    翻回 ok。经 Prometheus 读，抓到的永远是上一轮的 ok（133 的 A2/D1 就是这么偶发红的）。
+    """
+    code, body = http("GET", "http://127.0.0.1:{}/metrics".format(ARGS.guard_port), timeout=5)
+    if code != 200:
+        return None
+    want = '{}="{}"'.format(label[0], label[1]) if label else None
+    for line in body.splitlines():
+        if not line.startswith(name + "{") and not line.startswith(name + " "):
+            continue
+        if want and want not in line:
+            continue
+        try:
+            return float(line.rsplit(" ", 1)[1])
+        except (IndexError, ValueError):
+            return None
+    return None
+
+
 def wait_for(fn, timeout, step=2.0):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -271,15 +294,15 @@ def main():
             int(ARGS.scrape_wait), up))
 
     # ---------- A2 指标是活的 ----------
+    # 直连读，不经 Prometheus：AM 在同时推真心跳，经 scrape 读到的是上一轮的旧状态。
     beat(ARGS.guard_port, age=5.0)
-    time.sleep(2)
-    beats = prom_one('yichen_watchdog_beats_total{job="%s"}' % JOB)
-    ok_state = prom_one('yichen_watchdog_state{job="%s",state="ok"}' % JOB)
-    if beats is not None and beats >= 1 and ok_state == 1:
-        ok("A2 指标是活的", "beats_total={}、state{{state=\"ok\"}}=1（灌了一条 5 秒前的心跳）".format(
+    ok_seen = wait_for(lambda: guard_metric("yichen_watchdog_state", ("state", "ok")) == 1, 20)
+    beats = guard_metric("yichen_watchdog_beats_total")
+    if beats is not None and beats >= 1 and ok_seen:
+        ok("A2 指标是活的", "beats_total={}、state{{state=\"ok\"}}=1（灌了一条 5 秒前的心跳，直连 /metrics）".format(
             int(beats)))
     else:
-        bad("A2 指标是活的", "beats_total={}、state{{ok}}={}——抓到了但指标没动".format(beats, ok_state))
+        bad("A2 指标是活的", "beats_total={}、state{{ok}} 翻成 1={}——抓到了但指标没动".format(beats, bool(ok_seen)))
 
     # ---------- B1 杀掉它 ----------
     try:
@@ -349,13 +372,11 @@ def main():
     # ---------- D1 反证：它响的是"人不在"，不是"人在喊" ----------
     before = prom_one('up{job="%s"}' % JOB)
     beat(ARGS.guard_port, age=300.0)
-    # 要等 Prometheus 抓一轮才看得到新状态（scrape 15 秒），别只 sleep 4 秒就断言——
-    # 那读到的是上一轮抓的旧值，看上去像「灌了陈旧心跳它没进 alarm」。
-    alarm_seen = wait_for(
-        lambda: prom_one('yichen_watchdog_state{job="%s",state="alarm"}' % JOB) == 1, 60)
+    # alarm 是瞬态：AM 的下一拍真心跳就把它翻回 ok，所以必须直连 /metrics 读，
+    # 经 Prometheus（15 秒一轮）几乎必然错过——133 的 D1 就是这么偶发红的。
+    alarm_seen = wait_for(lambda: guard_metric("yichen_watchdog_state", ("state", "alarm")) == 1, 20)
     after_up = prom_one('up{job="%s"}' % JOB)
-    alarm_state = 1 if alarm_seen else prom_one(
-        'yichen_watchdog_state{job="%s",state="alarm"}' % JOB)
+    alarm_state = 1 if alarm_seen else guard_metric("yichen_watchdog_state", ("state", "alarm"))
     wrong_rule = prom_one('ALERTS{alertname="%s",alertstate="firing"}' % ALERT)
     if after_up == 1 and alarm_state == 1 and not wrong_rule:
         ok("D1 它响的是「人不在」，不是「人在喊」",

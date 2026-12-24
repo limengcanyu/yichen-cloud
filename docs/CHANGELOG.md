@@ -84,6 +84,17 @@ yichen_alert_forward_now_seconds{channel}              适配器自己的时钟
   所以 `now_seconds` 必须带 `channel`——不带就只能 `ignoring(channel)`，
   而那样结果里也就没有渠道名了。
 
+### 顺带修掉 133 的偶发红
+
+这一轮的 CI 里，3d69dae 那次在第 46 步（133 的 guard 自证）红了：A2 报
+`beats_total=8.0、state{ok}=0.0`，D1 报 `state{alarm}=0.0`。原因不是产品，
+是**读法**：两个用例都经 Prometheus 读 `yichen_watchdog_state`，而 scrape 15 秒一轮，
+guard 的状态又是**瞬态**——AM 一直在推真心跳，灌一条陈旧心跳把它翻成 `alarm` 之后，
+下一拍真心跳立刻把它翻回 `ok`。经 Prometheus 读，抓到的永远是上一轮的那个值。
+
+改成直连 `GET :9101/metrics` 解析（A2 还加了 20 秒轮询）。本地重跑 9/9。
+指标该在哪一层读，取决于它变化得有多快——这不是"测试不稳"，是测试问错了地方。
+
 ### promtool 那个时间窗
 
 15 分钟不在脚本里等，由 `rules_test.yml` 第 31 组三个用例钉住：喂
