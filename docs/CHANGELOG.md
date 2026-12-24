@@ -1,5 +1,100 @@
 # 变更记录
 
+## 2026-12-24（第一百三十四轮）：投递成功 ≠ 被看见
+
+133 之后链条是 `Prometheus → AM → 适配器 → 群`，guard 死了也有人喊。可这一串里
+只有最后一跳是"人真的看见了"：适配器拿到 HTTP 200 只能说明 **webhook 收下了**。
+
+机器人被踢出群、token 过期、群解散——这三种情况下适配器每次都 200，链路全绿，
+群里一条都没有。前面 133 轮修的每一环都在这个盲区里：越修越绿，越绿越安心。
+
+### 三个假解
+
+| 假解 | 为什么不行 |
+| --- | --- |
+| 投递失败时让适配器自己推一条告警 | 它是坏通道的一部分，等于用坏通道报告通道坏（132 已拒绝过同款：不经 AM 报告 AM 挂了） |
+| 定时 POST 一个 ping | 飞书没有幂等 ping；"ping 成功"也不等于"这条真告警能到" |
+| 把 `sent`/`delivered` 暴露出来让人去看 | 指标是给规则用的，不是给人看的；没人看的指标等于没有 |
+
+### 真解：按渠道记账，用另一条渠道喊
+
+适配器新增四项按渠道分的指标：
+
+```
+yichen_alert_forward_delivery_total{channel,result}    投递次数（ok / fail）
+yichen_alert_forward_last_success_seconds{channel}     最后一次真成功的时刻（从未成功为 0）
+yichen_alert_forward_consecutive_failures{channel}     连续挂了几个
+yichen_alert_forward_now_seconds{channel}              适配器自己的时钟
+```
+
+判据是**时刻**而不是次数：次数会被"偶尔成功一次"骗过去，时刻不会。它和 132 的
+心跳评估时刻是同一种东西——一个会走的数字，不走就是渠道死了。
+
+规则 `YichenAlertChannelDead`（`bot="cross"`）报出来，AM 把它路由到
+`group-bot-secondary` → `http://host.docker.internal:9100/alert?channel=dingtalk`：
+**绕开死掉的那个渠道**。`?channel=` 是适配器的投递参数（一个进程里两套账才记得住），
+不是进程参数。钉钉也哑了＝没有出口，这是认下的边界。
+
+### 十项
+
+`scripts/verify-alert-channel-dead.py`（10 项，约 90 秒，自起假机器人 + 适配器）：
+
+| 项 | 查什么 | 实测 |
+| --- | --- | --- |
+| A1 | 四组指标在、数值自洽（`0 ≤ last ≤ now`） | 起始 feishu=0 dingtalk=0 |
+| A2 | Prometheus 抓到了适配器 | `up{job="alert-forward"} == 1` |
+| B1 | 一页两渠道各 +1 | `ok{feishu}` 0→1、`ok{dingtalk}` 1→2 |
+| B1b | `last_success` 记上时刻 | `1798088198.637`，不再是 0 |
+| B2 | 飞书切坏（回 19021）只让飞书记账 | `fail{feishu}` +1，`ok{dingtalk}` 仍 +1 |
+| B3 | `last_success{feishu}` 冻住 | 还是 `1798088198.637`，同时 dingtalk 还在走 |
+| B4 | 规则在且 `bot="cross"` | 23 条规则里找到，标签对才会走钉钉那一路 |
+| C1 | 恢复后归零 | `consecutive_failures{feishu}=0`、`last_success` 重新前进 |
+| B5 | 跨通道兜底只走钉钉 | AM 200；钉钉 +1、飞书 +0，假机器人侧也如此 |
+| D1 | 反证：不写 `?channel=` 两渠道都收 | feishu +1、dingtalk +1 |
+
+### 反向证明脚本会红
+
+把 `alertmanager.yml` 里 `group-bot-secondary` 的 URL 从
+`.../alert?channel=dingtalk` 改回 `.../alert`，reload 后重跑：
+
+```
+[FAIL] B5 跨通道兜底只走钉钉 — AM=200，钉钉 +1、飞书 +1，假机器人侧 钉钉+1 飞书+1
+9 / 10 通过
+```
+
+改回来再跑回到 10/10。所以 B5 真的是 `?channel=` 挡住的，不是飞书那会儿恰好坏了。
+
+### 四个坑
+
+- **AM 的 webhook `url` 读不出来**。`/api/v2/status` 里它是 `url: <secret>`——AM
+  把整个 URL 当凭据藏了。所以"配置里有没有 `?channel=dingtalk`"没法静态验，
+  只能行为验（发一条 `bot="cross"` 看飞书收不收）。静态那一半只验 route 与 matcher。
+- **`generatorURL` 必须是合法 URI**。写成 `verify-alert-channel-dead` 被 AM 拒：
+  `422 {"code":601,"message":"0.generatorURL in body must be of type uri"}`。
+  改成 `http://127.0.0.1:9100/verify-alert-channel-dead` 才收。
+- **秒级 `startsAt` 会让两页被当成同一页**。适配器的页指纹是
+  `status + 每条 (alertname, startsAt)`，不看 annotations。用例每页都叫
+  `YichenServiceDown`、`startsAt` 取 `timespec="seconds"`，同一秒发的 B1/B2 就撞成
+  一页，而**去重跳过不记账**——表现是 B2 的失败计数一动不动。改成
+  `isoformat()` 带微秒才拉开。
+- **PromQL 的 `and` 返回左边那个样本**。原本写
+  `last_success > 0 and now - last_success > 900`，规则确实响了，可文案里
+  `{{ $value }}` 是 `last_success` 的绝对值（`99`），不是"落后了多少秒"。
+  把差值挪到左边，`$value` 才是 901。同一个 `-` 还要求两侧**标签集完全一致**，
+  所以 `now_seconds` 必须带 `channel`——不带就只能 `ignoring(channel)`，
+  而那样结果里也就没有渠道名了。
+
+### promtool 那个时间窗
+
+15 分钟不在脚本里等，由 `rules_test.yml` 第 31 组三个用例钉住：喂
+`now=1000, last=99` → 901 响；`last=101` → 899 不响；`last=0` → 被 `> 0` 挡住。
+`promtool check rules` 23 条、`test rules` 31 组全 SUCCESS。
+
+踩到的第一版是拿 `time()` 做差：promtool 的时间轴从 0 起，`eval_time: 10m` 意味着
+`time()=600`，而真实 `last_success` 是 1.7e9 量级，`time() - last_success > 900`
+在 promtool 里**数学上不可能成立**。所以改成"本进程的 now - 本进程的 last_success"，
+两侧都由用例自由喂值；顺带把容器与宿主的时钟漂移也躲掉了（126 那轮的老问题）。
+
 ## 2026-12-24（第一百三十三轮）：guard 自己挂了，谁去喊人
 
 132 让一个"外人"坐在 :9101 上：上游（Prometheus / Alertmanager）死了，它绕过 AM

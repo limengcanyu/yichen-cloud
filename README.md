@@ -126,6 +126,7 @@ yichen-cloud
 │   ├── verify-alert-blind.py # 监控自己瞎了两分钟，群里一个字都没有（7 项，约 4 分钟，会停 Prometheus）
 │   ├── verify-alert-watchdog.py # 监控自己瞎了谁来喊：自抓自评是循环依赖，AM 会把心跳念旧，只有注解里的评估时刻会冻住（11 项，约 6 分钟，会 pause Prometheus）
 │   ├── verify-alert-guard-liveness.py # guard 自己挂了谁去喊人：Prometheus 抓它的 /metrics，kill 掉 up=0 → 规则进群（9 项，约 5 分钟，会真 kill 一次）
+│   ├── verify-alert-channel-dead.py # 投递成功≠被看见：按渠道记 last_success，哑了就让另一条渠道喊（10 项，约 90 秒，自起假机器人）
 │   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群；A0 从非 loopback 地址灌心跳、A2 从 AM 容器里探（9 项，约 4 分钟，pause Prometheus 190s）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
@@ -380,6 +381,7 @@ python3 scripts/verify-alert-blind.py --yes                     # 停 Prometheus
 python3 scripts/verify-alert-watchdog.py --yes                  # 心跳 15s 一条、暂停 105s 它照来：只有注解里的评估时刻冻住（11 项，用 9099/9101）
 python3 scripts/verify-alert-deadman.py --yes                   # 心跳断了谁喊人：超时报 alarm、绕过 AM 推群；A0 从容器会来的地址灌心跳（9 项，用 9100/9101/9102）
 python3 scripts/verify-alert-guard-liveness.py --yes           # guard 自己挂了谁喊人：Prometheus 抓 /metrics，kill 后 up=0 进群（9 项，用 9100/9101）
+python3 scripts/verify-alert-channel-dead.py                   # 投递成功≠被看见：断掉一个渠道只它记账，另一条渠道把通知喊出来（10 项，用 9100/9112）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
 python3 scripts/verify-feign-timeout.py                      # 下游卡住：超时与孤儿流水（50 秒，锁 15 秒）

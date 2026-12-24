@@ -5983,3 +5983,66 @@ yichen_watchdog_state{state="alarm"} == 1  # 响（而它正在替你喊）
 容器，本机没开 `--web.enable-lifecycle`，`POST /-/reload` 返回 403）、
 9100/9101 空闲、`--yes` 必带。跑完 `up{job="watchdog-guard"}` 应为 0（脚本会 kill 掉
 自己起的 guard），下次起 guard 才回 1。
+
+## 投递成功 ≠ 被看见
+
+133 之后链条是 `Prometheus → AM → 适配器 → 群`，可适配器拿到 200 只说明
+**webhook 收下了**：机器人被踢出群、token 过期、群解散时，群里一条都没有，链路全绿。
+
+这一节验 `scripts/verify-alert-channel-dead.py`（10 项，约 90 秒，自起假机器人与适配器）。
+它不问"投递成不成功"，问的是**这个渠道多久没成功过**：
+
+```
+yichen_alert_forward_last_success_seconds{channel}   这个数字不走了 = 这个渠道死了
+yichen_alert_forward_now_seconds{channel}            适配器自己的时钟
+```
+
+`now - last_success > 900` 就是 `YichenAlertChannelDead`（`bot="cross"`），AM 把它
+路由到 `group-bot-secondary` → `:9100/alert?channel=dingtalk`，绕开死掉的那个渠道。
+
+| 项 | 实测 |
+| --- | --- |
+| A1 四组指标在、数值自洽 | 起始 `last_success` feishu=0 dingtalk=0（0 = 从未成功过） |
+| A2 Prometheus 抓到了适配器 | `up{job="alert-forward"} == 1` |
+| B1 一页两渠道各 +1 | `ok{feishu}` 0→1、`ok{dingtalk}` 1→2 |
+| B1b `last_success` 记上时刻 | `1798088198.637` |
+| B2 飞书切坏只让飞书记账 | 回 19021 后 `fail{feishu}` +1，`ok{dingtalk}` 仍 +1 |
+| B3 冻住的时刻 | 还是 `1798088198.637`，同时 dingtalk 还在往前走 |
+| B4 规则在且 `bot="cross"` | 23 条规则里找到 `YichenAlertChannelDead` |
+| C1 恢复后归零 | `consecutive_failures{feishu}=0`、`last_success` 重新前进 |
+| B5 跨通道兜底只走钉钉 | AM 200；钉钉 +1、飞书 +0（假机器人侧同样） |
+| D1 反证：不写 `?channel=` | feishu +1、dingtalk +1 |
+
+### 反向证明：把 `?channel=` 去掉，B5 必须红
+
+```bash
+# alertmanager.yml 里 group-bot-secondary 的 url 去掉 ?channel=dingtalk 后 reload
+[FAIL] B5 跨通道兜底只走钉钉 — AM=200，钉钉 +1、飞书 +1，假机器人侧 钉钉+1 飞书+1
+9 / 10 通过
+```
+
+改回来再跑回到 10/10。这一步证明 B5 测的是"隔壁渠道被挡住"，不是"飞书碰巧坏了"。
+
+### 15 分钟那个窗不在这里等
+
+时间窗由 `deploy/prometheus/rules_test.yml` 第 31 组钉住：喂
+`now=1000, last=99` → 901 响、`last=101` → 899 不响、`last=0` → 被 `> 0` 挡住。
+运行时验的是数据面（数字会不会冻）和路由面（`?channel=` 挡不挡得住）。
+
+### 四个坑
+
+- **AM 的 webhook URL 读不出来**：`/api/v2/status` 里是 `url: <secret>`，
+  `?channel=dingtalk` 静态验不了，只能行为验。静态那半只验 route 与 matcher。
+- **`generatorURL` 必须是合法 URI**：写 `verify-alert-channel-dead` 被
+  `422 0.generatorURL in body must be of type uri` 拒掉，要写完整 `http://…`。
+- **秒级 `startsAt` 会撞页**：页指纹是 `status + (alertname, startsAt)`，不看
+  annotations；同一秒发的两页被当同一页跳过，而**去重跳过不记账**——表现是失败计数
+  一动不动。用例的 `startsAt` 要带微秒。
+- **PromQL 的 `and` 返回左边样本**：`$value` 是左边的值。差值写左边才是"落后多少秒"；
+  同一个 `-` 还要求两侧标签集一致，`now_seconds` 不带 `channel` 就只能 `ignoring()`，
+  结果里也就没有渠道名了。
+
+复跑：需要 Prometheus 已加载 `job_name: alert-forward`（本机没开
+`--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
+prometheus`，`POST /-/reload` 会 403）、AM 已 reload 后有 `bot="cross"` 路由
+（reload 偶发第一次 500，重试一次）、9100 与 9112 空闲。跑完适配器会被脚本停掉。
