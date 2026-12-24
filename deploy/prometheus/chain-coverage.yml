@@ -1,0 +1,28 @@
+# 链路存活覆盖清单：`prometheus.yml` 里的每个 job，要么有一条
+# `up{job="X"} == 0` 规则，要么在这里写明"为什么不需要"。
+#
+# 存在的理由：134 的 `YichenAlertChannelDead` 看着像看住了适配器，其实看的是渠道。
+# 进程整个死掉时 `now_seconds` 与 `last_success_seconds` 一起冻住，差值恒等于死那一瞬，
+# 这条规则数学上不可能响（promtool 已证）。于是适配器被 kill，群里一条都不会有。
+# 靠人去翻 prometheus.yml 和 rules.yml 对这两份清单是翻不出来的，所以做成 CI 的一步。
+#
+# 只有"确实不需要 up 规则"的才进这里。写不出理由，就说明缺一条规则。
+
+# 被抓的 target 里，暂时靠别的机制看住的（当前为空：5 个 job 都有 up 规则）
+exempt: []
+
+# 完全没有被 Prometheus 抓的常驻进程。它们不进 A1 的 job 清单，列在这里是为了
+# 让人看得见"这条链上还有哪些进程是没有观察者的"，而不是装作不存在。
+unscraped:
+  - process: alert-sink.py
+    port: 9099
+    reason: >-
+      最后的落盘口。它死了整条链的"落盘留痕"就没了，但还能靠群消息看见故障本身；
+      再给它加观察者就是"观察者的观察者的观察者"，总有一层要靠人。这一轮的止点在这里。
+
+  - process: alertmanager
+    port: 9093
+    reason: >-
+      AM 自己挂了没有 up 规则可写：规则由 Prometheus 评估，而 Prometheus 通过
+      webhook 把告警推给 AM——AM 不在时 Prometheus 只会在自己的日志里打投递失败。
+      这一层由 132 的 guard 覆盖（它绕开 AM 直接推群），不重复设规则。

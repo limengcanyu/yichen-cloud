@@ -372,3 +372,22 @@ groups:
         annotations:
           summary: "没人升级了：告警升级进程不在"
           description: "up{job=\"alert-escalate\"} 连续 1 分钟为 0：故障持续多久都不会有人换一条路再说一遍，群里只会重复同一页。"
+
+  # 进程没了 ≠ 渠道哑了。上一组判的是两个时钟的差；适配器整个死掉时两个时钟一起
+  # 冻住，差值恒等于死那一瞬，`YichenAlertChannelDead` 数学上不可能响（promtool 已证）。
+  # 这一条补另一半：抓不到就是 up=0，不看差值。
+  #
+  # 刻意**不带 bot 标签**：`bot="true"` 与 `bot="cross"` 两个 receiver 都指向 :9100，
+  # 死的就是这个进程——带着 bot 走等于用坏掉的东西报告它自己坏了。
+  # 不带就落到父 route 的 catch-all → local-sink（:9099，独立的 alert-sink.py 进程）。
+  - name: yichen-chain-liveness
+    rules:
+      - alert: YichenAlertForwardDown
+        expr: up{job="alert-forward"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          application: yichen-monitoring
+        annotations:
+          summary: "群适配器没了：以后一条消息都发不进群"
+          description: "up{job=\"alert-forward\"} 连续 1 分钟为 0：进程不在了，飞书与钉钉两个渠道一起哑。这条走 local-sink 落盘——指着它的两个 receiver 都已经发不出去。"

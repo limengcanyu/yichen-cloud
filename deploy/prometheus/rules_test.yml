@@ -701,3 +701,29 @@ tests:
             exp_annotations:
               summary: "没人升级了：告警升级进程不在"
               description: "up{job=\"alert-escalate\"} 连续 1 分钟为 0：故障持续多久都不会有人换一条路再说一遍，群里只会重复同一页。"
+
+  # ---------- 33. 群适配器进程没了 ----------
+  # 135 之前这一半一直空着：134 的 ChannelDead 判两个时钟的差，进程死掉时两个一起冻住，
+  # 差值恒等于死那一瞬——promtool 里喂 now=last 给它，exp_alerts 是空的（第 31 组已有）。
+  # 这里补的另一半只看 up，不看差值。
+  - interval: 30s
+    input_series:
+      - series: 'up{job="alert-forward",instance="host.docker.internal:9100",env="local"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YichenAlertForwardDown
+        # 刚变 0，还没满 for: 1m
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: YichenAlertForwardDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              application: yichen-monitoring
+              job: alert-forward
+              instance: host.docker.internal:9100
+              env: local
+            exp_annotations:
+              summary: "群适配器没了：以后一条消息都发不进群"
+              description: "up{job=\"alert-forward\"} 连续 1 分钟为 0：进程不在了，飞书与钉钉两个渠道一起哑。这条走 local-sink 落盘——指着它的两个 receiver 都已经发不出去。"
