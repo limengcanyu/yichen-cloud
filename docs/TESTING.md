@@ -6049,3 +6049,61 @@ yichen_alert_forward_now_seconds{channel}            适配器自己的时钟
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`，`POST /-/reload` 会 403）、AM 已 reload 后有 `bot="cross"` 路由
 （reload 偶发第一次 500，重试一次）、9100 与 9112 空闲。跑完适配器会被脚本停掉。
+
+## 消息到了群里，但没人管
+
+`scripts/verify-alert-escalation.py`（9 项，本机实测 1 分 29 秒）。
+它自起三样东西：假机器人 `:9113`（记下每条收到的整页文本）、适配器 `:9100`
+（两个渠道都指向假机器人）、升级进程 `:9103`（`--after 600 --interval 5`，
+升级发往 `?channel=dingtalk`）。Prometheus 与 AM 用现成的。
+
+### 判据不是"发了没有"
+
+| 项 | 断言 | 说明 |
+| --- | --- | --- |
+| A1 | `/metrics` 有 `tracked`/`sent_total`/`oldest_seconds` | 心跳与未来 `startsAt` 都不进跟踪 |
+| A2 | `up{job="alert-escalate"} == 1` | 抓不到就 `return finish()`，后面的没有意义 |
+| B1 | 11 分钟前（>600 秒）的告警被升级 | 文案带 `【升级】` 前缀 |
+| B2 | 再等两轮仍然只有 1 条 | 反复升级等于把升级变成噪音 |
+| C1 | `endsAt` 到点后连续 3 轮见不到就清账 | 用短 `endsAt` 造恢复，见下 |
+| C2 | 同一台机器再响能再升级 | 清账不是为了少发，是为了下一次还能发 |
+| D1 | **反证**：2 分钟前的（<600 秒）不升级 | `--after 60` 时这一项会红 |
+| E1 | `YichenAlertEscalatorDown` 在且 `bot="true"` | 看门人自己也要被看 |
+| F1 | **反证**：30 分钟前、`severity=critical` 的 `YichenWatchdog` 不升级 | 清空 `PROBE_ALERTS` 会红 |
+
+F1 特意用 `severity=critical` 的心跳：这样唯一能挡住它的是"按名字排除探针"那条，
+用 `severity=none` 会被严重度顺手挡住，反证等于没证。
+
+### 反向证明
+
+```bash
+# 一：阈值压到 60 秒 → D1 红（8/9），其余八项仍绿
+python3 scripts/verify-alert-escalation.py --after 60
+
+# 二：去掉探针排除 → F1 红（8/9）
+#   把 alert-escalate.py 的 PROBE_ALERTS = {"YichenWatchdog"} 临时改成 set()
+python3 scripts/verify-alert-escalation.py
+```
+
+### 四个坑
+
+- **AM 不会把 active 改回 resolved**：POST 过去的 `endsAt`，AM 返回 200，但条目
+  仍是 `active`、`endsAt` 还是原来那个未来时刻。造恢复只能给短的 `endsAt` 等它到点。
+- **resolved 之后还挂 1 分钟**（`resolve_timeout`）才从 `/api/v2/alerts` 消失，
+  期间推同 fingerprint 的新告警进不来——"再响一次"必须先等它真消失。
+- **同 fingerprint 重新推入保留旧 `startsAt`**，只更新 `endsAt`。用例的 instance 必须
+  每轮唯一，否则第二遍被适配器按页去重跳过，C2 假红。
+- **整页投递会把别的告警带过去**：用"假机器人收到含本实例的页数"当计数，会把别人的
+  升级算到这条头上。计数只能看升级进程日志里按 instance 打的"已升级"行（B2 因此在
+  日志里补了 instance）。
+
+### 写测试时踩的两个"假绿"
+
+- `inst()` 少写 `:9999`：日志里当子串够用，和 AM/跟踪表的完整名字精确比较永远不相等，
+  "它已经不在跟踪表里了"读一次假绿一次。
+- `/status` 读失败返回空集合：任何"它不在里面"的断言都会假绿。改成读不到返回 `None`，
+  判据要求"读到了且不在里面"。
+
+复跑：需要 Prometheus 已加载 `job_name: alert-escalate`（本机没开
+`--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
+prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。

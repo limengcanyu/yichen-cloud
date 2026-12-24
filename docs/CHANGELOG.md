@@ -1,5 +1,98 @@
 # 变更记录
 
+## 2026-12-24（第一百三十五轮）：消息到了群里，但没人管
+
+134 把最后一跳也接上了：渠道哑了会从另一条渠道喊。可"喊到了"和"有人管"之间，
+还隔着一整件事——**群机器人没有 ack**。群里躺着一条 6 小时前的
+`YichenServiceDown`，机器人在群里、渠道健康、链路全绿，就是没有一个人回一句"看到了"。
+
+### 这一轮不是"再提醒一次"
+
+`repeat_interval: 1h` 每小时把同一页再推一遍。推一百次也不会变成"另一个人来看一眼"——
+它吵的是同一批人，而同一批人可以被静音。三个假解：
+
+| 假解 | 为什么不行 |
+| --- | --- |
+| 把 `repeat_interval` 压到 5m | 更吵，吵的还是同一批人，只会更快被静音 |
+| 让 AM 自己升级 | AM 没有升级概念：`inhibit_rules` 是抑制、`routes` 是静态匹配，都不看"持续多久" |
+| 群里 @ 所有人 | 不看群的人 @ 也看不见，且这个手段会被用来关通知 |
+
+### 真解：按时间升级，一次，恢复后清账
+
+三条规矩，缺一条就退化成噪音：
+
+1. **按时间不按次数**——判据是 `now - startsAt`（超过 600 秒），不是"推了几遍"；
+2. **同一 fingerprint 只升级一次**——第二遍升级等于把升级本身变成噪音；
+3. **恢复后清账**——再响是**新**的一次故障，应该能再升级一次。
+
+`scripts/alert-escalate.py`：常驻 `:9103`，每 15 秒读一次 AM 的 `/api/v2/alerts`，
+只取 `state=active`、排除探针（`YichenWatchdog` 与 `severity=none`），
+指纹取全量标签排序 join，超时的打一条**换了文案**的告警到 `?channel=dingtalk`
+（summary 前缀 `【升级】`，description 写"已经持续 N 分钟没有恢复，也没有人处理"）。
+
+一个 phase 2 的账要记明白：升级走**另一条出口**，不是因为钉钉更好，而是因为
+"同一条出口再发一遍"和 `repeat_interval` 没有区别。换出口至少换了设备通知。
+
+### 九项
+
+`scripts/verify-alert-escalation.py`（9 项，本机实测 1 分 29 秒，自起假机器人 9113 +
+适配器 9100 + 升级进程 9103）：
+
+| 项 | 断言 | 本机实测 |
+| --- | --- | --- |
+| A1 | `/metrics` 有 `tracked`/`sent_total`/`oldest_seconds`，且心跳与未来 `startsAt` 都不进跟踪 | `tracked=7`、`oldest=25162 秒` |
+| A2 | Prometheus 抓到升级进程 | `up{job="alert-escalate"} == 1` |
+| B1 | 11 分钟前的告警被升级，文案带升级标记 | 假机器人收到 1 条 |
+| B2 | 又过两轮仍然只有 1 条 | 日志里该机器只有 1 条"已升级" |
+| C1 | `endsAt` 到点后连续 3 轮见不到就清账 | `tracked` 里删掉 |
+| C2 | 同一台机器再响能再升级 | 累计 2 条 |
+| D1 | **反证**：2 分钟前的不升级 | 等 12 秒一条都没发 |
+| E1 | 规则 `YichenAlertEscalatorDown` 在且 `bot="true"` | 24 条规则里找到 |
+| F1 | **反证**：30 分钟前、`severity=critical` 的 `YichenWatchdog` 不升级 | 一条都没发 |
+
+两条反证都真跑过红：`--after 60` 让 D1 红（8/9）；把 `PROBE_ALERTS` 清空让 F1 红（8/9）。
+
+### 看门人自己也要被看
+
+升级进程死了，故障持续多久都不会有人换一条路说一遍。新增第 9 组规则
+`YichenAlertEscalatorDown`（`up{job="alert-escalate"} == 0`，`for: 1m`，`bot="true"`），
+`prometheus.yml` 加 `job_name: alert-escalate` → `host.docker.internal:9103`。
+判据取 `up` 而不是 `sent_total == 0`：发过 0 条恰恰说明一直没人需要升级，那不是故障。
+
+### 这一轮踩到的坑（脚本自己假绿了三次）
+
+1. **AM 不会把 active 的告警改回 resolved**。往 `/api/v2/alerts` POST 一个过去的
+   `endsAt`，AM 返回 200，但条目仍是 `active`、`endsAt` 还是原来那个未来时刻。
+   想让一条告警恢复，只能给它一个短的 `endsAt`，等它自己到点。原先的 `am_resolve()`
+   靠这个假设写的，整段删掉。
+2. **resolved 之后还要挂 1 分钟**（`resolve_timeout`）才从 `/api/v2/alerts` 消失，
+   这期间推同 fingerprint 的新告警进不来。所以"再响一次"必须等它真消失（实测约 6 秒
+   过期、10 秒内 GC，但 `resolve_timeout` 决定上限）。
+3. **同 fingerprint 重新推入时 AM 保留旧 `startsAt`**，只更新 `endsAt`。验证用例的
+   instance 因此必须每轮唯一（`RUN = time.time() % 100000` 拼进 instance），否则第二遍
+   跑出来的升级会被适配器当成"同一页"去重跳过，C2 假红。
+4. **升级文案按页投递，页里混着别的告警**。用"假机器人收到含本实例的请求条数"当计数，
+   会把别人的升级算到这条头上（B2 因此假红过一次）。计数只能看升级进程日志里
+   按 instance 打的"已升级"行——为此给日志补上了 instance。
+5. **`inst()` 少写 `:9999`**：日志里当子串够用，和 AM/跟踪表的完整名字精确比较永远
+   不相等，于是"它已经不在跟踪表里了"读一次假绿一次。这条直接导致 C1 绿、C2 红了两轮。
+6. **`/status` 读失败返回空集合**，任何"它不在里面"的断言都会假绿。改成读不到返回
+   `None`，判据要求"读到了且不在里面"。
+
+### 顺手加固
+
+`deploy/prometheus/metric-coverage.yml` 的 `declared_extra` 补进升级进程的 5 个指标
+（`tracked`/`sent_total`/`oldest_seconds`/`polls_total`/`last_poll_success`）并各写一条
+白名单理由——134 的教训是"线上有样本却没人看"，这次不等审计来抓。指标审计现为
+声明 34 个（Java 21 + 脚本 13）、白名单 21 条。
+
+### CI
+
+`integration-ops` 在「投递成功不等于被看见」之后新增第 48 步
+「消息到了群里但没人管（按时间升级 · 只升一次 · 恢复后清账）」（`timeout-minutes: 8`），
+`timeout-minutes: 70 → 75`，诊断步骤的日志清单加 `alert-escalation.log` /
+`yichen-escalation-esc.log` / `yichen-escalation-fwd.log`。
+
 ## 2026-12-24（第一百三十四轮）：投递成功 ≠ 被看见
 
 133 之后链条是 `Prometheus → AM → 适配器 → 群`，guard 死了也有人喊。可这一串里
