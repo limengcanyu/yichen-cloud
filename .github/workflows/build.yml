@@ -530,7 +530,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-grouping.py 2>&1 | tee /tmp/logs/alert-grouping.log
+          python3 scripts/verify-alert-grouping.py > /tmp/logs/alert-grouping.log 2>&1; rc=$?
+          cat /tmp/logs/alert-grouping.log
+          exit $rc
 
       # 适配器那一层以前只是读代码：文案有没有渲染、签名有没有带上、投递失败会不会报错。
       # 本地起两个假机器人（:9200 飞书 / :9202 钉钉）加四个适配器（正常 / 死端口 / 钉钉 / dry-run）。
@@ -595,7 +597,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-forward-dedupe-restart.py 2>&1 | tee /tmp/logs/alert-dedupe-restart.log
+          python3 scripts/verify-alert-forward-dedupe-restart.py > /tmp/logs/alert-dedupe-restart.log 2>&1; rc=$?
+          cat /tmp/logs/alert-dedupe-restart.log
+          exit $rc
 
       # 告警系统最常见的自伤是"改配置把通道改哑"：reload 被拒、旧配置还在跑，而改的人以为生效了。
       # 这一步会把 alertmanager.yml 原地弄坏再还原（finally 里按字节还原，SIGTERM 也兜），
@@ -605,7 +609,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alertmanager-config-guard.py 2>&1 | tee /tmp/logs/alertmanager-config-guard.log
+          python3 scripts/verify-alertmanager-config-guard.py > /tmp/logs/alertmanager-config-guard.log 2>&1; rc=$?
+          cat /tmp/logs/alertmanager-config-guard.log
+          exit $rc
 
       # up 只有 job/instance，application 是规则里按服务名正则补出来的（枚举）。枚举必漏：
       # 新服务进了 targets、规则里没加正则，这条告警的 application 就变空、分组退化成"application=-"。
@@ -615,7 +621,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-label-coverage.py 2>&1 | tee /tmp/logs/alert-label-coverage.log
+          python3 scripts/verify-alert-label-coverage.py > /tmp/logs/alert-label-coverage.log 2>&1; rc=$?
+          cat /tmp/logs/alert-label-coverage.log
+          exit $rc
 
 
       # 定时任务共用一条线程：Boot 默认 spring.task.scheduling.pool.size=1，
@@ -651,7 +659,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-storm.py 2>&1 | tee /tmp/logs/alert-storm.log
+          python3 scripts/verify-alert-storm.py > /tmp/logs/alert-storm.log 2>&1; rc=$?
+          cat /tmp/logs/alert-storm.log
+          exit $rc
 
       # 129 数的是「一次故障响几条」，这一条问反面：Prometheus 停掉的那两分钟，
       # 群里一个字都没有——告警还挂在 firing 列表里，看起来像「问题还在」，
@@ -661,7 +671,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-blind.py --yes 2>&1 | tee /tmp/logs/alert-blind.log
+          python3 scripts/verify-alert-blind.py --yes > /tmp/logs/alert-blind.log 2>&1; rc=$?
+          cat /tmp/logs/alert-blind.log
+          exit $rc
 
       # 130 证明「Prometheus 瞎了群里没声音」，这一条补的是「那谁来喊」。两个候选都被实测打了：
       # 抓自己（up{job="prometheus"}）救不了自己——规则是它自己评估的，它一停没人跑；
@@ -672,7 +684,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-watchdog.py --yes 2>&1 | tee /tmp/logs/alert-watchdog.log
+          python3 scripts/verify-alert-watchdog.py --yes > /tmp/logs/alert-watchdog.log 2>&1; rc=$?
+          cat /tmp/logs/alert-watchdog.log
+          exit $rc
 
       # 131 把心跳发到了 :9101，可那一头是哑的落盘器——链路断了也没人喊。
       # 这一步让 scripts/watchdog-guard.py 坐上去：读心跳里的评估时刻，超时就绕过
@@ -685,7 +699,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-deadman.py --yes 2>&1 | tee /tmp/logs/alert-deadman.log
+          python3 scripts/verify-alert-deadman.py --yes > /tmp/logs/alert-deadman.log 2>&1; rc=$?
+          cat /tmp/logs/alert-deadman.log
+          exit $rc
 
       # 132 让 guard 绕过 AM 喊人，可 guard 自己一死，链条就断在最后一跳、群里一片安静。
       # 这一步把那一跳交给 Prometheus：guard 暴露 /metrics，job=watchdog-guard 抓不到
@@ -696,8 +712,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-guard-liveness.py --yes 2>&1 \
-            | tee /tmp/logs/alert-guard-liveness.log
+          python3 scripts/verify-alert-guard-liveness.py --yes > /tmp/logs/alert-guard-liveness.log 2>&1; rc=$?
+          cat /tmp/logs/alert-guard-liveness.log
+          exit $rc
 
       # 133 之后链条是 Prometheus → AM → 适配器 → 群，guard 死了也有人喊。可"适配器回 200"
       # 只说明 webhook 收下了：机器人被踢出群、token 过期时群里一条都没有，链路却全绿。
@@ -707,8 +724,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-channel-dead.py 2>&1 \
-            | tee /tmp/logs/alert-channel-dead.log
+          python3 scripts/verify-alert-channel-dead.py > /tmp/logs/alert-channel-dead.log 2>&1; rc=$?
+          cat /tmp/logs/alert-channel-dead.log
+          exit $rc
 
       # 135：134 证明了消息真到群，但 repeat_interval 只是把同一页再推给同一批人。
       # 群机器人没有 ack，所以只能按时间升级：同一条超过 10 分钟还在，就换一条出口
@@ -719,21 +737,28 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-escalation.py 2>&1 \
-            | tee /tmp/logs/alert-escalation.log
+          python3 scripts/verify-alert-escalation.py > /tmp/logs/alert-escalation.log 2>&1; rc=$?
+          cat /tmp/logs/alert-escalation.log
+          exit $rc
 
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：5 个 job 每个都要有 up 规则；
       # 再真起一个适配器、kill 掉，等 1 分钟 for 过去，看 local-sink 有没有落盘。
       # 补的规则刻意不带 bot：指着它的两个 receiver 都是 :9100 自己。
+      #
+      # 两处不能省：① 不写 `| tee`，改成先存日志再 exit rc——136 第一次推送时脚本崩在
+      # import yaml，退出码被管道吞掉，步骤 4 秒绿（"跑过了"其实没跑）。② 断言自证串，
+      # 脚本正常跑完才会打 CHECKS=6 PASS=6；日志里没有这行就当没跑，直接红。
       - name: 链路上每一跳都要有人看（up 覆盖审计 · 真 kill 一次）
         timeout-minutes: 8
         run: |
-          set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-chain-coverage.py 2>&1 \
-            | tee /tmp/logs/chain-coverage.log
+          python3 scripts/verify-chain-coverage.py > /tmp/logs/chain-coverage.log 2>&1; rc=$?
+          cat /tmp/logs/chain-coverage.log
+          grep -qE "^CHECKS=6 PASS=6$" /tmp/logs/chain-coverage.log \
+            || { echo "::error title=chain-coverage::日志里没有 CHECKS=6 PASS=6，脚本没跑完"; exit 1; }
+          exit $rc
 
       # job 日志匿名 403 拿不到（这仓库只有 SSH 推送，没有 API token）。判据红了就把脚本自己的
       # 现场贴到 annotation 上——脚本每项结果都在日志尾部，加上 guard 与 AM 的现场，
@@ -765,7 +790,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-eval-cost.py 2>&1 | tee /tmp/logs/alert-eval-cost.log
+          python3 scripts/verify-alert-eval-cost.py > /tmp/logs/alert-eval-cost.log 2>&1; rc=$?
+          cat /tmp/logs/alert-eval-cost.log
+          exit $rc
 
       # 规则写了不等于测过：promtool 只跑"测试文件里有的"，它不会告诉你哪条规则压根没人管。
       # 新加一条规则、忘了加用例，CI 照样绿——而没被测过的规则，最容易写错 label 名或阈值方向。
@@ -774,8 +801,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-rule-test-coverage.py 2>&1 \
-            | tee /tmp/logs/alert-rule-test-coverage.log
+          python3 scripts/verify-alert-rule-test-coverage.py > /tmp/logs/alert-rule-test-coverage.log 2>&1; rc=$?
+          cat /tmp/logs/alert-rule-test-coverage.log
+          exit $rc
 
       # 接收端在本地会连着跑几天。/tmp 写满那一刻先挂的是它自己，而 AM 的重试还在继续，
       # 重试用完那条告警才真的没了——所以落盘必须到点轮转，且轮转不能丢记录。
@@ -784,7 +812,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-sink-rotate.py 2>&1 | tee /tmp/logs/alert-sink-rotate.log
+          python3 scripts/verify-alert-sink-rotate.py > /tmp/logs/alert-sink-rotate.log 2>&1; rc=$?
+          cat /tmp/logs/alert-sink-rotate.log
+          exit $rc
 
       # outbox 只涨不跌：过期的 SENT 要真删掉，没发出去的 PENDING / 等重开的 DEAD 一条不能动。
       # 放这里是因为脚本只动自己造的行（biz_key 前缀 RT-），不看 Kafka、不依赖前面用例的残留。
@@ -802,8 +832,9 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
-          python3 scripts/verify-alert-latency-budget.py --yes 2>&1 \
-            | tee /tmp/logs/alert-latency-budget.log
+          python3 scripts/verify-alert-latency-budget.py --yes > /tmp/logs/alert-latency-budget.log 2>&1; rc=$?
+          cat /tmp/logs/alert-latency-budget.log
+          exit $rc
 
       - name: 失败时导出容器日志
         if: failure()
