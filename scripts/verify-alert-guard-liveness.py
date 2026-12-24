@@ -175,6 +175,25 @@ def wait_for(fn, timeout, step=2.0):
     return None
 
 
+def leave_guard(guard_log):
+    """脚本结束后让 guard 继续跑。
+
+    否则 finally 一 kill，`up` 变 0，1 分钟后 Prometheus 会老老实实报一条
+    `YichenWatchdogGuardDown`——真规则、假事故。那比没有告警更糟：后续步骤（比如
+    「停服务到群里看到要多久」）的基线里会凭空多一条无关告警。留守的进程下次被
+    131/132 的脚本 free_port 掉。
+    """
+    free_port(ARGS.guard_port)
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(SCRIPTS, "watchdog-guard.py"),
+         "--port", str(ARGS.guard_port), "--bind", "0.0.0.0",
+         "--forward", "http://127.0.0.1:{}/alert".format(ARGS.fwd_port)],
+        stdout=open(guard_log, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    info("guard 留守 :{}（pid {}）：脚本结束不该让 up 变 0，否则 1 分钟后多一条假告警".format(
+        ARGS.guard_port, proc.pid))
+    return proc
+
+
 def stop_all():
     for proc in PROCS:
         try:
@@ -365,6 +384,8 @@ def guarded():
         return finish()
     finally:
         stop_all()
+        if ARGS is not None and ARGS.yes:
+            leave_guard("/tmp/yichen-guard-liveness-guard.log")
 
 
 if __name__ == "__main__":
