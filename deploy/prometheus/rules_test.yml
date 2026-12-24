@@ -674,3 +674,30 @@ tests:
       - eval_time: 10m
         alertname: YichenAlertChannelDead
         exp_alerts: []
+
+  # ---------- 32. 没人升级了：升级进程不在 ----------
+  # 135：判据是 up{job="alert-escalate"}，写法与 33 的死信守护同型。
+  # 这里不测"升级发得对不对"——那是 verify-alert-escalation.py 的事；
+  # 这里只钉住"它不在就响"，因为它是这条链上唯一还没有人看的一环。
+  - interval: 30s
+    input_series:
+      - series: 'up{job="alert-escalate",instance="host.docker.internal:9103",env="local"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YichenAlertEscalatorDown
+        # 刚变 0，还没满 for: 1m
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: YichenAlertEscalatorDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bot: "true"
+              application: yichen-monitoring
+              job: alert-escalate
+              instance: host.docker.internal:9103
+              env: local
+            exp_annotations:
+              summary: "没人升级了：告警升级进程不在"
+              description: "up{job=\"alert-escalate\"} 连续 1 分钟为 0：故障持续多久都不会有人换一条路再说一遍，群里只会重复同一页。"

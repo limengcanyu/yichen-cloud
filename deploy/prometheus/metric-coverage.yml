@@ -7,8 +7,9 @@
 #
 # 只有"确实不该设规则"的才进这里。写不出理由，就说明缺一条规则。
 
-# 脚本现写的指标：alert-forward.py（群的适配器）与 watchdog-guard.py（死信守护进程）
-# 在各自的 /metrics 里输出，Java 源码里没有，A 的静态扫描看不到它们。
+# 脚本现写的指标：alert-forward.py（群的适配器）、watchdog-guard.py（死信守护进程）与
+# alert-escalate.py（按时间升级）在各自的 /metrics 里输出，Java 源码里没有，
+# A 的静态扫描看不到它们。
 # 不登记的话，D 会把规则里引用的这些名字判成"不存在的指标名"。
 declared_extra:
   - yichen_alert_forward_delivery_total
@@ -19,6 +20,11 @@ declared_extra:
   - yichen_watchdog_beats_total
   - yichen_watchdog_gap_seconds
   - yichen_watchdog_sent_total
+  - yichen_alert_escalation_tracked
+  - yichen_alert_escalation_sent_total
+  - yichen_alert_escalation_oldest_seconds
+  - yichen_alert_escalation_polls_total
+  - yichen_alert_escalation_last_poll_success
 
 whitelist:
   - metric: yichen_inventory_reconcile_reconciled_total
@@ -100,3 +106,27 @@ whitelist:
     reason: >-
       guard 绕过 AM 推了几条群消息，是"它替我喊过几次"的记账。
       为 0 恰恰说明链路一直正常，按它为 0 报警就是反着来的。
+
+  - metric: yichen_alert_escalation_tracked
+    reason: >-
+      跟踪表里有几条正在等的告警。它在正常值范围内涨跌都合理，唯一要看的
+      异常是"进程死了"，而那由 up{job="alert-escalate"} 覆盖，重复设规则只是多一条噪音。
+
+  - metric: yichen_alert_escalation_sent_total
+    reason: >-
+      升级发出过多少次累计。为 0 恰恰说明一直没有告警需要升级，不是故障；
+      按 rate 设规则会在持续故障期间天天响。
+
+  - metric: yichen_alert_escalation_oldest_seconds
+    reason: >-
+      最老那条告警等了多久。它就是升级判据本身（阈值 600 秒），
+      发没发由进程日志和 sent_total 记录，再拿它设规则只会和升级动作同时响。
+
+  - metric: yichen_alert_escalation_polls_total
+    reason: >-
+      轮询次数，纯存活诊断量。轮询停了说明进程卡住，这同样由 up 那条覆盖。
+
+  - metric: yichen_alert_escalation_last_poll_success
+    reason: >-
+      最近一轮读 AM 是否成功（0/1）。它是 /health 的判据，给 Prometheus 的
+      规则用不上：读不到 AM 时升级进程自己的 up 也会被 Prometheus 判成不可用。
