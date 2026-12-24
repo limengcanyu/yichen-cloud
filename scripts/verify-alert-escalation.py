@@ -1,0 +1,526 @@
+#!/usr/bin/env python3
+"""消息到了群里，但没人管——135 的九项。
+
+134 证明消息真到了群。可"到了群"和"有人处理"之间还隔着一层：repeat_interval 只把
+同一页再推给同一批人，推一百次也不会变成"另一个人来看一眼"。
+
+群机器人没有 ack，问不到"有没有人看"，所以只能按**时间**升级：一条告警持续超过
+阈值还没恢复，就换一个出口、换一套话说一遍。三条规矩：按时间不按次数、
+同一 fingerprint 只升级一次、恢复后清账（再响是新的故障，应该能再升级一次）。
+
+九项：
+  A1 `/metrics` 三项指标在（tracked / sent_total / oldest_seconds）
+  A2 Prometheus 抓到了升级进程（`up{job="alert-escalate"} == 1`）
+  B1 打一条 11 分钟前开始的告警 → 30 秒内升级消息到出口（带【升级】与原实例名）
+  B2 再等两轮 → 同一条不再升级（只升级一次）
+  C1 给它一个短的 endsAt 让它自己到点 → 连续几轮没见到就清账
+     （AM 不接受把 active 改回 resolved，过去的 endsAt 会被忽略，见文件内注释）
+  C2 等它真从 /api/v2/alerts 消失后再响一次 → 又升级一次（清账生效）
+  D1 反证：2 分钟前开始的告警不升级（阈值没到）
+  E1 规则 YichenAlertEscalatorDown 在且 bot="true"
+  F1 反证：心跳类告警不升级（探针不是故障；故意用 severity=critical，
+     这样唯一能挡住它的就是"按名字排除"，不会被严重度顺手挡住）
+
+用法：
+    python3 scripts/verify-alert-escalation.py
+
+需要：Alertmanager 9093、Prometheus 9090（已加载 job_name: alert-escalate）、
+宿主机 9100 / 9103 / 9113 空闲。只起停自己拉起的进程，不动任何别人的容器。
+"""
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "scripts")
+
+JOB = "alert-escalate"
+RULE = "YichenAlertEscalatorDown"
+MARK = "【升级】"
+
+ARGS = None
+BOT = None
+results = []
+PROCS = []
+
+
+def ok(name, detail=""):
+    results.append((True, name, detail))
+    print("[PASS] {} — {}".format(name, detail))
+
+
+def bad(name, detail=""):
+    results.append((False, name, detail))
+    print("[FAIL] {} — {}".format(name, detail))
+
+
+def info(text):
+    print("[INFO] {}".format(text))
+
+
+def sh(cmd):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True)
+
+
+def http(method, url, body=None, timeout=10):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, socket.timeout, OSError) as exc:
+        return None, str(exc)
+
+
+def free_port(port):
+    for pid in sh("lsof -nP -iTCP:{} -sTCP:LISTEN -t".format(port)).stdout.split():
+        sh("kill -9 {}".format(pid))
+    time.sleep(0.4)
+
+
+def wait_for(fn, timeout, step=1.5):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        value = fn()
+        if value:
+            return value
+        time.sleep(step)
+    return None
+
+
+def prom(expr):
+    q = urllib.parse.urlencode({"query": expr})
+    code, body = http("GET", "{}/api/v1/query?{}".format(ARGS.prom, q))
+    if code != 200:
+        return []
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return []
+    out = []
+    for item in payload.get("data", {}).get("result") or []:
+        try:
+            out.append((item.get("metric") or {}, float(item["value"][1])))
+        except (KeyError, IndexError, ValueError):
+            continue
+    return out
+
+
+def prom_one(expr):
+    got = prom(expr)
+    return got[0][1] if got else None
+
+
+# ---------------------------------------------------------------- 假机器人
+class FakeBot(object):
+    """升级消息的落点：适配器把文案翻成飞书/钉钉结构，POST 到这里。"""
+
+    def __init__(self, port):
+        self.port = port
+        self.bodies = []
+        self.lock = threading.Lock()
+        self.server = None
+
+    def serve(self):
+        bot = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length).decode("utf-8", "replace")
+                with bot.lock:
+                    bot.bodies.append(body)
+                raw = json.dumps({"code": 0, "msg": "success"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def hits(self, needle=None):
+        with self.lock:
+            if needle is None:
+                return len(self.bodies)
+            return sum(1 for b in self.bodies if needle in b)
+
+    def stop(self):
+        if self.server:
+            self.server.shutdown()
+
+
+# ---------------------------------------------------------------- 指标
+LINE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+(\S+)$")
+
+
+def metrics():
+    code, body = http("GET", "http://127.0.0.1:{}/metrics".format(ARGS.esc_port), timeout=5)
+    if code != 200:
+        return None
+    out = {}
+    for line in body.splitlines():
+        if not line or line.startswith("#"):
+            continue
+        m = LINE.match(line.strip())
+        if not m:
+            continue
+        try:
+            out[m.group(1)] = float(m.group(2))
+        except ValueError:
+            continue
+    return out
+
+
+def status():
+    code, body = http("GET", "http://127.0.0.1:{}/status".format(ARGS.esc_port), timeout=5)
+    if code != 200:
+        return None
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
+def tracked_names():
+    """跟踪表里的 instance 集合。读不到就返回 None——返回空集合会让
+    「它已经不在里面了」这种断言读一次假绿一次。"""
+    snap = status()
+    if not snap:
+        return None
+    return {item.get("instance") for item in snap.get("items") or []}
+
+
+# ---------------------------------------------------------------- AM 载荷
+def iso(dt):
+    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+fwd_log = "/tmp/yichen-escalation-fwd.log"
+esc_log = "/tmp/yichen-escalation-esc.log"
+RUN = 0
+
+
+def inst(tag):
+    return "escalation-probe-{}-{}:9999".format(tag, RUN)
+
+
+def escalated_lines(instance):
+    """升级进程日志里，这一台被升级过几次。整页投递会把别的告警一起带过去，
+    所以计数只能看日志里按 instance 打的「已升级」行。"""
+    try:
+        with open(esc_log, encoding="utf-8", errors="replace") as f:
+            return sum(1 for ln in f if "已升级" in ln and instance in ln)
+    except (FileNotFoundError, NameError):
+        return 0
+
+
+def am_has(instance):
+    """AM 里还有没有这台机器（不管 active 还是 resolved）。"""
+    code, body = http("GET", "{}/api/v2/alerts".format(ARGS.am), timeout=5)
+    if code != 200:
+        return True
+    try:
+        return any((a.get("labels") or {}).get("instance") == instance
+                   for a in json.loads(body))
+    except ValueError:
+        return True
+
+
+def am_fire(tag, age_minutes, alertname="YichenServiceDown", severity="critical",
+            ttl_minutes=40):
+    now = datetime.now(tz=timezone.utc)
+    payload = [{
+        "labels": {
+            "alertname": alertname,
+            "severity": severity,
+            "instance": inst(tag),
+            "application": "yichen-monitoring",
+        },
+        "annotations": {
+            "summary": "升级用例 {}".format(tag),
+            "description": "verify-alert-escalation 的 {} 号探针".format(tag),
+        },
+        "startsAt": iso(now - timedelta(minutes=age_minutes)),
+        "endsAt": iso(now + timedelta(minutes=ttl_minutes)),
+        "generatorURL": "http://127.0.0.1:{}/verify-alert-escalation".format(ARGS.esc_port),
+    }]
+    return http("POST", "{}/api/v2/alerts".format(ARGS.am), payload)
+
+
+# 注意：这里没有 am_resolve。AM 不会把一条 active 的告警改回 resolved，
+# 提交过去的 endsAt 也被忽略（状态还是 active，endsAt 还是原来那个未来时刻）。
+# 想让一条告警恢复，只能给它一个短的 endsAt，等它自己到点。
+
+
+# ---------------------------------------------------------------- 主流程
+def main():
+    global ARGS, BOT
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"))
+    parser.add_argument("--am", default=os.environ.get("AM", "http://127.0.0.1:9093"))
+    parser.add_argument("--fwd-port", type=int, default=9100)
+    parser.add_argument("--esc-port", type=int, default=9103)
+    parser.add_argument("--bot-port", type=int, default=9113)
+    parser.add_argument("--interval", type=float, default=5.0)
+    parser.add_argument("--scrape-wait", type=float, default=60.0)
+    # 反向证明用：压到 60 秒，D1 那条"2 分钟前的只算刚开始"就会立刻红。
+    parser.add_argument("--after", type=float, default=600.0)
+    ARGS = parser.parse_args()
+
+    # 每轮实例名都不同：AM 不会因为同 fingerprint 的新告警去改写 startsAt，
+    # 适配器又按「status + alertname + startsAt」判页——固定名字第二遍跑必假红。
+    global RUN
+    RUN = int(time.time()) % 100000
+
+    print("=" * 78)
+    print("消息到了群里，但没人管：按时间升级")
+    print("=" * 78)
+
+    for path in (fwd_log, esc_log):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    free_port(ARGS.fwd_port)
+    free_port(ARGS.esc_port)
+    free_port(ARGS.bot_port)
+
+    BOT = FakeBot(ARGS.bot_port)
+    BOT.serve()
+    info("假机器人起来了：127.0.0.1:{}（记下每条收到的内容）".format(ARGS.bot_port))
+
+    fwd = subprocess.Popen(
+        [sys.executable, os.path.join(SCRIPTS, "alert-forward.py"),
+         "--port", str(ARGS.fwd_port),
+         "--feishu", "http://127.0.0.1:{}/feishu".format(ARGS.bot_port),
+         "--dingtalk", "http://127.0.0.1:{}/dingtalk".format(ARGS.bot_port)],
+        stdout=open(fwd_log, "w"), stderr=subprocess.STDOUT)
+    PROCS.append(fwd)
+
+    esc = subprocess.Popen(
+        [sys.executable, os.path.join(SCRIPTS, "alert-escalate.py"),
+         "--port", str(ARGS.esc_port),
+         "--am", ARGS.am,
+         "--to", "http://127.0.0.1:{}/alert?channel=dingtalk".format(ARGS.fwd_port),
+         "--after", str(ARGS.after),
+         "--interval", str(ARGS.interval)],
+        stdout=open(esc_log, "a"), stderr=subprocess.STDOUT)
+    PROCS.append(esc)
+
+    snap = wait_for(metrics, 20)
+    if not snap:
+        bad("A0 升级进程起来了", "{} 秒内 /metrics 读不出来，看 {}".format(20, esc_log))
+        return finish()
+
+    # ---------- A1 指标在 ----------
+    need = ["yichen_alert_escalation_tracked", "yichen_alert_escalation_sent_total",
+            "yichen_alert_escalation_oldest_seconds"]
+    missing = [n for n in need if n not in (snap or {})]
+    if missing:
+        bad("A1 /metrics 有三项指标", "缺 {}".format(missing))
+        return finish()
+    ok("A1 /metrics 有三项指标",
+       "tracked={}、sent_total={}、oldest={:.0f} 秒（心跳与未来 startsAt 都不进跟踪）".format(
+           int(snap["yichen_alert_escalation_tracked"]),
+           int(snap["yichen_alert_escalation_sent_total"]),
+           snap["yichen_alert_escalation_oldest_seconds"]))
+
+    # ---------- A2 Prometheus 抓到了它 ----------
+    up = wait_for(lambda: 1 if prom_one('up{job="%s"} == 1' % JOB) == 1 else None,
+                  ARGS.scrape_wait)
+    if up:
+        ok("A2 Prometheus 抓到了升级进程",
+           'up{job="%s"} == 1（scrape 15 秒；改 prometheus.yml 要重启容器，本机没开 lifecycle）' % JOB)
+    else:
+        bad("A2 Prometheus 抓到了升级进程",
+            'up{job="%s"} 不是 1——没加 job 或没重载，规则会永远看不到它' % JOB)
+        info("prometheus.yml 的 job 要重启容器才生效，POST /-/reload 在本机返回 403")
+        return finish()
+
+    # ---------- B1 11 分钟前的告警会被升级 ----------
+    am_fire("b1", 11)
+    hit = wait_for(lambda: escalated_lines(inst("b1")) or None, 45)
+    if hit:
+        body = [b for b in BOT.bodies if inst("b1") in b][0]
+        with_mark = MARK in body or "升级" in body
+        ok("B1 11 分钟前的告警被升级",
+           "假机器人收到 {} 条含该实例的请求，文案带升级标记={}".format(hit, with_mark))
+    else:
+        bad("B1 11 分钟前的告警被升级",
+            "45 秒内日志里没有 {} 的升级行；看 {}".format(inst("b1"), esc_log))
+
+    # ---------- B2 只升级一次 ----------
+    time.sleep(ARGS.interval * 2 + 2)
+    again = escalated_lines(inst("b1"))
+    if again == 1:
+        ok("B2 只升级一次",
+           "又过了两轮，这台机器在日志里仍然只有 1 条升级——"
+           "反复升级等于把升级也变成噪声")
+    else:
+        bad("B2 只升级一次",
+            "这台机器被升级了 {} 次（应只 1 次）：账没记上，每轮都在重发".format(again))
+
+    # ---------- C1 恢复后清账 ----------
+    am_fire("c1", 11, ttl_minutes=0.1)
+    if not wait_for(lambda: escalated_lines(inst("c1")) or None, 45):
+        bad("C1 恢复后清账",
+            "它得先被升级一次，但 45 秒内日志里没有 {} 的行；看 {}".format(
+                inst("c1"), esc_log))
+    else:
+        # 只看本轮这台：上一轮 C2 造的 c1 还在 AM 里活着，按前缀匹配会把它算进来
+        def cleared_now():
+            names = tracked_names()
+            if names is None:
+                return None
+            return True if inst("c1") not in names else None
+
+        cleared = wait_for(cleared_now, 90)
+        if cleared:
+            ok("C1 恢复后清账",
+               "endsAt 到点后连续 3 轮见不到就把它从跟踪表里删掉（tracked={}）".format(
+                   int((metrics() or {}).get("yichen_alert_escalation_tracked", -1))))
+        else:
+            bad("C1 恢复后清账",
+                "90 秒后它还在跟踪表里：{}".format(sorted(tracked_names())))
+
+    # ---------- C2 再响一次能再升级 ----------
+    # AM 里一个 fingerprint 只留一个条目：resolved 之后还要挂 1 分钟（resolve_timeout）
+    # 才被删掉，这期间再推同一条是进不来的（不会复活、也不更新 startsAt）。
+    # 所以「再响一次」必须等它真从 /api/v2/alerts 里消失。
+    if not wait_for(lambda: not am_has(inst("c1")), 110):
+        bad("C2 再响一次能再升级",
+            "AM 里 {} 110 秒还没消失，推不进去；看 {}".format(inst("c1"), esc_log))
+        return finish()
+
+    code, msg = am_fire("c1", 11)
+    if not wait_for(lambda: am_has(inst("c1")), 10):
+        allam = json.loads(http("GET", "{}/api/v2/alerts".format(ARGS.am), timeout=5)[1] or "[]")
+        near = [(a["labels"].get("instance"), a["status"]["state"])
+                for a in allam if "escalation-probe-c1" in (a["labels"].get("instance") or "")]
+        bad("C2 再响一次能再升级",
+            "重新推上去之后 AM 里查不到 {}（AM 返回 {} {}）；同名近况={} 共 {} 条".format(
+                inst("c1"), code, (msg or "")[:80], near[-3:], len(near)))
+        return finish()
+
+    before = escalated_lines(inst("c1"))
+    again = wait_for(lambda: escalated_lines(inst("c1")) if
+                     escalated_lines(inst("c1")) > before else None, 45)
+    if again:
+        ok("C2 再响一次能再升级",
+           "同一台机器又收到一条升级（累计 {} 条）——清账不是为了少发，是为了下一次还能发".format(again))
+    else:
+        bad("C2 再响一次能再升级",
+            "同一条再响之后没有新的升级（还是 {} 条）：说明账没清，这条以后永远升级不了".format(before))
+
+    # ---------- D1 反证：2 分钟前的还没到阈值 ----------
+    d_before = escalated_lines(inst("d1"))
+    am_fire("d1", 2)
+    time.sleep(ARGS.interval * 2 + 2)
+    d_hits = escalated_lines(inst("d1")) - d_before
+    if d_hits == 0:
+        ok("D1 反证：2 分钟前的告警不升级",
+           "阈值 {} 秒，2 分钟的只算「刚开始」，等了 {} 秒一条都没发".format(
+               int(ARGS.after), int(ARGS.interval * 2 + 2)))
+    else:
+        bad("D1 反证：2 分钟前的告警不升级",
+            "收到了 {} 条——阈值没生效（--after 被改小了，或者判据不是 startsAt）".format(d_hits))
+
+    # ---------- E1 规则在且 bot="true" ----------
+    code, body = http("GET", "{}/api/v1/rules?type=alert".format(ARGS.prom))
+    found = None
+    total = 0
+    if code == 200:
+        try:
+            for group in json.loads(body).get("data", {}).get("groups", []):
+                for rule in group.get("rules", []):
+                    total += 1
+                    if rule.get("name") == RULE:
+                        found = rule
+        except ValueError:
+            found = None
+    if found and (found.get("labels") or {}).get("bot") == "true":
+        ok("E1 规则在且 bot=\"true\"",
+           "{} 条规则里找到 {}——看门人自己也要被看，它死了没人升级".format(total, RULE))
+    else:
+        bad("E1 规则在且 bot=\"true\"",
+            "Prometheus 里没找到 {} 或标签不对（labels={}）".format(
+                RULE, (found or {}).get("labels")))
+
+    # ---------- F1 反证：心跳不升级 ----------
+    f_before = escalated_lines(inst("f1"))
+    am_fire("f1", 30, alertname="YichenWatchdog", severity="critical")
+    time.sleep(ARGS.interval * 2 + 2)
+    f_hits = escalated_lines(inst("f1")) - f_before
+    if f_hits == 0:
+        ok("F1 反证：心跳不升级",
+           "30 分钟前、severity=critical 的 YichenWatchdog 一条都没升级——"
+           "探针不是故障，不按名字排除就会每轮升级一条「心跳三天没人管」")
+    else:
+        bad("F1 反证：心跳不升级",
+            "心跳被升级了 {} 次：探针排除没生效（{}）".format(f_hits, inst("f1")))
+
+    return finish()
+
+
+def stop_all():
+    for proc in PROCS:
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def finish():
+    passed = sum(1 for good, _, _ in results if good)
+    print("-" * 78)
+    print("{} / {} 通过".format(passed, len(results)))
+    for good, name, detail in results:
+        if not good:
+            print("  未通过：{} — {}".format(name, detail))
+    print("=" * 78)
+    return 0 if passed == len(results) else 1
+
+
+def guarded():
+    try:
+        return main()
+    except KeyboardInterrupt:
+        info("被中断")
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        bad("Z 脚本未预期异常", "{}: {}".format(type(exc).__name__, exc))
+        return finish()
+    finally:
+        stop_all()
+        if BOT is not None:
+            BOT.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(guarded())

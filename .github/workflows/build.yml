@@ -345,7 +345,7 @@ jobs:
     # 风暴 23 秒、盲区 259 秒、心跳 252 秒、死人开关约 300 秒。46 分钟在第一百三十二轮
     # 第一次被撑破——job 超时的表现是 **cancelled**，不是 failure：没有红叉、失败步骤为空，
     # 只在最底下写一句 cancelled，很容易被当成"被人手动取消"。
-    timeout-minutes: 70
+    timeout-minutes: 75
     needs: verify
     # 与 A 完全同一套环境变量。用锚点而不是复制：两边一旦漂移，同一个脚本在 A 绿在 B 红，
     # 排障时最容易被误判成"脚本有问题"
@@ -710,6 +710,18 @@ jobs:
           python3 scripts/verify-alert-channel-dead.py 2>&1 \
             | tee /tmp/logs/alert-channel-dead.log
 
+      # 135：134 证明了消息真到群，但 repeat_interval 只是把同一页再推给同一批人。
+      # 群机器人没有 ack，所以只能按时间升级：同一条超过 10 分钟还在，就换一条出口
+      # 再说一遍，且只升一次（反复升等于把升级也变成噪声）。九项里有两条是反证：
+      # 2 分钟的不该升、心跳这种探针永远不该升。
+      - name: 消息到了群里但没人管（按时间升级 · 只升一次 · 恢复后清账）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-escalation.py 2>&1 \
+            | tee /tmp/logs/alert-escalation.log
+
       # job 日志匿名 403 拿不到（这仓库只有 SSH 推送，没有 API token）。判据红了就把脚本自己的
       # 现场贴到 annotation 上——脚本每项结果都在日志尾部，加上 guard 与 AM 的现场，
       # 才能分清是"容器方向进不来"、"AM 根本没推"、还是"恢复后没翻回来"。
@@ -720,7 +732,9 @@ jobs:
           for f in /tmp/logs/alert-deadman.log /tmp/yichen-deadman-guard.log \
                    /tmp/yichen-deadman-naive.log /tmp/logs/alert-guard-liveness.log \
                    /tmp/yichen-guard-liveness-guard.log /tmp/yichen-guard-liveness-fwd.log \
-                   /tmp/logs/alert-channel-dead.log /tmp/yichen-channel-dead-fwd.log; do
+                   /tmp/logs/alert-channel-dead.log /tmp/yichen-channel-dead-fwd.log \
+                   /tmp/logs/alert-escalation.log /tmp/yichen-escalation-esc.log \
+                   /tmp/yichen-escalation-fwd.log; do
             [ -f "$f" ] || continue
             msg=$(tail -22 "$f" | tr '\n' '~' | cut -c1-2800)
             echo "::error title=$(basename "$f")::${msg}"
