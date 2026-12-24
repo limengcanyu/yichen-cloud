@@ -6110,10 +6110,11 @@ prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与�
 
 ## 链路上还有哪一跳没人看
 
-`scripts/verify-chain-coverage.py`（6 项，本机 49 秒；首次跑 1 分 55 秒）。
+`scripts/verify-chain-coverage.py`（6 项，本机 1 分 48 秒 @ 系统 `python3`）。
 前三项对静态账（读 `prometheus.yml` / `rules.yml` / `chain-coverage.yml`），
 后一项真 kill 一次进程。它自己拉起 `alert-sink.py`（`:9099`）与 `alert-forward.py`
-（`:9100`），跑完自己清掉，不动别人的容器。
+（`:9100`），跑完自己清掉，不动别人的容器。**零第三方依赖**：不 `import yaml`，
+装没装 PyYAML 都跑得动（原因见下）。
 
 ### 判据
 
@@ -6124,7 +6125,7 @@ prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与�
 | B1 | `alert-forward` 有 up 规则且**不带 `bot`** | 带着就打到已经死掉的 `:9100` |
 | B2 | 覆盖 ∪ `exempt` == 全部 job，且理由 ≥20 字 | 白名单不许写空话 |
 | C1 | 规则里的 job 都在 `prometheus.yml` 里 | 改名即红 |
-| D1 | 真起适配器 → `up=1` → kill → `up=0` → sink 收到 `YichenAlertForwardDown` | 唯一"它真的会喊"的证据 |
+| D1 | 真起适配器 → `up=1` → **基线干净** → kill → `up=0` → `startsAt` 晚于 kill 的那条 `YichenAlertForwardDown` 落到 sink | 唯一"它真的会喊"的证据 |
 
 `chain-coverage.yml` 里另有一份 `unscraped`：`alert-sink.py` 与 `alertmanager` 两个
 **没有被 Prometheus 抓**的进程，写明为什么这一轮不设规则。它不参与 A/B 断言，
@@ -6141,7 +6142,46 @@ python3 scripts/verify-chain-coverage.py --static-only
 # 三：把 job="alert-forward" 拼成 "alert-foward" → C1 红、B2 红（2/5）
 ```
 
-行为那条（D1）的红靠真 kill，改文件造不出来。
+行为那条（D1）的红靠真 kill，改文件造不出来——也可以把等待压短：
+
+```bash
+# 四：--wait-firing 5 → D1 红（exit=1、CHECKS=6 PASS=5），因为 for 1m 根本没过去
+python3 scripts/verify-chain-coverage.py --wait-firing 5
+```
+
+### D1 为什么要先清基线
+
+这条告警如果早就在 firing，AM 每 `group_interval` 都会重推一次，"sink 里出现过这个名字"
+就成立了——证明的是"它一直在响"，不是"这次 kill 引发的"。踩过一次：改完去依赖本机
+**26 秒就绿**，`for: 1m` 根本没过去。现在的两条约束：
+
+- 起适配器后等 `up=1`，再等 AM 里没有这条（`--wait-baseline 180`，给 resolve 留够 1 分钟）。
+  AM 读不到返回 `None`，`None != False`，所以读不到也当不干净——宁可红。
+- 命中条目的 `startsAt` 必须 ≥ kill 时刻（-5 秒容差），`startsAt` 解析不了记 0。
+
+### 为什么不用 PyYAML
+
+CI 的 `python3` 没有这个包，本机沙箱解释器恰好装了——**"本机能跑"在 CI 上会直接失效**。
+第一次推送就是这么假绿的：脚本 3.47 秒崩在 `import yaml`，退出码又被 `… 2>&1 | tee log`
+吞掉，步骤 4 秒 success（而 D1 逻辑上不可能 4 秒）。
+
+现在的做法：
+
+- 三处解析改文本解析：`job_name` 行、按缩进扫 `rules.yml`（组 `- name:` / 规则 `- alert:` /
+  `expr:` / `labels.bot:`）、`exempt` 与 `unscraped` 段。`expr: |` 块标量单独处理——
+  `YichenServiceDown` 是 `label_replace` 套两层，不处理会漏掉一个 job。
+- 用 PyYAML 作对照跑一遍，两边结果必须一致（jobs 5、up 规则 5、coverage 0/2）。
+- 脚本结尾打 `CHECKS=N PASS=M`；CI 那一步 `grep -qE "^CHECKS=6 PASS=6$"`，不匹配就红。
+
+### 步骤写法（不只是这一步）
+
+`build.yml` 里 16 处 `python3 … 2>&1 | tee /tmp/logs/x.log` 全部改成
+`… > /tmp/logs/x.log 2>&1; rc=$?; cat /tmp/logs/x.log; exit $rc`。实测同一段一跑就崩的代码：
+
+| 写法 | 结果 |
+| --- | --- |
+| `… 2>&1 \| tee log` | `exit=0`（崩了也绿） |
+| `… > log 2>&1; rc=$?; cat log; exit $rc` | `exit=7`（崩了就红） |
 
 ### 两个坑
 
@@ -6151,4 +6191,6 @@ python3 scripts/verify-chain-coverage.py --static-only
 - **刚重启的 Prometheus 里 `up` 是 `unknown` 不是 `0`**，那 15 秒规则没有样本。
 
 复跑：需要 9090/9093 可达、9099 与 9100 空闲（脚本会先 `kill -9` 占着这两个端口的
-监听进程——本机跑之前确认那不是你的东西）。
+监听进程——本机跑之前确认那不是你的东西）。`python3` 装没装 PyYAML 都可以；
+本机 `docker compose up -d prometheus alertmanager` 后再跑，否则 D1 的预检会几秒红
+（提示"Prometheus 里没有 YichenAlertForwardDown"）。

@@ -36,7 +36,8 @@
 
 ### 六项与实测
 
-`scripts/verify-chain-coverage.py`（6 项，本机 49 秒 / 首次 1 分 55 秒）：
+`scripts/verify-chain-coverage.py`（6 项，本机 1 分 48 秒 @ 系统 `python3` 3.9 无 PyYAML；
+最早一版 49 秒 / 首跑 1 分 55 秒，那两次数用的是装了 PyYAML 的沙箱解释器）：
 
 | 项 | 断言 | 实测 |
 | --- | --- | --- |
@@ -45,7 +46,7 @@
 | B1 | `alert-forward` 有 up 规则且**不带 bot** | 走 catch-all → local-sink |
 | B2 | 覆盖 ∪ 白名单 == 全部 job，理由不许写空话 | 5 = 5 + 0，另有 2 个没被抓的进程写明理由 |
 | C1 | 规则引用的 job 都真实存在 | 5 条，无指向空气 |
-| D1 | **行为**：真起适配器 → `up=1` → kill → `up=0` → 1 分钟后 sink 落盘收到 | 收到 `YichenAlertForwardDown` |
+| D1 | **行为**：真起适配器 → `up=1` → 基线干净 → kill → `up=0` → `startsAt` 在 kill 之后的那条 `YichenAlertForwardDown` 落到 sink | 收到，`startsAt` 晚于 kill |
 
 静态三条反证都真跑红：删规则（2/5）、带 `bot="true"`（4/5）、job 名拼错（2/5）。
 D1 也真红过一次——因为它踩到了下面第一个坑。
@@ -58,6 +59,46 @@ D1 也真红过一次——因为它踩到了下面第一个坑。
    先查 `/api/v1/rules` 有没有这条规则，没有就几秒红并提示 HUP，不再干等 240 秒。
 2. **Prometheus 刚重启时 `up` 是 `unknown` 不是 0**，规则没样本不响——15 秒空窗，认下。
 
+### 第三个坑：验收步骤自己绿了，其实没跑
+
+第一次推送（run `51561392021`，head `d8daf26`）整轮 49 分钟全绿，第 49 步也是 success。
+可它只用了 **4 秒**——而这一步里 D1 要等 `for: 1m` 过去，本机最少也要 60 秒以上。
+
+复现：系统 `python3`（3.9，没有 PyYAML）跑老版本脚本，**3.47 秒**就死在
+`ModuleNotFoundError: No module named 'yaml'`，`exit=1`。CI 的 `python3` 与它同类，
+沙箱那个恰好装了 PyYAML——**"本机能跑"这条经验在 CI 上直接失效**。
+
+退出码为什么没红，实测摆在这里（同一段一跑就崩的代码）：
+
+| 写法 | 结果 |
+| --- | --- |
+| `python3 … 2>&1 \| tee log`（老写法） | `exit=0`——崩了，步骤绿 |
+| `python3 … > log 2>&1; rc=$?; cat log; exit $rc`（新写法） | `exit=7`——崩了就红 |
+
+不再去追那个 shell 差异，直接改成不依赖 shell 语义。两项一起修：
+
+1. **脚本零第三方依赖**：三个解析器改成文本解析（`job_name` 行、按缩进扫
+   `rules.yml` 的组/规则/`labels.bot`、`exempt`/`unscraped` 段），`expr: |` 块标量单独处理
+   （`YichenServiceDown` 就是 `label_replace` 套两层）。再用 PyYAML 作对照解析一遍：
+   jobs 5 条、up 规则 5 条、coverage 全一致——正则版没解析出"看着对"的错数据。
+2. **步骤断言自证串**：脚本正常跑完才打 `CHECKS=6 PASS=6`；CI 里
+   `grep -qE "^CHECKS=6 PASS=6$"` 不匹配就红。耗时是间接证据，这一行是直接证据。
+
+### 更阴的一层：它绿了，因为告警早就在响
+
+改完去依赖后在本机跑一次，**26 秒就 6/6 绿**——`for: 1m` 根本没有过去。
+原因：`YichenAlertForwardDown` 早在上一轮 kill 后就在 firing，AM 每 `group_interval`
+重推一次，于是"sink 里出现过这个名字"成立。D1 证明的成了"它一直在响"。
+
+判据因此收紧成两条：
+
+- **基线必须干净**：起适配器 → `up=1` → 等 AM 里没有这条告警（`--wait-baseline 180`）。
+  AM 读不到不算干净（`None != False`），宁可红。
+- **只认这次 kill 引发的**：命中条目的 `startsAt` 必须 ≥ kill 时刻（-5 秒容差）。
+
+改完实测 1 分 48 秒 6/6，`startsAt=2026-12-24T11:02:26.057Z` 在 kill 之后；
+反证 `--wait-firing 5` → `exit=1`、`CHECKS=6 PASS=5`（31 秒）。
+
 ### 认下的边界
 
 - `alert-sink.py` 自己死了没人知道（它是最后的落盘口，再往上加就是"观察者的观察者的
@@ -69,6 +110,10 @@ D1 也真红过一次——因为它踩到了下面第一个坑。
 `integration-ops` 在「消息到了群里但没人管」之后新增第 49 步
 「链路上每一跳都要有人看（up 覆盖审计 · 真 kill 一次）」（`timeout-minutes: 8`），
 `timeout-minutes: 75 → 80`，诊断步骤日志清单加 sink 与适配器的两个日志。
+
+这一步同时是**写法样板**：16 处 `… 2>&1 | tee log` 全改成
+`… > log 2>&1; rc=$?; cat log; exit $rc`（不再靠 shell 语义把退出码带出来），
+136 这一步再加 `grep -qE "^CHECKS=6 PASS=6$"` 自证串断言。
 
 ## 2026-12-24（第一百三十五轮）：消息到了群里，但没人管
 
