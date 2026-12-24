@@ -28,6 +28,19 @@
 然后把 deploy/alertmanager/alertmanager.yml 的 receiver 指向 http://<host>:9100/alert。
 
 自测：加 --dry-run 后按 Alertmanager 的格式 POST 一个 payload，脚本会打印翻译结果而不发送。
+
+渠道自证（第一百三十四轮）：投递成功 ≠ 被看见。机器人被踢出群、token 过期时，
+webhook 也许还回 200 或者回一个非 0 业务码，而群里一条都没有。所以这里按渠道记账，
+并在 /metrics 暴露三个数（Prometheus 抓 :9100）：
+
+    yichen_alert_forward_delivery_total{channel,result}   成功/失败次数
+    yichen_alert_forward_last_success_seconds{channel}    最后一次真成功的 epoch 秒（从未成功为 0）
+    yichen_alert_forward_consecutive_failures{channel}    连续失败次数
+
+判据只用 last_success_seconds——它和心跳那个评估时刻一样，是个**会走的数字**；
+次数类指标会被"偶尔成功一次"骗过去，时刻不会。规则 YichenAlertChannelDead 在它
+15 分钟不往前走时触发，并用 bot="cross" 走**另一个渠道**推出去（`POST /alert?channel=dingtalk`）。
+用一个还能用的出口报告另一个出口坏了，而不是用坏掉的那个。
 """
 import argparse
 import base64
@@ -528,22 +541,96 @@ def channel_ok(channel, body):
     return True
 
 
-def deliver(payload):
+# 按渠道记账。只有真发出去（非 dry-run、非去重跳过）才计：
+# 去重跳过不是"渠道病了"，把它算进成功会让 last_success 假装在走。
+STATS = {}
+STATS_LOCK = threading.Lock()
+
+
+def stats_init(channels):
+    with STATS_LOCK:
+        for name in channels:
+            STATS[name] = {"ok": 0, "fail": 0, "lastOkAt": 0.0, "consecFail": 0}
+
+
+def stats_record(channel, ok):
+    now = time.time()
+    with STATS_LOCK:
+        row = STATS.setdefault(channel, {"ok": 0, "fail": 0, "lastOkAt": 0.0, "consecFail": 0})
+        if ok:
+            row["ok"] += 1
+            row["lastOkAt"] = now
+            row["consecFail"] = 0
+        else:
+            row["fail"] += 1
+            row["consecFail"] += 1
+
+
+def stats_snapshot():
+    with STATS_LOCK:
+        return {name: dict(row) for name, row in STATS.items()}
+
+
+def render_metrics():
+    """Prometheus 文本格式。只报配置了的渠道——没配的渠道 last_success 恒 0，会天天报警。"""
+    lines = [
+        "# HELP yichen_alert_forward_delivery_total 按渠道和结果统计的投递次数",
+        "# TYPE yichen_alert_forward_delivery_total counter",
+    ]
+    with STATS_LOCK:
+        rows = {name: dict(row) for name, row in STATS.items()}
+    for name in sorted(rows):
+        lines.append(f'yichen_alert_forward_delivery_total{{channel="{name}",result="ok"}} '
+                     f'{rows[name]["ok"]}')
+        lines.append(f'yichen_alert_forward_delivery_total{{channel="{name}",result="fail"}} '
+                     f'{rows[name]["fail"]}')
+    lines += [
+        "# HELP yichen_alert_forward_last_success_seconds 最后一次真成功的 epoch 秒（从未成功为 0）",
+        "# TYPE yichen_alert_forward_last_success_seconds gauge",
+    ]
+    for name in sorted(rows):
+        lines.append(f'yichen_alert_forward_last_success_seconds{{channel="{name}"}} '
+                     f'{rows[name]["lastOkAt"]:.3f}')
+    lines += [
+        "# HELP yichen_alert_forward_consecutive_failures 连续失败次数（成功一次即归零）",
+        "# TYPE yichen_alert_forward_consecutive_failures gauge",
+    ]
+    for name in sorted(rows):
+        lines.append(f'yichen_alert_forward_consecutive_failures{{channel="{name}"}} '
+                     f'{rows[name]["consecFail"]}')
+    # 自己的时钟，按渠道各一行。规则用"本进程的 now - 本进程的 last_success"，不用 Prometheus 的
+    # time()：容器与宿主的时钟差会让差值凭空多出几分钟（正是 126 那轮时间口径的老问题）。
+    # 带 channel 标签是必须的——PromQL 的 `and`/`-` 按完整标签集匹配，
+    # 不带它就只能 `ignoring(channel)`，而那样结果里也就没有 channel 了。
+    lines += [
+        "# HELP yichen_alert_forward_now_seconds 适配器自己的当前时间（给规则算落后用）",
+        "# TYPE yichen_alert_forward_now_seconds gauge",
+    ]
+    now = time.time()
+    for name in sorted(rows):
+        lines.append(f'yichen_alert_forward_now_seconds{{channel="{name}"}} {now:.3f}')
+    return "\n".join(lines) + "\n"
+
+
+def deliver(payload, only=None):
     """把一页告警发给所有配置的渠道，返回 (渠道串, 结果摘要)。
 
     配了几个渠道就发几个——早先这里每个分支都 return，配了 feishu+dingtalk 时钉钉
     一条也收不到，而启动日志照样打印"渠道 feishu, dingtalk"。
     任一渠道失败就抛 DeliveryError，让 Alertmanager 重试；代价是已成功的渠道会重复收到，
     宁可重复不可丢，重复的那条带同样的 startsAt，肉眼可辨。
+
+    `only` 来自 `POST /alert?channel=dingtalk`：Alertmanager 的跨通道路由用它把
+    "飞书死了"这条通知只送钉钉，免得又掉回坏掉的那个出口。
     """
     targets = []
-    if ARGS.feishu:
+    if ARGS.feishu and (not only or only == "feishu"):
         targets.append(("feishu", ARGS.feishu, build_feishu(payload)))
-    if ARGS.dingtalk:
+    if ARGS.dingtalk and (not only or only == "dingtalk"):
         targets.append(("dingtalk", ARGS.dingtalk, build_dingtalk(payload)))
     names = ",".join(name for name, _url, _msg in targets)
     if not targets:
-        return "none", "未配置 webhook"
+        return "none", ("未配置 webhook" if not only else f"渠道 {only} 未配置")
     if ARGS.dry_run:
         return names, json.dumps(targets[0][2], ensure_ascii=False)[:200]
 
@@ -557,12 +644,15 @@ def deliver(payload):
         try:
             code, body = post_json(signed_url(name, url), msg)
         except Exception as exc:  # HTTPError(4xx/5xx)、超时、连接被拒都算失败
+            stats_record(name, False)
             failed.append(f"{name}: {exc}")
             continue
         if channel_ok(name, body):
             done.append(name)
+            stats_record(name, True)
             dedupe_remember(key)
         else:
+            stats_record(name, False)
             failed.append(f"{name}: HTTP {code} 业务码非 0 {body[:100]}")
     if failed:
         raise DeliveryError("；".join(failed) + f"（已成功：{','.join(done) or '无'}"
@@ -589,9 +679,12 @@ def say(text):
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
-        if not self.path.startswith("/alert"):
+        parsed = urllib.parse.urlparse(self.path)
+        if not parsed.path.startswith("/alert"):
             self.send_error(404, "only /alert")
             return
+        # ?channel=dingtalk：AM 的跨通道路由用它把「飞书死了」只送钉钉
+        only = (urllib.parse.parse_qs(parsed.query).get("channel") or [None])[0]
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         try:
             payload = json.loads(raw)
@@ -604,12 +697,13 @@ class Handler(BaseHTTPRequestHandler):
         extra = truncated_count(payload)
         say(f"[forward] {datetime.now().strftime('%H:%M:%S')} 收到 {payload.get('status')} "
             f"{len(alert_list(payload))} 条"
+            + (f"（只发 {only}）" if only else "")
             + (f"（另有 {extra} 条被 Alertmanager 截断）" if extra else ""))
         if ARGS.dry_run or ARGS.verbose:
             say(text)
 
         try:
-            channel, result = deliver(payload)
+            channel, result = deliver(payload, only=only)
             say(f"[forward] 已投递 {channel}: {result}")
             body = {"delivered": channel, "result": result}
             if "跳过重复：" in result:
@@ -630,6 +724,14 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(body, ensure_ascii=False).encode())
 
     def do_GET(self):
+        if self.path.startswith("/metrics"):
+            data = render_metrics().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -640,7 +742,8 @@ class Handler(BaseHTTPRequestHandler):
             "dryRun": ARGS.dry_run,
             "dedupeTtl": DEDUPE_TTL,
             "dedupeFile": DEDUPE_FILE,
-        }).encode())
+            "stats": stats_snapshot(),
+        }, ensure_ascii=False).encode())
 
     def log_message(self, *args):
         pass
@@ -686,6 +789,8 @@ def main():
 
     server = ThreadingHTTPServer(("0.0.0.0", ARGS.port), Handler)
     channels = ", ".join(c for c, ok in [("feishu", ARGS.feishu), ("dingtalk", ARGS.dingtalk)] if ok) or "无"
+    # 只给配置了的渠道建账：没配的渠道 last_success 恒 0，会让规则天天报警
+    stats_init([c for c, ok in [("feishu", ARGS.feishu), ("dingtalk", ARGS.dingtalk)] if ok])
     tail = f"，去重窗口 {DEDUPE_TTL} 秒" if DEDUPE_TTL > 0 else "，未开去重"
     if DEDUPE_FILE and DEDUPE_TTL > 0:
         tail += f"，落盘 {DEDUPE_FILE}"

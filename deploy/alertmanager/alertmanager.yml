@@ -40,6 +40,17 @@ route:
       continue: true
       group_wait: 5s
       group_interval: 30s
+    # 134：渠道哑了要"用另一条渠道喊"。带 bot="cross" 的告警只给钉钉那一路
+    # （?channel=dingtalk，适配器只投这一个渠道）——而这正是"飞书这个渠道 15 分钟
+    # 没成功过"这条告警本身：它不能走飞书，否则就是"用坏掉的通道报告通道坏了"。
+    # 钉钉也哑了怎么办：纳入已知边界。两条渠道同时哑等于没有出口，
+    # 只有第三个出口（邮件/短信/电话）能兜，那是另一层的东西。
+    - matchers: ['bot="cross"']
+      receiver: group-bot-secondary
+      continue: true
+      group_wait: 5s
+      group_interval: 30s
+
     # 其余告警照旧推到宿主机上的接收端（本地验证用）。
     # 必须写"能匹配所有告警"的 catch-all：`bot!="true"` 在 alert 真的带 bot="true" 时不匹配，
     # 于是带 bot 的那条只会给 group-bot —— 想要"两份"就得有一条谁都能接住的路由。
@@ -73,6 +84,14 @@ receivers:
   - name: group-bot
     webhook_configs:
       - url: http://host.docker.internal:9100/alert
+        send_resolved: true
+
+  # 134：跨渠道告警的出口，钉死钉钉（?channel=dingtalk）。
+  # 用 URL 参数而不是再起一个适配器实例：一个进程里两套渠道的账才记得住，
+  # 而且"只发哪一路"是投递参数，不是进程参数。
+  - name: group-bot-secondary
+    webhook_configs:
+      - url: http://host.docker.internal:9100/alert?channel=dingtalk
         send_resolved: true
   #
   # 投递失败时适配器返回 502，Alertmanager 会按默认策略重试，不会静默丢告警。

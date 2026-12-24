@@ -623,3 +623,54 @@ tests:
             exp_annotations:
               summary: "死信守护进程没了"
               description: "up{job=\"watchdog-guard\"} 连续 1 分钟为 0：心跳没人接，上游真断了也不会有人喊，先把它拉起来。"
+
+  # ---------- 31. 群渠道 15 分钟没有过成功投递 ----------
+  # 134：判据是 last_success_seconds 这个"会走的数字"，不是失败次数。
+  # eval_time=10m 时 time()=600：喂 -301 算出来 901 秒（>900，响），
+  # 喂 -299 算出来 899 秒（不响）——两个用例把阈值两边各钉一次。
+  # `> 0` 那一半由 0 值用例守：从没成功过的渠道值是 0，不能因此响。
+  - interval: 1m
+    input_series:
+      - series: 'yichen_alert_forward_last_success_seconds{channel="feishu",job="alert-forward",instance="host.docker.internal:9100",env="local"}'
+        values: '99x20'
+      - series: 'yichen_alert_forward_now_seconds{channel="feishu",job="alert-forward",instance="host.docker.internal:9100",env="local"}'
+        values: '1000x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: YichenAlertChannelDead
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bot: "cross"
+              application: yichen-monitoring
+              channel: feishu
+              job: alert-forward
+              instance: host.docker.internal:9100
+              env: local
+            exp_annotations:
+              summary: "群渠道 feishu 已经 15 分钟没有过成功投递"
+              description: "yichen_alert_forward_last_success_seconds 已经 901 秒没往前走；这个渠道收不到消息了，这条通知走另一个渠道。"
+
+  - interval: 1m
+    input_series:
+      - series: 'yichen_alert_forward_last_success_seconds{channel="feishu",job="alert-forward",instance="host.docker.internal:9100",env="local"}'
+        values: '101x20'
+      - series: 'yichen_alert_forward_now_seconds{channel="feishu",job="alert-forward",instance="host.docker.internal:9100",env="local"}'
+        values: '1000x20'
+    alert_rule_test:
+      # 899 秒，还没到 900
+      - eval_time: 10m
+        alertname: YichenAlertChannelDead
+        exp_alerts: []
+
+  - interval: 1m
+    input_series:
+      - series: 'yichen_alert_forward_last_success_seconds{channel="dingtalk",job="alert-forward",instance="host.docker.internal:9100",env="local"}'
+        values: '0x20'
+      - series: 'yichen_alert_forward_now_seconds{channel="dingtalk",job="alert-forward",instance="host.docker.internal:9100",env="local"}'
+        values: '1000x20'
+    alert_rule_test:
+      # 从没成功过：`> 0` 把它挡在判据之外，不能一启动就报"渠道死了"
+      - eval_time: 10m
+        alertname: YichenAlertChannelDead
+        exp_alerts: []

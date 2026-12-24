@@ -329,3 +329,30 @@ groups:
         annotations:
           summary: "死信守护进程没了"
           description: "up{job=\"watchdog-guard\"} 连续 1 分钟为 0：心跳没人接，上游真断了也不会有人喊，先把它拉起来。"
+
+  # 投递成功 ≠ 被看见。适配器回 200 只说明 webhook 收下了：机器人被踢出群、token 过期、
+  # 群解散时，群里一条都没有，而整条链路是绿的。这一组把"渠道病了"变成指标驱动的告警，
+  # 并且刻意**换一条渠道**喊：规则带的 bot="cross" 在 alertmanager.yml 里走只发另一个渠道的
+  # receiver（?channel=dingtalk）——用坏掉的那个出口报告它自己坏了，等于没报告。
+  - name: yichen-alert-channel
+    rules:
+      # 判据是 last_success_seconds，不是失败次数：次数会被"偶尔成功一次"骗过去，
+      # 时刻不会。它和心跳那个评估时刻一样，是个会走的数字——不走就是渠道死了。
+      # `> 0` 是为了避开启动期：刚从没成功过的渠道值是 0，一算就是几十万秒。
+      # 差值用适配器自己的时钟（now_seconds）而不是 time()：容器与宿主的时钟差会让
+      # 差值凭空多出几分钟，而这条规则要判的正是"差了多少"。
+      # 差值放在左边：PromQL 的 `and` 返回左边那个样本，`$value` 才是"落后了多少秒"；
+      # 反过来写会把 last_success 的绝对值塞进文案里。
+      - alert: YichenAlertChannelDead
+        expr: |
+          (yichen_alert_forward_now_seconds - yichen_alert_forward_last_success_seconds) > 900
+          and
+          yichen_alert_forward_last_success_seconds > 0
+        for: 2m
+        labels:
+          severity: critical
+          bot: "cross"
+          application: yichen-monitoring
+        annotations:
+          summary: "群渠道 {{ $labels.channel }} 已经 15 分钟没有过成功投递"
+          description: "yichen_alert_forward_last_success_seconds 已经 {{ $value | printf \"%.0f\" }} 秒没往前走；这个渠道收不到消息了，这条通知走另一个渠道。"

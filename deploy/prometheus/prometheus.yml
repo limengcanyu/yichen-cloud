@@ -50,3 +50,14 @@ scrape_configs:
           - host.docker.internal:9101
         labels:
           env: local
+
+  # 134：群机器人适配器（scripts/alert-forward.py）坐在宿主 :9100，暴露每个渠道的
+  # last_success_seconds。抓它不是为了"它在不在"，是为了读那个会走的数字：
+  # 它不走了，说明这个渠道其实一条都发不进群（机器人被踢、token 过期、群解散）。
+  # 同样要经 host.docker.internal：容器里的 localhost 是容器自己。
+  - job_name: alert-forward
+    static_configs:
+      - targets:
+          - host.docker.internal:9100
+        labels:
+          env: local
