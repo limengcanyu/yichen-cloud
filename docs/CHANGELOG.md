@@ -1,5 +1,68 @@
 # 变更记录
 
+## 2026-12-25（第一百四十轮）：AM 里在不在，先问这是谁的
+
+139 给心跳立了 `probe` 标签。这一轮把它变成通用约定，用到所有"AM 里有没有某条告警"的判据上。
+
+### 现象
+
+三处判据直接问 AM"某条告警在不在"，查询只按 `alertname` 过滤，不分来源：
+
+| 脚本 | 判据 | 被同名探针污染时 |
+| --- | --- | --- |
+| `verify-alert-deadman.py` B3 | AM 里**查不到** `YichenAlertPipelineDead` | **假红** |
+| `verify-alert-watchdog.py` D3 | 暂停期间 AM 里**没有** `YichenPrometheusSelfDown` | **假红** |
+| `verify-alert-guard-liveness.py` B3 | AM 里**查得到** `YichenWatchdogGuardDown` | **假绿** |
+
+假绿比假红危险：假红只是多查一圈，假绿是这一项从此永远过。
+
+这不是假想：135 的升级探针就用真名 `YichenServiceDown` 灌进 AM，138 的心跳正是被它污染的——
+那一轮只修了心跳侧（按 instance 认领），"AM 里在不在"这三处没动。
+
+### 约定
+
+**任何验证脚本往 AM 灌的探针，labels 必须带 `probe="<脚本名>"`。**
+
+这条约定其实半场就在执行：`verify-alert-grouping.py`（`probe=<用例名>`）、
+`verify-alert-grouping-resolved.py`（`probe=neg-<时间戳>`）、`verify-alert-delivery-retry.py`
+（`PROBE_LABEL`）都在用。缺的是：契约没写下来、没在"在不在"判据里用、135 的探针没打标。
+
+### 判据
+
+每个脚本内加两个纯函数（保持"零依赖、各脚本自带"的风格）：
+
+| 函数 | 返回 | 用在哪 |
+| --- | --- | --- |
+| `owned(alerts)` | 不带 `probe` 标的记录 | 三处判据都只看它 |
+| `probes(alerts)` | 带 `probe` 标的记录 | 只在 detail 里报"另有 N 条探针被排除" |
+
+detail 必须打出被排除的条数——**沉默的过滤等于没有过滤**：哪天探针没打标，detail 里看不出
+"我排除了 0 条"，人会以为过滤在工作。
+
+### 实测
+
+| 编号 | 命令 | 结果 |
+| --- | --- | --- |
+| A | deadman `--inject-presence`（灌**带** probe 的同名告警） | **9/9**，B3 detail 出现"另有 1 条探针被排除" |
+| B | deadman `--inject-presence --blind-probe`（灌**不带** probe 的） | **8/9，B3 红**："AM 里居然有 1 条 YichenAlertPipelineDead" |
+| C | watchdog `--inject-presence` | **12/12**，D3 详情"另有 1 条探针被排除" |
+| D | guard-liveness `--inject-presence` | **9/9**，B3 详情"另有 1 条探针被排除" |
+| E | escalation 回归（探针新加了 probe 标） | **9/9**，升级/清账逻辑不受影响 |
+
+A 绿 + B 红成对才有意义：A 证明"带标的被排掉"，B 证明"不带标的真的会骗过判据"——这条约定
+不是美化，是判据正确性的前提。
+
+### 改动
+
+`scripts/verify-alert-deadman.py`：新增 `owned()` / `probes()` / `inject_presence()` 与
+`--inject-presence`、`--blind-probe`；B3 改看 `owned()`，detail 打排除数。
+`scripts/verify-alert-watchdog.py`：同样三个函数 + `--inject-presence`、`--blind-presence`；
+D3 改看 `owned()`。
+`scripts/verify-alert-guard-liveness.py`：同样三个函数 + `--inject-presence`；B3 的等待与判定
+都走 `owned()`，detail 打排除数。
+`scripts/verify-alert-escalation.py`：`am_fire()` 的探针加 `probe="escalation"`。
+`docs/design/am-presence-ownership.md`（新）。
+
 ## 2026-12-25（第一百三十九轮）：心跳的节拍
 
 138 认清了"谁的心跳"。这一轮问下一层：**收到的那几条，够不够像个心跳**。

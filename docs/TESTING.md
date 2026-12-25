@@ -6108,6 +6108,33 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## AM 里在不在，先问这是谁的
+
+问 AM"某条告警在不在"的判据，只能数**不带 `probe` 标签**的记录：
+
+| 脚本 | 判据 | 数上探针的后果 |
+| --- | --- | --- |
+| `verify-alert-deadman.py` B3 | AM 里查不到 `YichenAlertPipelineDead` | 假红（看起来走了 AM） |
+| `verify-alert-watchdog.py` D3 | 暂停期间 AM 里没有 `YichenPrometheusSelfDown` | 假红 |
+| `verify-alert-guard-liveness.py` B3 | AM 里查得到 `YichenWatchdogGuardDown` | **假绿**（别人的探针替它撑过） |
+
+做法：每个脚本两个纯函数，`owned()` 只留不带 `probe` 的、`probes()` 数带标的；判据用
+`owned()`，detail 里必须打"另有 N 条探针被排除"——**沉默的过滤等于没有过滤**。
+
+**约定**：任何脚本往 AM 灌的探针，labels 必须带 `probe="<脚本名>"`。已有三个脚本这么干
+（grouping、grouping-resolved、delivery-retry），139 的 `probe="route-c0"`、140 起 escalation
+的 `probe="escalation"` 也照此办理。
+
+### 反证怎么打
+
+| 开关 | 做法 | 期望 |
+| --- | --- | --- |
+| `--inject-presence` | 往 AM 灌一条**带** `probe` 标的同名告警 | 判据**仍绿**，detail 显示排除 1 条 |
+| `--inject-presence --blind-probe`（deadman）/ `--blind-presence`（watchdog） | 灌一条**不带** probe 标的同名告警 | 判据**必须红**——这是约定之前的老行为 |
+
+两个开关成对用：只测前者，可能是"判据根本没走到 AM"；只测后者，可能是"排除逻辑压根没写"。
+guard-liveness 的存在性判据只测前者（它本来就是绿，灌带标探针是为了让"排除 1 条"出现在 detail 里）。
+
 ## 心跳的节拍（间隔判据）
 
 `C1 心跳节拍`（138 时叫"心跳到达"）关心两件事：**收到几条**、**每条之间隔多久**。

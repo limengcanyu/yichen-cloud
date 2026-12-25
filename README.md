@@ -126,11 +126,11 @@ yichen-cloud
 │   ├── verify-alert-storm.py # 一次故障风暴：三十条告警 → 三十条消息，或二十条挤一条（9 项，约 40 秒）
 │   ├── verify-alert-blind.py # 监控自己瞎了两分钟，群里一个字都没有（7 项，约 4 分钟，会停 Prometheus）
 │   ├── verify-alert-watchdog.py # 监控自己瞎了谁来喊：自抓自评是循环依赖，AM 会把心跳念旧，只有注解里的评估时刻会冻住（12 项，约 7 分钟，会 pause Prometheus；心跳按"无 instance、无 probe 标"认领，C1 还判间隔在 8~60 秒，`--blind-identity` / `--inject-cadence N` 是反证开关）
-│   ├── verify-alert-guard-liveness.py # guard 自己挂了谁去喊人：Prometheus 抓它的 /metrics，kill 掉 up=0 → 规则进群（9 项，约 5 分钟，会真 kill 一次）
+│   ├── verify-alert-guard-liveness.py # guard 自己挂了谁去喊人：Prometheus 抓它的 /metrics，kill 掉 up=0 → 规则进群（9 项，约 5 分钟，会真 kill 一次；B3 只认不带 probe 标的同名告警，`--inject-presence` 是反证开关）
 │   ├── verify-alert-channel-dead.py # 投递成功≠被看见：按渠道记 last_success，哑了就让另一条渠道喊（10 项，约 90 秒，自起假机器人）
 │   ├── verify-alert-escalation.py # 消息到了群里但没人管：按时间升级、只升一次、恢复后清账；两条反证（2 分钟的不升、心跳不升）（9 项，约 90 秒，自起三件）
 │   ├── verify-chain-coverage.py # 链路上每一跳都要有人看：5 个 job 逐个对 up 规则，缺口必须登记；再真 kill 一次适配器看它会不会喊（6 项，约 1 分 50 秒，自起 sink+适配器，零第三方依赖；端口被占就红，不杀进程）
-│   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群；A0 从非 loopback 地址灌心跳、A2 从 AM 容器里探（9 项，约 4 分钟，pause Prometheus 190s）
+│   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群；A0 从非 loopback 地址灌心跳、A2 从 AM 容器里探（9 项，约 4 分钟，pause Prometheus 190s；B3 排除带 probe 标的同名探针，`--inject-presence` / `--blind-probe` 是反证开关）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
 │   ├── verify-zombie-fairness.py  # 僵尸单清理的公平性：队头清不动的单不能堵死后面的（6 项）
@@ -382,8 +382,8 @@ python3 scripts/verify-alert-eval-cost.py                       # Prometheus 算
 python3 scripts/verify-alert-storm.py                           # 往 AM 塞三十条：分组细=三十条消息，分组粗=一条只展开二十条（9 项，约 40 秒，用 9099/9100）
 python3 scripts/verify-alert-blind.py --yes                     # 停 Prometheus 110s：告警还挂着、群里静默；--flip 是「服务修好了也没人知道」的反证
 python3 scripts/verify-alert-watchdog.py --yes                  # 心跳 15s 一条、暂停 105s 它照来：只有注解里的评估时刻冻住（12 项，约 7 分钟，用 9099/9101；心跳按 alertname + 无 instance + 无 probe 标认领，C1 判两个间隔都在 8~60 秒，C0 验 AM 路由把带 instance 的挡在门外）
-python3 scripts/verify-alert-deadman.py --yes                   # 心跳断了谁喊人：超时报 alarm、绕过 AM 推群；A0 从容器会来的地址灌心跳（9 项，用 9100/9101/9102）
-python3 scripts/verify-alert-guard-liveness.py --yes           # guard 自己挂了谁喊人：Prometheus 抓 /metrics，kill 后 up=0 进群（9 项，用 9100/9101）
+python3 scripts/verify-alert-deadman.py --yes                   # 心跳断了谁喊人：超时报 alarm、绕过 AM 推群；A0 从容器会来的地址灌心跳（9 项，用 9100/9101/9102；B3 只数不带 probe 标的同名告警）
+python3 scripts/verify-alert-guard-liveness.py --yes           # guard 自己挂了谁喊人：Prometheus 抓 /metrics，kill 后 up=0 进群（9 项，用 9100/9101；B3 同样按 probe 标排除探针）
 python3 scripts/verify-alert-channel-dead.py                   # 投递成功≠被看见：断掉一个渠道只它记账，另一条渠道把通知喊出来（10 项，用 9100/9112）
 python3 scripts/verify-alert-escalation.py                     # 消息到了群里但没人管：11 分钟前的升级、2 分钟的不升、心跳不升、恢复后能再升（9 项，用 9100/9103/9113）
 python3 scripts/verify-chain-coverage.py --static-only         # 链路存活覆盖静态账：5 个 job 是否有 up 规则、缺口是否登记（不真起进程，几秒）
