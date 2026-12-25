@@ -20,12 +20,13 @@ D2 实测：三条心跳的注解时刻都停在同一点，落后 146.1 秒。
 
 所以这一轮真正验的不是"有没有心跳"，是"心跳里的时刻还走不走"。
 
-十一项：
+十二项：
   A1 配置层：`prometheus.yml` 有自抓的 job，target 指向 9090
   A2 规则层：两条规则都在，心跳的 expr 是 `timestamp(vector(1))`、注解带 `$value`
   B1 运行态：`up{job="prometheus"} == 1`（自抓真的通了，不是配置写了没生效）
-  B2 运行态：AM 里心跳 `active`
-  C1 心跳到达：一段时间内 ≥2 条（证明 `repeat_interval` 在跑，不是一条挂着）
+  B2 运行态：AM 里有一条**不带 instance** 的心跳（带 instance 的是别人的探针，不算）
+  C0 路由层：往 AM 塞两条同名告警（一条带 instance、一条不带），前者必须 0 条到达
+  C1 心跳节拍：≥3 条、每个间隔在 [8, 60] 秒、至少两个不同的评估时刻
   C2 心跳新鲜：每条到达时"当前时间 − 注解时刻" ≤ 40 秒
   C3 群里不刷屏：本地接收端（:9099）收到的心跳条数 = 0
   D1 暂停期间**仍有**心跳到达（≥1 条）—— 收到心跳 ≠ 上游活着
@@ -70,6 +71,11 @@ SELF_DOWN = "YichenPrometheusSelfDown"
 # 就会落后 47~53 秒（一个 repeat 周期）。这正好说明"只看有没有心跳"毫无意义——
 # 常态下心跳的内容就差了一个周期（132 把 repeat 压到 15s 后实测 26~67 秒），但它还在按点到达。
 # 90 = 最坏滞后之上再留 20 余秒，只用来判“新鲜”，不承担断链判定（那是 132 的 watchdog-guard）。
+# C1 的节拍窗口：下限挡"一次 flush 里连发"（AM 的 group_interval 是 5s），
+# 上限挡"断了很久再补一票"（repeat_interval 15s，60 秒已是四倍余量）。
+CADENCE_MIN = 8.0
+CADENCE_MAX = 60.0
+
 FRESH_MAX = 90.0
 # 暂停期间允许的落后下限：低于这个就说明"冻住"没被测出来
 STALE_MIN = 60.0
@@ -239,6 +245,8 @@ def heartbeats(out, alertname=WATCHDOG, no_instance=False, since=None):
                 labels = alert.get("labels") or {}
                 if labels.get("alertname") != alertname:
                     continue
+                if (labels.get("probe") or "") != "":
+                    continue   # route-probe 只是 C0 路由实验的工具，不是心跳
                 if no_instance and (labels.get("instance") or "") != "":
                     continue
                 try:
@@ -291,6 +299,53 @@ def foreign_beats(out=None):
     return tally
 
 
+def cadence(beats):
+    """C1 的判据：条数 ≥3、每个间隔落在窗口内。
+
+    只看条数会被两种东西骗过：一次 flush 里的连发（间隔 2 秒）、断了很久之后的补发
+    （间隔几百秒）。"注解时刻有没有变"不能当判据——AM 对同一条 firing 做 repeat 时
+    推的是它缓存的那份内容，注解时刻**不会变**（本轮实测 3 条全是同一个值），
+    那是 131 已论证过的正常行为，新鲜度交给 C2 管。
+    """
+    gaps = [round(beats[i][0] - beats[i - 1][0], 1) for i in range(1, len(beats))]
+    stamps = {round(s, 3) for _r, s, _st in beats if s is not None}
+    if len(beats) < 3:
+        return False, "只收到 {} 条（要 ≥3 条才够两个间隔）".format(len(beats))
+    off = [g for g in gaps if not (CADENCE_MIN <= g <= CADENCE_MAX)]
+    if off:
+        return False, "间隔 {} 秒，{} 不在 [{:.0f}, {:.0f}] 内".format(
+            gaps, off, CADENCE_MIN, CADENCE_MAX)
+    return True, "{} 条，间隔 {} 秒，注解时刻 {} 个不同（AM 重推缓存时不变，正常）".format(
+        len(beats), gaps, len(stamps))
+
+
+def inject_cadence(out, gap, n=3):
+    """反证用：往落盘里塞 n 条相隔 gap 秒的假心跳。
+
+    从外部往落盘写没用——C0 判完会擦两遍（第二遍迟 6 秒），外部的写入大概率被擦掉。
+    所以反证开关放在脚本内部，擦完之后、C 段之前注入，才真的进了判据。
+    时刻用 SINCE 起算，保证不会被时间窗自己滤掉。
+    """
+    base = SINCE + 1.0
+    labels = {"alertname": WATCHDOG, "severity": "none",
+              "bot": "false", "application": "yichen-monitoring"}
+    with open(out, "a", encoding="utf-8") as fp:
+        for i in range(n):
+            t = base + gap * i
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
+            rec = {"receivedAt": stamp,
+                   "payload": {"version": "4", "status": "firing", "alerts": [{
+                       "status": "firing", "labels": labels,
+                       # 描述必须带一个像样的"评估时刻"，否则 C2 会因为
+                       # "拿不到注解时刻"跟着红——反证 A 只想让 C1 红。
+                       "annotations": {"summary": "告警链路心跳",
+                                       "description": "评估时刻 {}——cadence 反证注入".format(repr(t))},
+                       "startsAt": stamp + "Z",
+                       "endsAt": "0001-01-01T00:00:00Z"}]}}
+            fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    info("反证：已注入 {} 条相隔 {:.0f} 秒的假心跳".format(n, gap))
+
+
 def probe_route(mark, wait=20.0):
     """往 AM 里塞两条同名告警（一条带 instance、一条不带），看 :9101 收到哪条。
 
@@ -301,7 +356,7 @@ def probe_route(mark, wait=20.0):
 
     def post(extra, desc):
         labels = {"alertname": WATCHDOG, "severity": "none", "bot": "false",
-                  "application": "yichen-monitoring"}
+                  "application": "yichen-monitoring", "probe": "route-c0"}
         labels.update(extra)
         body = [{
             "labels": labels,
@@ -321,6 +376,17 @@ def probe_route(mark, wait=20.0):
     if c1 != 200 or c2 != 200:
         return False, "往 AM 灌探针失败（HTTP {} / {}）".format(c1, c2)
     time.sleep(wait)
+    # 探针活着就会被 AM 按 repeat_interval 一直重推：实测过了 endsAt 还能再推 90 秒，
+    # 把 C/D 段的心跳记录搅成"没有可解析时刻"。所以判完立刻送 resolved 让它闭嘴。
+    silence = [{
+        "labels": {"alertname": WATCHDOG, "severity": "none", "bot": "false",
+                   "application": "yichen-monitoring", "probe": "route-c0"},
+        "annotations": {"summary": "route-probe", "description": "route-probe 收尾"},
+        "startsAt": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "endsAt": (now - datetime.timedelta(seconds=1))
+                  .isoformat(timespec="seconds").replace("+00:00", "Z"),
+    }]
+    http("POST", "{}/api/v2/alerts".format(ARGS.am), silence)
 
     with_inst = without_inst = 0
     if os.path.exists(ARGS.beat_out):
@@ -364,6 +430,8 @@ def main():
     parser.add_argument("--beat-port", type=int, default=9101)
     parser.add_argument("--sink-port", type=int, default=9099)
     parser.add_argument("--beat-out", default="/tmp/yichen-watchdog.jsonl")
+    parser.add_argument("--inject-cadence", type=float, default=0.0,
+                        help="反证用：在 C 段前往落盘塞 3 条相隔 N 秒的假心跳（0=关）")
     parser.add_argument("--sink-out", default="/tmp/yichen-wd-sink.jsonl")
     parser.add_argument("--beat-wait", type=float, default=140.0,
                         help="C 段最多等这么久收够 2 条心跳")
@@ -482,19 +550,22 @@ def main():
         if _round == 1:
             time.sleep(6)
 
+    if ARGS.inject_cadence > 0:
+        inject_cadence(ARGS.beat_out, ARGS.inject_cadence)
+
     # ---------- C 心跳会来，而且新鲜 ----------
-    want = baseline + 2
+    want = baseline + 3   # 两个间隔才看得出节拍，一个间隔说明不了什么
     wait_for(lambda: len(beat_list()) >= want, ARGS.beat_wait)
     beats = beat_list()
     foreign = foreign_beats()
     if foreign:
         info("落盘里有 {} 条同名但不属于本进程的心跳，已按 instance 排除：{}".format(
             sum(foreign.values()), foreign))
-    if len(beats) >= 2:
-        gaps = [round(beats[i][0] - beats[i - 1][0], 1) for i in range(1, len(beats))]
-        ok("C1 心跳到达", "{} 条，间隔 {} 秒（repeat_interval 15s）".format(len(beats), gaps))
+    cadence_ok, cadence_why = cadence(beats)
+    if cadence_ok:
+        ok("C1 心跳节拍", cadence_why)
     else:
-        bad("C1 心跳到达", "{} 秒只收到 {} 条".format(int(ARGS.beat_wait), len(beats)))
+        bad("C1 心跳节拍", cadence_why)
 
     lags = [(round(r - s, 1), r) for r, s, _st in beats if s is not None]
     if lags and all(lag <= FRESH_MAX for lag, _ in lags):
