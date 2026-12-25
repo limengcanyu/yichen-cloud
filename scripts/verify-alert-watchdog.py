@@ -299,6 +299,37 @@ def foreign_beats(out=None):
     return tally
 
 
+def owned(alerts):
+    """判据只认不是探针的记录：探针（带 probe 标）不是事故。"""
+    return [a for a in (alerts or []) if not (a.get("labels") or {}).get("probe")]
+
+
+def probes(alerts):
+    """带 probe 标的条数：只用来在 detail 里证明过滤真的在跑。"""
+    return [a for a in (alerts or []) if (a.get("labels") or {}).get("probe")]
+
+
+def inject_presence(alertname, blind=False):
+    """反证用：往 AM 灌一条同名告警。默认带 probe 标（该被 D3 排掉）。"""
+    now = time.time()
+    labels = {"alertname": alertname, "severity": "critical",
+              "application": "yichen-monitoring", "bot": "true"}
+    if blind:
+        labels["instance"] = "presence-probe:9999"
+    else:
+        labels["probe"] = "watchdog-presence"
+    body = [{
+        "labels": labels,
+        "annotations": {"summary": "presence 反证",
+                        "description": "verify-alert-watchdog 的 presence 反证"},
+        "startsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60)),
+        "endsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 300)),
+    }]
+    code, _body = http("POST", "{}/api/v2/alerts".format(ARGS.am), body)
+    info("反证：往 AM 灌了一条{}同名 {}（HTTP {}）".format(
+        "**不带** probe 的" if blind else "带 probe 的", alertname, code))
+
+
 def cadence(beats):
     """C1 的判据：条数 ≥3、每个间隔落在窗口内。
 
@@ -430,6 +461,10 @@ def main():
     parser.add_argument("--beat-port", type=int, default=9101)
     parser.add_argument("--sink-port", type=int, default=9099)
     parser.add_argument("--beat-out", default="/tmp/yichen-watchdog.jsonl")
+    parser.add_argument("--inject-presence", action="store_true",
+                        help="反证用：D3 前往 AM 灌一条带 probe 标的 SelfDown，看排除逻辑在不在")
+    parser.add_argument("--blind-presence", action="store_true",
+                        help="反证用：配合 --inject-presence，灌的那条**不带** probe 标（老行为）")
     parser.add_argument("--inject-cadence", type=float, default=0.0,
                         help="反证用：在 C 段前往落盘塞 3 条相隔 N 秒的假心跳（0=关）")
     parser.add_argument("--sink-out", default="/tmp/yichen-wd-sink.jsonl")
@@ -614,11 +649,15 @@ def main():
             bad("D2 只有时刻能揭穿", "落后 {} 秒，没超过 {:.0f}——时刻还在走，说明上游没停".format(
                 stale, floor))
 
-        self_down = am_alerts(SELF_DOWN)
+        if ARGS.inject_presence:
+            inject_presence(SELF_DOWN, blind=ARGS.blind_presence)
+        raw_down = am_alerts(SELF_DOWN)
+        self_down = owned(raw_down)
+        self_probes = len(probes(raw_down))
         if self_down is not None and not self_down:
             ok("D3 自抓自评救不了自己",
-               "暂停期间 Prometheus API {}、AM 里 {} 0 条".format(
-                   "超时不可达" if q_result is None else "仍可达", SELF_DOWN))
+               "暂停期间 Prometheus API {}、AM 里 {} 0 条（另有 {} 条探针被排除）".format(
+                   "超时不可达" if q_result is None else "仍可达", SELF_DOWN, self_probes))
         elif self_down:
             bad("D3 自抓自评救不了自己",
                 "AM 里出现了 {} 条 {}——它不是 Prometheus 自己评估的吗？".format(

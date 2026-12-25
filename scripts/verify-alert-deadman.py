@@ -147,6 +147,45 @@ def am_alerts(alertname):
         return None
 
 
+def owned(alerts):
+    """判据只认不是探针的记录。
+
+    任何验证脚本往 AM 灌的探针都带 probe 标签。不存在性判据（B3）要是数上了别人的同名探针，
+    就会假红——看起来"告警走了 AM"，其实那是别人灌的。
+    """
+    return [a for a in (alerts or []) if not (a.get("labels") or {}).get("probe")]
+
+
+def probes(alerts):
+    """带 probe 标签的条数：只用来在 detail 里证明"过滤真的在跑"。"""
+    return [a for a in (alerts or []) if (a.get("labels") or {}).get("probe")]
+
+
+def inject_presence(alertname, blind=False):
+    """反证用：往 AM 灌一条同名告警。
+
+    默认带 `probe` 标签（新约定，B3 该排掉它、仍判绿）；`--blind-probe` 时故意不带——
+    那正是约定之前的老行为，B3 会被它骗成红。
+    """
+    now = time.time()
+    labels = {"alertname": alertname, "severity": "critical",
+              "application": "yichen-monitoring", "bot": "true"}
+    if blind:
+        labels["instance"] = "presence-probe:9999"
+    else:
+        labels["probe"] = "deadman-presence"
+    body = [{
+        "labels": labels,
+        "annotations": {"summary": "presence 反证",
+                        "description": "verify-alert-deadman 的 presence 反证"},
+        "startsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60)),
+        "endsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 300)),
+    }]
+    code, _body = http("POST", "{}/api/v2/alerts".format(ARGS.am), body)
+    info("反证：往 AM 灌了一条{}同名 {}（HTTP {}）".format(
+        "**不带** probe 的" if blind else "带 probe 的", alertname, code))
+
+
 def am_hints():
     """A3 落了的时候，把 AM 侧的现场捞出来——不然只能靠耗时反推，那已经错过一次了。"""
     hints = []
@@ -260,6 +299,10 @@ def main():
     parser.add_argument("--resume-wait", type=float, default=60.0,
                         help="unpause 后先等 AM 自己推一回；等不到就自灌一条新鲜心跳，"
                              "别让 AM 的首包时序决定这一项的生死")
+    parser.add_argument("--inject-presence", action="store_true",
+                        help="反证用：B3 前往 AM 灌一条同名告警，看排除逻辑在不在")
+    parser.add_argument("--blind-probe", action="store_true",
+                        help="反证用：配合 --inject-presence，灌的那条**不带** probe 标（老行为）")
     parser.add_argument("--yes", action="store_true", help="会 pause 容器，必须显式确认")
     ARGS = parser.parse_args()
 
@@ -386,12 +429,19 @@ def main():
             bad("B2 真的推到了群适配器", "guard 推群={}，适配器日志命中={}".format(
                 bool(pushed), "告警链路心跳断了" in fwd_text))
 
-        bypass = am_alerts(ALERT)
-        if bypass is not None and not bypass:
-            ok("B3 没走 Alertmanager", "AM 里查不到 {}（绕过了告警链路）".format(ALERT))
+        if ARGS.inject_presence:
+            inject_presence(ALERT, blind=ARGS.blind_probe)
+        raw = am_alerts(ALERT)
+        bypass = owned(raw)
+        excl = len(probes(raw))
+        if raw is not None and not bypass:
+            ok("B3 没走 Alertmanager", "AM 里查不到 {}（绕过了告警链路），另有 {} 条探针被排除".format(
+                ALERT, excl))
         elif bypass:
-            bad("B3 没走 Alertmanager", "AM 里居然有 {} 条 {}——它不该经过 AM".format(
-                len(bypass), ALERT))
+            bad("B3 没走 Alertmanager", "AM 里居然有 {} 条 {}——它不该经过 AM{}".format(
+                len(bypass), ALERT,
+                "（其中 {} 条带 probe 标，本应被排除；先查过滤是不是没生效）".format(excl)
+                if excl else ""))
         else:
             bad("B3 没走 Alertmanager", "查 AM 失败，无法确认")
     finally:

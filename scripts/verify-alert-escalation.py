@@ -266,6 +266,8 @@ def am_fire(tag, age_minutes, alertname="YichenServiceDown", severity="critical"
             "severity": severity,
             "instance": inst(tag),
             "application": "yichen-monitoring",
+            # 探针必须带 probe 标：140 起所有"AM 里在不在"的判据都按这个标排除探针。
+            "probe": "escalation",
         },
         "annotations": {
             "summary": "升级用例 {}".format(tag),

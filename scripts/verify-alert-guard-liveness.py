@@ -160,6 +160,37 @@ def am_alerts():
         return None
 
 
+def owned(alerts):
+    """判据只认不是探针的记录：探针不是事故，存在性判据数上别人的探针就会假绿。"""
+    return [a for a in (alerts or []) if not (a.get("labels") or {}).get("probe")]
+
+
+def probes(alerts):
+    """带 probe 标的条数：只用来在 detail 里证明过滤真的在跑。"""
+    return [a for a in (alerts or []) if (a.get("labels") or {}).get("probe")]
+
+
+def inject_presence(alertname, blind=False):
+    """反证用：往 AM 灌一条同名 GuardDown。带 probe 标的那条必须被 B3 排掉。"""
+    now = time.time()
+    labels = {"alertname": alertname, "severity": "critical",
+              "application": "yichen-monitoring", "bot": "true"}
+    if blind:
+        labels["instance"] = "presence-probe:9999"
+    else:
+        labels["probe"] = "guard-presence"
+    body = [{
+        "labels": labels,
+        "annotations": {"summary": "presence 反证",
+                        "description": "verify-alert-guard-liveness 的 presence 反证"},
+        "startsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60)),
+        "endsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 300)),
+    }]
+    code, _body = http("POST", "{}/api/v2/alerts".format(ARGS.am), body)
+    info("反证：往 AM 灌了一条{}同名 {}（HTTP {}）".format(
+        "**不带** probe 的" if blind else "带 probe 的", alertname, code))
+
+
 def beat(target_port, age=5.0):
     """灌一条心跳：到达时间是现在，注解里的评估时刻是 age 秒前（精度要写全，见 132）。"""
     stamp = time.time() - age
@@ -293,6 +324,8 @@ def main():
     parser.add_argument("--scrape-wait", type=float, default=90.0)
     parser.add_argument("--fire-wait", type=float, default=200.0)
     parser.add_argument("--recover-wait", type=float, default=150.0)
+    parser.add_argument("--inject-presence", action="store_true",
+                        help="反证用：往 AM 灌一条带 probe 标、同名的 GuardDown，看 B3 会不会被它顶绿")
     parser.add_argument("--yes", action="store_true", help="会真 kill 自己起的 guard，必须显式确认")
     ARGS = parser.parse_args()
 
@@ -383,11 +416,15 @@ def main():
         bad("B2 规则响起来", "{} 秒内 ALERTS 里没有 {} 的 firing".format(int(ARGS.fire_wait), ALERT))
 
     # ---------- B3 AM 里查得到 ----------
-    got = wait_for(lambda: am_alerts() if am_alerts() else None, 60)
-    alerts = got or am_alerts() or []
+    if ARGS.inject_presence:
+        inject_presence(ALERT, blind=False)
+    got = wait_for(lambda: owned(am_alerts()), 60)
+    alerts = owned(got or am_alerts())
+    excl = len(probes(am_alerts()))
     if alerts:
-        ok("B3 AM 里查得到这条告警", "AM 里 {} 共 {} 条——它走的是正常通道（和 132 的 B3 正好相反）".format(
-            ALERT, len(alerts)))
+        ok("B3 AM 里查得到这条告警",
+           "AM 里 {} 共 {} 条——它走的是正常通道（和 132 的 B3 正好相反），另有 {} 条探针被排除".format(
+               ALERT, len(alerts), excl))
     else:
         bad("B3 AM 里查得到这条告警", "AM 里查不到 {}——Prometheus 没推过去，或路由没匹配到".format(ALERT))
 
