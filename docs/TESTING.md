@@ -6108,6 +6108,57 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 验证脚本不许替人杀进程
+
+9 个告警验证脚本要在宿主机固定端口上起假接收端/假机器人/适配器。这些端口在本机可能
+**真被占着**（用户开着的 `alert-sink` / `alert-forward` / `alert-escalate`）。以前的
+`free_port()` 是 `lsof … | xargs kill -9`，一句话打掉，日志里不提。现在分三种语义
+（详见 `docs/design/port-guard.md`）：
+
+| 场合 | 函数 | 行为 |
+| --- | --- | --- |
+| 起进程前 | `require_free(port, label)` | 被占就红，打印端口、标签、`lsof` 查询命令 |
+| 收尾清理 | `wait_port_released(port, 6s)` | 只等释放；超时打 `[INFO]`，不杀也不红 |
+| 自己上一轮留的 | `clear_own_guard(port)` | 只 kill pid 文件里记的、且确实占着该端口的那个 |
+
+涉及脚本：`verify-chain-coverage.py`、`verify-alert-escalation.py`、
+`verify-alert-guard-liveness.py`、`verify-alert-deadman.py`、
+`verify-alert-channel-dead.py`、`verify-alert-watchdog.py`、`verify-alert-span.py`。
+`verify-alert-storm.py` / `verify-alert-blind.py` 本来就是"占就红"，只统一了函数名与提示语。
+
+### 判据
+
+| 项 | 断言 | 实测 |
+| --- | --- | --- |
+| 反证 A | 占住 9099 → 跑 136 → `exit=1` 且占位进程仍在 | A1–C1 过后在 `require_free` 红 |
+| 反证 B | 占住 9103 → 跑 135 → `exit=1` 且占位进程仍在 | 提示"端口 9103（升级进程）被占用" |
+| 反证 C | 占 9101 + pid 文件写假 pid → 红，不杀 | 占位进程仍在 |
+| 正路 D | pid 文件正确时清掉自己上一轮留守的 guard | 退出码 `-9`、端口释放 |
+| 正路 | 135 九项、136 六项仍全过 | 9/9（1 分 21 秒）、6/6（1 分 52 秒） |
+
+### 怎么看一条反证是不是真的
+
+反证 A 第一次"通过"其实是假过：Prometheus 没起，136 的 `D1` 预检先红，端口守卫根本
+没被执行到。所以反证不能只看 `exit != 0`，要看清**红在哪一句**：
+
+```bash
+# 反证的正确姿势：先看红的位置，再验进程还活着
+python3 -m http.server 9099 &            # 占位（模拟别人的进程）
+PID=$(lsof -nP -iTCP:9099 -sTCP:LISTEN -t)
+python3 scripts/verify-chain-coverage.py; echo "exit=$?"   # 应在 require_free 处红
+tail -4 /dev/null; kill -0 $PID && echo "占位进程还在（对）"
+lsof -nP -iTCP:9099 -sTCP:LISTEN -t | xargs -r kill -9     # 自己清场
+```
+
+### 认下的边界
+
+- 连续跑多个脚本时，若前一个崩了留孤儿，后一个会红。这是要的行为：红里给的是
+  "先看是谁"，而不是替你杀。
+- 132（`verify-alert-guard-liveness.py`）**故意**留守 guard，pid 写
+  `/tmp/yichen-guard-liveness.pid`。之后再跑 131 会红并指路这个文件——那不是残留，
+  是别人还要用的进程。
+- `TIME_WAIT` 不算占用：那种状态没有 `LISTEN`，`connect_ex` 拿不到 0。
+
 ## 链路上还有哪一跳没人看
 
 `scripts/verify-chain-coverage.py`（6 项，本机 1 分 48 秒 @ 系统 `python3`）。
@@ -6195,7 +6246,7 @@ CI 的 `python3` 没有这个包，本机沙箱解释器恰好装了——**"本
   脚本已加预检：`/api/v1/rules` 里没有这条规则时几秒内红并直接提示 HUP。
 - **刚重启的 Prometheus 里 `up` 是 `unknown` 不是 `0`**，那 15 秒规则没有样本。
 
-复跑：需要 9090/9093 可达、9099 与 9100 空闲（脚本会先 `kill -9` 占着这两个端口的
-监听进程——本机跑之前确认那不是你的东西）。`python3` 装没装 PyYAML 都可以；
+复跑：需要 9090/9093 可达、9099 与 9100 空闲。端口被占时脚本**直接红并打出占用者**，
+不会替你杀（137 改的，见「验证脚本不许替人杀进程」）。`python3` 装没装 PyYAML 都可以；
 本机 `docker compose up -d prometheus alertmanager` 后再跑，否则 D1 的预检会几秒红
 （提示"Prometheus 里没有 YichenAlertForwardDown"）。

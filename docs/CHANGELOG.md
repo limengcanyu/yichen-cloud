@@ -1,5 +1,60 @@
 # 变更记录
 
+## 2026-12-25（第一百三十七轮）：验证脚本不许替人杀进程
+
+136 收尾时自己写下的那句 warn 成了这一轮：**"脚本会 `kill -9` 占 9099/9100 的监听进程"**。
+本机不是 CI——那上面跑着的可能就是用户正开着的 `alert-sink` / `alert-forward` / `alert-escalate`。
+
+### 为什么 kill -9 是错的
+
+| 问题 | 后果 |
+| --- | --- |
+| 本机端口上可能是真在跑的进程 | 一句话打掉，日志里不提杀了谁，跑完还以为"是我起的" |
+| 掩盖残留 | 上一步崩了留孤儿，下一步"清干净了"继续绿，孤儿账永远不出现在报告里 |
+| 免责声明当设计 | 135/136 的文档写着"跑前确认那不是你的东西"——把风险留给人记住 |
+
+而这个仓里早就有正确样板：`verify-alert-storm.py` 与 `verify-alert-blind.py` 一直是
+"占用就 `SystemExit`，把 `lsof` 命令打给人，不杀"。这一轮不是发明新范式，是把样板铺开。
+
+### 三层语义
+
+| 场合 | 函数 | 行为 |
+| --- | --- | --- |
+| 起进程前 | `require_free(port, label)` | 被占就红，打印端口 + `lsof` 查询命令 |
+| 收尾清理 | `wait_port_released(port, 6s)` | 只等释放；超时打 `[INFO]`，不杀也不红 |
+| 自己上一轮留的进程 | `clear_own_guard(port)` | 只 kill pid 文件里记的、且**确实占着这个端口**的那个 |
+
+收尾那条最容易写错：`stop_all()` / `stop_sinks()` 原来也调 `free_port`，直接改成"红"
+会让正常跑完的脚本在收尾崩掉。杀只限 `PROCS` 里自己起的进程，端口释放靠等。
+
+`clear_own_guard` 只出现在 `verify-alert-guard-liveness.py`（132）：它**故意**让 guard
+留守——否则 `up` 翻 0，1 分钟后多一条 `YichenWatchdogGuardDown` 假告警。以前靠"下一个
+脚本的 `free_port` 清掉"，现在收窄成"只认同一个 pid 文件里的那个进程"。
+
+### 七处
+
+`verify-chain-coverage.py`（9099/9100）、`verify-alert-escalation.py`（9100/9103/9113）、
+`verify-alert-guard-liveness.py`（9100/9101）、`verify-alert-deadman.py`（9100/9101/9102）、
+`verify-alert-channel-dead.py`（9100/假机器人）、`verify-alert-watchdog.py`（9101/落盘口）、
+`verify-alert-span.py`（9100，内联在 `start_adapter()` 里）。
+
+顺带：`verify-alert-deadman.py` 起 guard 前补了 `require_free(9101, …)`——9101 上如果是
+132 留守的那一个，现在会红并指路 pid 文件，而不是等到 A1"守护进程起不来"再猜。
+
+### 实测
+
+| 项 | 结果 |
+| --- | --- |
+| 反证 A：占住 9099 跑 136 | `exit=1`，A1–C1 过后在 `require_free` 红，占位进程仍在 |
+| 反证 B：占住 9103 跑 135 | `exit=1`，"端口 9103（升级进程）被占用"，占位进程仍在 |
+| 反证 C：占 9101 + 假 pid 文件 | `clear_own_guard` 红，占位进程仍在 |
+| 正路 D：pid 文件正确 | 杀掉自己上一轮留守的 guard，退出码 `-9`、端口释放 |
+| 正路 1：135 九项 | **9 / 9**，1 分 21 秒 |
+| 正路 2：136 六项 | **6 / 6**，1 分 52 秒，`CHECKS=6 PASS=6` |
+
+反证 A 第一次没验成：Prometheus 没起，`D1` 预检先红，端口守卫根本没走到。教训写进
+TESTING——反证要盯"红在哪一句"，不能只看退出码非 0。
+
 ## 2026-12-24（第一百三十六轮）：链路上还有哪一跳没人看
 
 135 之后每一环都补过了。可"这条链上一共几个进程、每个都有谁在看"从来没被**逐个数过**。

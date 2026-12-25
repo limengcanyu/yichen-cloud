@@ -129,7 +129,7 @@ yichen-cloud
 │   ├── verify-alert-guard-liveness.py # guard 自己挂了谁去喊人：Prometheus 抓它的 /metrics，kill 掉 up=0 → 规则进群（9 项，约 5 分钟，会真 kill 一次）
 │   ├── verify-alert-channel-dead.py # 投递成功≠被看见：按渠道记 last_success，哑了就让另一条渠道喊（10 项，约 90 秒，自起假机器人）
 │   ├── verify-alert-escalation.py # 消息到了群里但没人管：按时间升级、只升一次、恢复后清账；两条反证（2 分钟的不升、心跳不升）（9 项，约 90 秒，自起三件）
-│   ├── verify-chain-coverage.py # 链路上每一跳都要有人看：5 个 job 逐个对 up 规则，缺口必须登记；再真 kill 一次适配器看它会不会喊（6 项，约 1 分 50 秒，自起 sink+适配器，零第三方依赖）
+│   ├── verify-chain-coverage.py # 链路上每一跳都要有人看：5 个 job 逐个对 up 规则，缺口必须登记；再真 kill 一次适配器看它会不会喊（6 项，约 1 分 50 秒，自起 sink+适配器，零第三方依赖；端口被占就红，不杀进程）
 │   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群；A0 从非 loopback 地址灌心跳、A2 从 AM 容器里探（9 项，约 4 分钟，pause Prometheus 190s）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
 │   ├── verify-query-fairness.py   # 主动查单的公平性：预算不够时最老的单也得轮到（7 项，先暂停定时任务独占游标）
