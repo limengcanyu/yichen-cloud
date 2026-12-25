@@ -6108,6 +6108,46 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 心跳是谁的（认领判据）
+
+`verify-alert-watchdog.py` 从 `:9101` 的落盘里读心跳。判据是 **`alertname` + 没有 `instance`**，
+不是只看 `alertname`：
+
+| 记录 | labels | 认不认 |
+| --- | --- | --- |
+| Prometheus 真规则（`timestamp(vector(1))`） | 无 instance | 认 |
+| deadman / guard-liveness 灌的假心跳 | 无 instance | 认（冒充心跳是它们的本分） |
+| 135 的升级探针（真名 + `escalation-probe-f1-…:9999`） | 有 instance | **不认** |
+
+为什么不是"instance 等于某个值"：真心跳的 expr 是 `timestamp(vector(1))`，`vector(1)` 不带
+标签，**它根本没有 instance**。第一版设计就写错在这里，跑起来 B2 立刻红（`实际 instance：['-']`）。
+
+两层都生效才算过：
+
+1. **路由层**：`alertmanager.yml` 的心跳路由是
+   `matchers: ['alertname="YichenWatchdog"', 'instance=""']`。验证办法——起一个 sink 在 9101，
+   往 AM POST 两条同名告警（一条带 instance、一条不带），**带 instance 的那条必须 0 条到达**。
+2. **脚本层**：`heartbeats()` 的 `no_instance=True`，并且只认 `since`（落盘清空时刻）之后的记录。
+
+这两层都不用人工记着——脚本自己有一项 `C0 路由只放真心跳`：起好 sink 之后往 AM 同时塞
+一条带 instance、一条不带，前者必须 0 条到达、后者 ≥1 条。探针的 `endsAt` 要卡在"够 AM
+推一次、又不活到 C 段"之间（实测 15 秒），推完还要把落盘擦两遍（中间等 6 秒），否则迟到的
+推送会留一条没有数字的假心跳，把紧接着的 C2 判成"拿不到注解时刻"。
+
+### 反证怎么打
+
+| 反证 | 做法 | 期望 |
+| --- | --- | --- |
+| A 别人的记录不算 | 脚本跑着时往 `--beat-out` 追加一条带 `instance=escalation-probe-f1-inject:9999`、描述写"f1 号探针"的心跳 | 仍 **11 / 11**，日志出现"已按 instance 排除" |
+| B 判据没放宽 | 追加一条**不带 instance**、注解时刻 `0` 的心跳 | `C2 心跳新鲜` **必须红**（落后 ≈ 17.98 亿秒） |
+| C 旧行为会中招 | `--blind-identity` 跑 + 同一条 A | `C2` **必须红** |
+
+B 和 C 缺一不可：只有 A 绿，可能是"判据松到永远绿"；只有 B 红，可能是"根本没认出谁是谁"。
+
+**注入器本身也要检查。** 这一轮 B 第一次是绿的：注入器给"坏时刻"那条也带了
+`instance: localhost:9090`，被新判据挡掉了——反证被自己的判据挡掉，看起来像"判据太松"。
+先 `cat` 一眼注入进去的 labels，再判脚本。
+
 ## 验证脚本不许替人杀进程
 
 9 个告警验证脚本要在宿主机固定端口上起假接收端/假机器人/适配器。这些端口在本机可能
