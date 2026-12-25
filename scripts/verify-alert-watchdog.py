@@ -211,8 +211,16 @@ def set_pause(container, on):
 
 BEAT_NUM = re.compile(r"(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)")
 
+# 心跳的身份：alertname 只说明"哪条规则"，instance 才说明"谁评估的"。
+# 心跳的 expr 是 `timestamp(vector(1))`——`vector(1)` 没有任何标签，所以**真心跳没有
+# instance**（AM 里那条的 labels 只有 alertname/severity/bot/application）。
+# 135 的反证探针用真名 YichenWatchdog + instance escalation-probe-f1-*:9999，
+# 路由只看 alertname，它照样被推进 :9101；只按 alertname 认领就会把它当自己的心跳。
+EXPECT_NO_INSTANCE = True  # 真心跳不带 instance；带 instance 的同名告警是别人的
+SINCE = None               # 落盘清空之后的时刻：只认这之后收到的记录
 
-def heartbeats(out, alertname=WATCHDOG):
+
+def heartbeats(out, alertname=WATCHDOG, no_instance=False, since=None):
     """返回 [(收到时刻 epoch, 注解里的评估时刻 epoch 或 None, 状态)]。"""
     found = []
     if not os.path.exists(out):
@@ -228,13 +236,18 @@ def heartbeats(out, alertname=WATCHDOG):
                 continue
             payload = rec.get("payload") or {}
             for alert in payload.get("alerts") or []:
-                if (alert.get("labels") or {}).get("alertname") != alertname:
+                labels = alert.get("labels") or {}
+                if labels.get("alertname") != alertname:
+                    continue
+                if no_instance and (labels.get("instance") or "") != "":
                     continue
                 try:
                     got = datetime.datetime.fromisoformat(rec["receivedAt"])
                     recv = time.mktime(got.timetuple())
                 except (KeyError, ValueError):
                     recv = time.time()
+                if since is not None and recv < since:
+                    continue
                 desc = (alert.get("annotations") or {}).get("description") or ""
                 stamp = None
                 hit = BEAT_NUM.search(desc)
@@ -247,6 +260,92 @@ def heartbeats(out, alertname=WATCHDOG):
     return found
 
 
+def beat_list(out=None):
+    """本进程认领的心跳：同名 + 不带 instance + SINCE 之后。"""
+    return heartbeats(out or ARGS.beat_out, no_instance=EXPECT_NO_INSTANCE, since=SINCE)
+
+
+def foreign_beats(out=None):
+    """落盘里同名、但带着 instance 的条数，按 instance 归类（只用于说明）。"""
+    out = out or ARGS.beat_out
+    tally = {}
+    if not os.path.exists(out):
+        return tally
+    with open(out, encoding="utf-8") as fp:
+        for line in fp:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            for alert in (rec.get("payload") or {}).get("alerts") or []:
+                labels = alert.get("labels") or {}
+                if labels.get("alertname") != WATCHDOG:
+                    continue
+                inst = labels.get("instance") or ""
+                if not inst:
+                    continue
+                tally[inst] = tally.get(inst, 0) + 1
+    return tally
+
+
+def probe_route(mark, wait=20.0):
+    """往 AM 里塞两条同名告警（一条带 instance、一条不带），看 :9101 收到哪条。
+
+    `mark` 是落盘文件当前长度，只看这之后新写进来的记录。返回 (是否合预期, 说明)。
+    期望：带 instance 的 0 条（路由的 `instance=""` 该把它挡在门外）、不带的有 ≥1 条。
+    """
+    now = datetime.datetime.now(tz=datetime.timezone.utc)
+
+    def post(extra, desc):
+        labels = {"alertname": WATCHDOG, "severity": "none", "bot": "false",
+                  "application": "yichen-monitoring"}
+        labels.update(extra)
+        body = [{
+            "labels": labels,
+            "annotations": {"summary": "route-probe", "description": desc},
+            "startsAt": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            # 15 秒过期：AM 从收到到真推出来实测能拖到十几秒（group_wait 0s 也要排队）。
+            # 不能更久——它在 C 段之前必须已经死了，否则会按 group_interval 反复重推，
+            # 而 C 段读的是同一个落盘文件，一条没有数字的假心跳会把 C2 判成"拿不到时刻"。
+            "endsAt": (now + datetime.timedelta(seconds=15))
+                      .isoformat(timespec="seconds").replace("+00:00", "Z"),
+        }]
+        code, _resp = http("POST", "{}/api/v2/alerts".format(ARGS.am), body)
+        return code
+
+    c1 = post({"instance": "route-probe-inst:9999"}, "route-probe 带 instance")
+    c2 = post({}, "route-probe 不带 instance")
+    if c1 != 200 or c2 != 200:
+        return False, "往 AM 灌探针失败（HTTP {} / {}）".format(c1, c2)
+    time.sleep(wait)
+
+    with_inst = without_inst = 0
+    if os.path.exists(ARGS.beat_out):
+        with open(ARGS.beat_out, encoding="utf-8") as fp:
+            fp.seek(mark)
+            for line in fp:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                for alert in (rec.get("payload") or {}).get("alerts") or []:
+                    labels = alert.get("labels") or {}
+                    if labels.get("alertname") != WATCHDOG:
+                        continue
+                    if labels.get("instance") or "":
+                        with_inst += 1
+                    else:
+                        without_inst += 1
+    return (not with_inst and without_inst >= 1), \
+        "带 instance 的 {} 条（应为 0）、不带的 {} 条（应 ≥1）".format(with_inst, without_inst)
+
+
 def wait_for(fn, timeout):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -257,7 +356,7 @@ def wait_for(fn, timeout):
 
 
 def main():
-    global ARGS
+    global ARGS, EXPECT_NO_INSTANCE, SINCE
     parser = argparse.ArgumentParser()
     parser.add_argument("--am", default=os.environ.get("AM", "http://127.0.0.1:9093"))
     parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"))
@@ -272,6 +371,8 @@ def main():
                         help="D 段暂停 Prometheus 的秒数")
     parser.add_argument("--resume-wait", type=float, default=100.0)
     parser.add_argument("--yes", action="store_true", help="会 pause 容器，必须显式确认")
+    parser.add_argument("--blind-identity", action="store_true",
+                        help="反证开关：退回只按 alertname 认领（等同 137 之前的行为）")
     ARGS = parser.parse_args()
 
     if not ARGS.yes:
@@ -331,12 +432,22 @@ def main():
     else:
         bad("B1 自抓通了", "查不到 up{{job=\"prometheus\"}}=1：{}".format(err or up))
 
-    live = am_alerts(WATCHDOG) or []
-    if live:
-        ok("B2 AM 里有心跳", "{} 条，state={}".format(
-            len(live), ",".join(a["status"]["state"] for a in live)))
+    if ARGS.blind_identity:
+        EXPECT_NO_INSTANCE = False
+        info("[反证] --blind-identity：只按 alertname 认领，等同 137 之前的行为")
     else:
-        bad("B2 AM 里有心跳", "AM 里查不到 {}（规则没加载？AM 没收到？）".format(WATCHDOG))
+        info("心跳身份：alertname={} 且不带 instance".format(WATCHDOG))
+
+    live_all = am_alerts(WATCHDOG) or []
+    live = [a for a in live_all
+            if not EXPECT_NO_INSTANCE or not ((a.get("labels") or {}).get("instance"))]
+    if live:
+        ok("B2 AM 里有心跳", "{} 条不带 instance 的同名心跳（AM 里同名共 {} 条）".format(
+            len(live), len(live_all)))
+    else:
+        iname = sorted({(a.get("labels") or {}).get("instance") or "-" for a in live_all})
+        bad("B2 AM 里有心跳", "AM 里同名 {} 条，没有一条不带 instance（实际 instance：{}）".format(
+            len(live_all), iname or "无"))
 
     # ---------- 起两个接收端 ----------
     start_sink(ARGS.beat_port, ARGS.beat_out, "/tmp/yichen-wd-beat.log")
@@ -346,13 +457,39 @@ def main():
     for path in (ARGS.beat_out, ARGS.sink_out):
         with open(path, "w", encoding="utf-8"):
             pass
-    baseline = len(heartbeats(ARGS.beat_out))
+    SINCE = time.time()
+    info("只认 {:.0f} 之后收到的记录".format(SINCE))
+    baseline = len(beat_list())
     info("基线：{} 条心跳（落盘已清空）".format(baseline))
+
+    # ---------- C0 路由层：带 instance 的同名告警不该送到 :9101 ----------
+    # 心跳路由的 matcher 是 ['alertname="YichenWatchdog"', 'instance=""']。
+    # 只验脚本自己的过滤不够：路由这一层要是宽着，别的脚本造的同名探针照样会写进来。
+    mark = os.path.getsize(ARGS.beat_out) if os.path.exists(ARGS.beat_out) else 0
+    route_ok, route_detail = probe_route(mark)
+    if route_ok:
+        ok("C0 路由只放真心跳", route_detail)
+    else:
+        bad("C0 路由只放真心跳", route_detail)
+    # AM 的推送可能比 C0 的等待更晚到（实测拖到十几秒），所以擦两遍：
+    # 判定完擦一次，再等一会儿擦一次，把迟到的探针痕迹也清掉。
+    for _round in (1, 2):
+        try:
+            with open(ARGS.beat_out, "r+b") as fp:  # 把探针痕迹擦掉，C 段从干净状态起
+                fp.truncate(mark)
+        except OSError as exc:  # noqa: BLE001
+            info("擦探针痕迹失败：{}".format(exc))
+        if _round == 1:
+            time.sleep(6)
 
     # ---------- C 心跳会来，而且新鲜 ----------
     want = baseline + 2
-    wait_for(lambda: len(heartbeats(ARGS.beat_out)) >= want, ARGS.beat_wait)
-    beats = heartbeats(ARGS.beat_out)
+    wait_for(lambda: len(beat_list()) >= want, ARGS.beat_wait)
+    beats = beat_list()
+    foreign = foreign_beats()
+    if foreign:
+        info("落盘里有 {} 条同名但不属于本进程的心跳，已按 instance 排除：{}".format(
+            sum(foreign.values()), foreign))
     if len(beats) >= 2:
         gaps = [round(beats[i][0] - beats[i - 1][0], 1) for i in range(1, len(beats))]
         ok("C1 心跳到达", "{} 条，间隔 {} 秒（repeat_interval 15s）".format(len(beats), gaps))
@@ -367,14 +504,14 @@ def main():
         bad("C2 心跳新鲜", "落后 {} 秒，超过 {:.0f} 秒上限".format(
             [lag for lag, _ in lags] or "拿不到注解时刻", FRESH_MAX))
 
-    noisy = heartbeats(ARGS.sink_out)
+    noisy = beat_list(ARGS.sink_out)
     if not noisy:
         ok("C3 群里不刷屏", "本地接收端（:{}）心跳 0 条".format(ARGS.sink_port))
     else:
         bad("C3 群里不刷屏", "本地接收端收到 {} 条心跳，路由没排干净".format(len(noisy)))
 
     # ---------- D 暂停：心跳照来，但时刻冻住 ----------
-    before = len(heartbeats(ARGS.beat_out))
+    before = len(beat_list())
     t_pause = time.time()
     print("-" * 78)
     print("pause {} {:.0f} 秒".format(ARGS.prom_container, ARGS.pause))
@@ -382,7 +519,7 @@ def main():
     try:
         time.sleep(ARGS.pause)
         q_result, q_err = prom_query('up{job="prometheus"}')
-        during = heartbeats(ARGS.beat_out)[before:]
+        during = beat_list()[before:]
         t_now = time.time()
 
         if during:
@@ -424,7 +561,7 @@ def main():
 
     # ---------- E 恢复 ----------
     def fresh_again():
-        tail = heartbeats(ARGS.beat_out)[before + 1:]
+        tail = beat_list()[before + 1:]
         return [r - s for r, s, _st in tail if s is not None and r - s <= FRESH_MAX]
 
     if wait_for(lambda: bool(fresh_again()), ARGS.resume_wait):

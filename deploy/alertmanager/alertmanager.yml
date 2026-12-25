@@ -27,7 +27,13 @@ route:
     # "断了 100 秒"只有 10 秒余量——132 的 CI 就红在这上面。
     # 压到 15s：内容滞后变成 15 秒级，阈值 75 秒有三倍余量，断链 60 秒就能被发现。
     # 代价只是 :9101 每分钟收 4 条，那里没有群、没有磁盘，只有那个守护进程。
-    - matchers: ['alertname="YichenWatchdog"']
+    # 心跳只在"不带 instance"时才走这一条。心跳的 expr 是 `timestamp(vector(1))`，
+    # `vector(1)` 没有任何标签，所以真心跳的 labels 里没有 instance；
+    # 带 instance 的同名告警只能是别人造的（135 的反证探针用真名
+    # YichenWatchdog + instance escalation-probe-f1-*:9999，它就会**被这一条挡在
+    # :9101 之外**，只走下面那条 catch-all 落到 :9099）。
+    # 138 之前的写法只看 alertname，探针就被推进了心跳落盘口，读出来的是别人的数字。
+    - matchers: ['alertname="YichenWatchdog"', 'instance=""']
       receiver: watchdog
       group_wait: 0s
       group_interval: 5s
