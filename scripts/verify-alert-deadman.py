@@ -94,10 +94,36 @@ def port_busy(port):
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
-def free_port(port):
-    for pid in sh("lsof -nP -iTCP:{} -sTCP:LISTEN -t".format(port)).stdout.split():
-        sh("kill -9 {}".format(pid))
-    time.sleep(0.4)
+def _port_busy(port):
+    with socket.socket() as sock:
+        sock.settimeout(0.4)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def require_free(port, label=""):
+    """起进程前：端口被占就红，绝不 kill。理由见 docs/design/port-guard.md。
+
+    以前这里是 `lsof … | xargs kill -9`：本机跑这个脚本时会把真开着的
+    适配器 / 落盘接收端 / guard 一起打掉，日志里一个字都不提杀了谁。
+    """
+    if _port_busy(port):
+        raise SystemExit(
+            "端口 {}（{}）被占用，先看是谁再决定：\n"
+            "  lsof -nP -iTCP:{} -sTCP:LISTEN\n"
+            "确认那是上一轮的残留再 kill；本脚本不会替你杀进程。".format(
+                port, label or "验证进程", port))
+
+
+def wait_port_released(port, timeout=6.0):
+    """收拾完自己起的进程后等端口释放，超时只提示不红——杀只限于 PROCS。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _port_busy(port):
+            return True
+        time.sleep(0.3)
+    print("[INFO] 端口 {} 过了 {} 秒还没释放（自己起的进程已 kill，"
+          "可能是别人的进程或 TIME_WAIT）".format(port, int(timeout)))
+    return False
 
 
 def status_of(port):
@@ -154,7 +180,7 @@ def stop_all():
     PROCS.clear()
     if ARGS is not None:
         for port in (ARGS.fwd_port, ARGS.guard_port, ARGS.naive_port):
-            free_port(port)
+            wait_port_released(port)
 
 
 def paused(container):
@@ -252,7 +278,11 @@ def main():
     start_sink_fwd = [sys.executable, os.path.join(SCRIPTS, "alert-forward.py"),
                       "--port", str(ARGS.fwd_port), "--dry-run", "--verbose",
                       "--feishu", "http://127.0.0.1:9/none"]
-    free_port(ARGS.fwd_port)
+    require_free(ARGS.fwd_port, "群适配器")
+    # 9101 上可能是 132 故意留守的 guard（它有意不杀，见 port-guard 设计）：那不是残留，
+    # 是别人还要用的进程——这里红并指路，比"起不来再查"快。
+    require_free(ARGS.guard_port, "guard（132 留守的话见 /tmp/yichen-guard-liveness.pid）")
+    require_free(ARGS.naive_port, "naive 落盘器")
     start(start_sink_fwd, fwd_log)
     start([sys.executable, os.path.join(SCRIPTS, "watchdog-guard.py"),
            "--port", str(ARGS.guard_port), "--max-gap", str(ARGS.max_gap),

@@ -107,8 +107,8 @@ def port_busy(port: int) -> bool:
 
 def start_sink(out: Path, log: Path) -> subprocess.Popen:
     if port_busy(SINK_PORT):
-        raise SystemExit(f"端口 {SINK_PORT} 被占用，先清掉："
-                         f"lsof -nP -iTCP:{SINK_PORT} -sTCP:LISTEN -t | xargs kill -9")
+        raise SystemExit(f"端口 {SINK_PORT} 被占用，先看是谁再决定："
+                         f"lsof -nP -iTCP:{SINK_PORT} -sTCP:LISTEN -t\n 确认那是上一轮的残留再 kill；本脚本不会替你杀进程。")
     fh = log.open("w")
     proc = subprocess.Popen(
         [sys.executable, str(ROOT / "scripts/alert-sink.py"),

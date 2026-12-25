@@ -88,10 +88,20 @@ def http(method, url, body=None, timeout=10):
         return None, str(exc)
 
 
-def free_port(port):
-    for pid in sh("lsof -nP -iTCP:{} -sTCP:LISTEN -t".format(port)).stdout.split():
-        sh("kill -9 {}".format(pid))
-    time.sleep(0.4)
+def require_free(port, label=""):
+    """端口被占就红，绝不 kill。理由见 docs/design/port-guard.md。
+
+    以前这里是 `lsof … | xargs kill -9`：本机跑这个脚本时会把真开着的
+    alert-forward / alert-escalate 一起打掉，日志里一个字都不提杀了谁。
+    """
+    with socket.socket() as sock:
+        sock.settimeout(0.4)
+        if sock.connect_ex(("127.0.0.1", port)) == 0:
+            raise SystemExit(
+                "端口 {}（{}）被占用，先看是谁再决定：\n"
+                "  lsof -nP -iTCP:{} -sTCP:LISTEN\n"
+                "确认那是上一轮的残留再 kill；本脚本不会替你杀进程。".format(
+                    port, label or "验证进程", port))
 
 
 def wait_for(fn, timeout, step=1.5):
@@ -303,9 +313,9 @@ def main():
         except FileNotFoundError:
             pass
 
-    free_port(ARGS.fwd_port)
-    free_port(ARGS.esc_port)
-    free_port(ARGS.bot_port)
+    require_free(ARGS.fwd_port, "群适配器")
+    require_free(ARGS.esc_port, "升级进程")
+    require_free(ARGS.bot_port, "假机器人")
 
     BOT = FakeBot(ARGS.bot_port)
     BOT.serve()

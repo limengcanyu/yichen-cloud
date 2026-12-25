@@ -102,17 +102,20 @@ def wait_for(fn, seconds, step=2.0):
     return None
 
 
-def free_port(port):
-    """只清自己会用到的端口。占着它的是上一轮验证脚本留下的进程时，
-    `docker compose up` 之后的重跑会因为残留而假红——所以这里先收掉。"""
-    try:
-        out = subprocess.run(["lsof", "-nP", "-iTCP:{}".format(port), "-sTCP:LISTEN", "-t"],
-                             capture_output=True, text=True)
-    except FileNotFoundError:
-        info("没有 lsof，跳过 :{} 的端口清理（CI 镜像一般有）".format(port))
-        return
-    for pid in out.stdout.split():
-        subprocess.run(["kill", "-9", pid], capture_output=True)
+def require_free(port, label=""):
+    """起进程前：端口被占就红，绝不 kill。理由见 docs/design/port-guard.md。
+
+    这一版之前是 `lsof … | xargs kill -9`，136 的注释里自己写着"会 kill 9099/9100
+    占位进程"。本机跑时那可能是用户正开着的 alert-sink / alert-forward。
+    """
+    with socket.socket() as sock:
+        sock.settimeout(0.4)
+        if sock.connect_ex(("127.0.0.1", port)) == 0:
+            raise SystemExit(
+                "端口 {}（{}）被占用，先看是谁再决定：\n"
+                "  lsof -nP -iTCP:{} -sTCP:LISTEN\n"
+                "确认那是上一轮的残留再 kill；本脚本不会替你杀进程。".format(
+                    port, label or "验证进程", port))
 
 
 def scrape_value(prom, query):
@@ -431,8 +434,8 @@ def main():
             "Prometheus 里没有 YichenAlertForwardDown（已加载 {} 条）——"
             "改完 rules.yml 要 kill -HUP 1 或重启容器".format(len(loaded)))
         return finish()
-    free_port(ARGS.sink_port)
-    free_port(ARGS.fwd_port)
+    require_free(ARGS.sink_port, "落盘接收端")
+    require_free(ARGS.fwd_port, "群适配器")
     start_sink(ARGS.sink_port)
     forward = start_forward(ARGS.fwd_port, ARGS.bot_port)
     info("sink :{} 与适配器 :{} 起来了；适配器被 kill 后由它自己的 up 规则喊".format(

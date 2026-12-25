@@ -104,10 +104,11 @@ def port_busy(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def free_port(port: int, label: str) -> None:
+def require_free(port: int, label: str) -> None:
+    """端口被占就红，绝不 kill。理由见 docs/design/port-guard.md（本脚本一直是对的）。"""
     if port_busy(port):
-        raise SystemExit(f"端口 {port}（{label}）被占用，先清掉再跑：\n"
-                         f"  lsof -nP -iTCP:{port} -sTCP:LISTEN -t | xargs kill -9")
+        raise SystemExit(f"端口 {port}（{label}）被占用，先看是谁再决定：\n"
+                         f"  lsof -nP -iTCP:{port} -sTCP:LISTEN -t\n 确认那是上一轮的残留再 kill；本脚本不会替你杀进程。")
 
 
 def wait_http(port: int, path: str = "/", timeout: float = 15.0) -> bool:
@@ -364,8 +365,8 @@ def main() -> int:
     except Exception as exc:
         raise SystemExit(f"Alertmanager 不可达（{AM}）：{exc}")
 
-    free_port(SINK_PORT, "接收端")
-    free_port(FWD_PORT, "适配器")
+    require_free(SINK_PORT, "接收端")
+    require_free(FWD_PORT, "适配器")
 
     out = Path("/tmp/yichen-storm.jsonl")
     sink_log = Path("/tmp/yichen-storm-sink.log")

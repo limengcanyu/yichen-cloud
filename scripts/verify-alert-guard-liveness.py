@@ -51,6 +51,8 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 
 ALERT = "YichenWatchdogGuardDown"
 JOB = "watchdog-guard"
+# 只给自己看：留守 guard 的 pid。清理时只认这一个，别的进程一律不动。
+GUARD_PID_FILE = "/tmp/yichen-guard-liveness.pid"
 
 ARGS = None
 results = []
@@ -89,10 +91,36 @@ def http(method, url, body=None, timeout=10):
         return None, str(exc)
 
 
-def free_port(port):
-    for pid in sh("lsof -nP -iTCP:{} -sTCP:LISTEN -t".format(port)).stdout.split():
-        sh("kill -9 {}".format(pid))
-    time.sleep(0.4)
+def _port_busy(port):
+    with socket.socket() as sock:
+        sock.settimeout(0.4)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def require_free(port, label=""):
+    """起进程前：端口被占就红，绝不 kill。理由见 docs/design/port-guard.md。
+
+    以前这里是 `lsof … | xargs kill -9`：本机跑这个脚本时会把真开着的
+    适配器 / 落盘接收端 / guard 一起打掉，日志里一个字都不提杀了谁。
+    """
+    if _port_busy(port):
+        raise SystemExit(
+            "端口 {}（{}）被占用，先看是谁再决定：\n"
+            "  lsof -nP -iTCP:{} -sTCP:LISTEN\n"
+            "确认那是上一轮的残留再 kill；本脚本不会替你杀进程。".format(
+                port, label or "验证进程", port))
+
+
+def wait_port_released(port, timeout=6.0):
+    """收拾完自己起的进程后等端口释放，超时只提示不红——杀只限于 PROCS。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _port_busy(port):
+            return True
+        time.sleep(0.3)
+    print("[INFO] 端口 {} 过了 {} 秒还没释放（自己起的进程已 kill，"
+          "可能是别人的进程或 TIME_WAIT）".format(port, int(timeout)))
+    return False
 
 
 def prom(expr):
@@ -198,20 +226,46 @@ def wait_for(fn, timeout, step=2.0):
     return None
 
 
+def clear_own_guard(port):
+    """只清**自己上一轮留守**的 guard：pid 记在文件里，且那个 pid 确实占着这个端口。
+
+    别的地方一律不杀（见 docs/design/port-guard.md）。留守是 132 有意为之：
+    finally 一 kill，`up` 变 0，1 分钟后多一条假告警。以前靠"下一个脚本 free_port 掉"
+    收尾，现在改成"只认自己记过的 pid"，误杀从"任意占端口者"缩到"自己的上一个进程"。
+    """
+    try:
+        with open(GUARD_PID_FILE, encoding="utf-8") as fp:
+            pid = int(fp.read().strip())
+    except (OSError, ValueError):
+        pid = None
+    if pid and _port_busy(port):
+        holders = sh("lsof -nP -iTCP:{} -sTCP:LISTEN -t".format(port)).stdout.split()
+        if str(pid) in holders:
+            sh("kill -9 {}".format(pid))
+            info("清掉自己上一轮留守的 guard（pid {}）".format(pid))
+            time.sleep(0.4)
+    require_free(port, "guard")
+
+
 def leave_guard(guard_log):
     """脚本结束后让 guard 继续跑。
 
     否则 finally 一 kill，`up` 变 0，1 分钟后 Prometheus 会老老实实报一条
     `YichenWatchdogGuardDown`——真规则、假事故。那比没有告警更糟：后续步骤（比如
-    「停服务到群里看到要多久」）的基线里会凭空多一条无关告警。留守的进程下次被
-    131/132 的脚本 free_port 掉。
+    「停服务到群里看到要多久」）的基线里会凭空多一条无关告警。留守进程的 pid 记在
+    `GUARD_PID_FILE` 里，下次只清这一个。
     """
-    free_port(ARGS.guard_port)
+    clear_own_guard(ARGS.guard_port)
     proc = subprocess.Popen(
         [sys.executable, os.path.join(SCRIPTS, "watchdog-guard.py"),
          "--port", str(ARGS.guard_port), "--bind", "0.0.0.0",
          "--forward", "http://127.0.0.1:{}/alert".format(ARGS.fwd_port)],
         stdout=open(guard_log, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        with open(GUARD_PID_FILE, "w", encoding="utf-8") as fp:
+            fp.write(str(proc.pid))
+    except OSError:
+        pass
     info("guard 留守 :{}（pid {}）：脚本结束不该让 up 变 0，否则 1 分钟后多一条假告警".format(
         ARGS.guard_port, proc.pid))
     return proc
@@ -226,7 +280,7 @@ def stop_all():
     PROCS.clear()
     if ARGS is not None:
         for port in (ARGS.fwd_port, ARGS.guard_port):
-            free_port(port)
+            wait_port_released(port)
 
 
 def main():
@@ -258,8 +312,8 @@ def main():
         except FileNotFoundError:
             pass
 
-    free_port(ARGS.fwd_port)
-    free_port(ARGS.guard_port)
+    require_free(ARGS.fwd_port, "群适配器")
+    clear_own_guard(ARGS.guard_port)
     fwd = subprocess.Popen(
         [sys.executable, os.path.join(SCRIPTS, "alert-forward.py"),
          "--port", str(ARGS.fwd_port), "--dry-run", "--verbose",
@@ -309,7 +363,7 @@ def main():
         guard_proc.kill()
     except OSError:
         pass
-    free_port(ARGS.guard_port)
+    wait_port_released(ARGS.guard_port)
     # 注意别写成 wait_for(lambda: prom_one('up{job="x"} == 0'))：PromQL 的 `== 0` 会返回
     # 值为 0 的序列，Python 里 0.0 是假值，wait_for 会一路等到超时。
     gone = wait_for(lambda: prom_one('up{job="%s"}' % JOB) == 0, ARGS.scrape_wait)

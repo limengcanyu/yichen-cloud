@@ -34,6 +34,7 @@ F 临时路由已从 `alertmanager.yml` 摘掉并热加载（生效配置里再�
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -214,12 +215,24 @@ def container_running():
     return out.returncode == 0 and out.stdout.strip() == "true"
 
 
+def require_free(port, label=""):
+    """起进程前：端口被占就红，绝不 kill。理由见 docs/design/port-guard.md。
+
+    以前这里是 `lsof … | kill -9`：本机跑会把真开着的适配器一起打掉。
+    """
+    with socket.socket() as sock:
+        sock.settimeout(0.4)
+        if sock.connect_ex(("127.0.0.1", port)) == 0:
+            raise SystemExit(
+                "端口 {}（{}）被占用，先看是谁再决定：\n"
+                "  lsof -nP -iTCP:{} -sTCP:LISTEN\n"
+                "确认那是上一轮的残留再 kill；本脚本不会替你杀进程。".format(
+                    port, label or "验证进程", port))
+
+
 def start_adapter():
     """按 AM 路由里 group-bot 指的那个端口起适配器：--dry-run 只翻译不发群。"""
-    busy = subprocess.run(["lsof", "-nP", "-iTCP:{}".format(ADAPTER_PORT), "-sTCP:LISTEN", "-t"],
-                          capture_output=True, text=True).stdout.split()
-    for pid in busy:
-        subprocess.run(["kill", "-9", pid], capture_output=True)
+    require_free(ADAPTER_PORT, "群适配器")
     try:
         os.remove(ADAPTER_LOG)
     except OSError:

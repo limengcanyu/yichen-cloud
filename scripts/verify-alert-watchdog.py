@@ -117,11 +117,36 @@ def port_busy(port):
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
-def free_port(port):
-    out = sh("lsof -nP -iTCP:{} -sTCP:LISTEN -t".format(port)).stdout.split()
-    for pid in out:
-        sh("kill -9 {}".format(pid))
-    time.sleep(0.4)
+def _port_busy(port):
+    with socket.socket() as sock:
+        sock.settimeout(0.4)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def require_free(port, label=""):
+    """起进程前：端口被占就红，绝不 kill。理由见 docs/design/port-guard.md。
+
+    以前这里是 `lsof … | xargs kill -9`：本机跑这个脚本时会把真开着的
+    适配器 / 落盘接收端 / guard 一起打掉，日志里一个字都不提杀了谁。
+    """
+    if _port_busy(port):
+        raise SystemExit(
+            "端口 {}（{}）被占用，先看是谁再决定：\n"
+            "  lsof -nP -iTCP:{} -sTCP:LISTEN\n"
+            "确认那是上一轮的残留再 kill；本脚本不会替你杀进程。".format(
+                port, label or "验证进程", port))
+
+
+def wait_port_released(port, timeout=6.0):
+    """收拾完自己起的进程后等端口释放，超时只提示不红——杀只限于 PROCS。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not _port_busy(port):
+            return True
+        time.sleep(0.3)
+    print("[INFO] 端口 {} 过了 {} 秒还没释放（自己起的进程已 kill，"
+          "可能是别人的进程或 TIME_WAIT）".format(port, int(timeout)))
+    return False
 
 
 def prom_query(expr):
@@ -147,7 +172,7 @@ def am_alerts(alertname):
 
 
 def start_sink(port, out, log):
-    free_port(port)
+    require_free(port, "落盘接收端")
     proc = subprocess.Popen(
         [sys.executable, os.path.join(SCRIPTS, "alert-sink.py"),
          "--port", str(port), "--out", out],
@@ -168,8 +193,8 @@ def stop_sinks():
             pass
     PROCS.clear()
     if ARGS is not None:
-        free_port(ARGS.beat_port)
-        free_port(ARGS.sink_port)
+        wait_port_released(ARGS.beat_port)
+        wait_port_released(ARGS.sink_port)
 
 
 def paused(container):
