@@ -52,6 +52,21 @@ detail 必须打出被排除的条数——**沉默的过滤等于没有过滤**
 A 绿 + B 红成对才有意义：A 证明"带标的被排掉"，B 证明"不带标的真的会骗过判据"——这条约定
 不是美化，是判据正确性的前提。
 
+### CI 验收
+
+| 项 | 结果 |
+| --- | --- |
+| run | `51775993852`（head `31db82a`），**全绿 52:03** |
+| verify | 8 步 / 64 秒 |
+| A 业务链路 | 44 步 / 1084 秒 |
+| B 调度·告警·故障注入 | 62 步 / 3030 秒 |
+| 第 45 步 watchdog（**本轮改 D3**） | 201 秒 success |
+| 第 46 步 deadman（**本轮改 B3**） | 129 秒 success |
+| 第 47 步 guard-liveness（**本轮改 B3**） | 105 秒 success |
+
+三步都在 CI 上跑过、都绿，说明 `owned()` / `probes()` 在 Linux runner 的 AM（同样有历史探针残留）
+上同样成立——不是只在本地那台 AM 上碰巧没探针。
+
 ### 改动
 
 `scripts/verify-alert-deadman.py`：新增 `owned()` / `probes()` / `inject_presence()` 与
