@@ -6108,6 +6108,40 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 升级记账要跨重启
+
+147 的"每级各喊一次"只在内存里。进程一重启，AM 里还 active 的告警从第 0 级重新爬，
+**已经喊过的会被再喊一遍**（本机实测：第一进程 2 声，kill 再起后 27 秒又喊一声二级）。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--state-file` | 空 | 账落哪个文件；空 = 只存内存（147 的行为） |
+| `--state-ttl` | 86400 秒 | 文件超过这么久没更新，整份不读 |
+| `--blind-state` | 关 | 反证：不读不写 |
+
+跟踪表的键是 `fingerprint@startsAt`——同一 fingerprint 恢复后又响是**新的一次故障**，
+不许继承旧级数。写盘是原子写（`.tmp` + `os.replace`），只存 `level > 0` 的条目，
+写在 `LOCK` 外面（`save_state()` 自己会拿锁）。读不出来或写失败只记 `stateErr`，
+升级照发：方向是"读不出来就多喊"，不会少喊。
+
+### D5（`verify-alert-escalation.py` 第 13 项）
+
+同一份「刚开始」的载荷、同一个状态文件，起三次（`--after 5 --after2 20`）：
+
+| 波次 | 起法 | 期望 |
+| --- | --- | --- |
+| W1 | `--state-file state.json` | 2 声（一级 + 二级） |
+| W2 | 同参数（重启） | **0 声**，`level == 2`，`stateRestored > 0` |
+| W3 | 同参数 + `--blind-state` | **≥1 声** |
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-alert-escalation.py` | **13/13**，D5 打"第一波 2 声；重启读回 20 条账、still 第 2 级、又喊 0 声" |
+| 加 `--blind-state` | **12/13，只 D5 红**（第二波 1 声、恢复 0 条） |
+
+W3 是这一项的骨架：只测"W2 没喊"会假绿——W2 任何原因不喊（进程没起来、AM 读不到、
+载荷早过期）都算过。W3 证明"同一份载荷、同一个文件，不读账就一定会重喊"。
+
 ## 喊了一次还是没人管，就再喊一声
 
 135 的升级只喊一声：同一个 fingerprint 只升级一次（B2）。那一声如果也没被看见，
