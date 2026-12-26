@@ -27,12 +27,12 @@ D2 实测：三条心跳的注解时刻都停在同一点，落后 146.1 秒。
   B2 运行态：AM 里有一条**不带 instance** 的心跳（带 instance 的是别人的探针，不算）
   C0 路由层：往 AM 塞两条同名告警（一条带 instance、一条不带），前者必须 0 条到达
   C1 心跳节拍：≥3 条、每个间隔在 [8, 60] 秒、至少两个不同的评估时刻
-  C2 心跳新鲜：每条到达时"当前时间 − 注解时刻" ≤ 40 秒
+  C2 心跳新鲜：等到过一条 ≤ 40 秒的（AM 会重推缓存，手上这批可能都是旧的，那不是故障）
   C3 群里不刷屏：本地接收端（:9099）收到的心跳条数 = 0
   D1 暂停期间**仍有**心跳到达（≥1 条）—— 收到心跳 ≠ 上游活着
   D2 暂停期间心跳的"当前时间 − 注解时刻" > 60 秒 —— 只有这个数字能揭穿
   D3 暂停期间 AM 里没有 `YichenPrometheusSelfDown` —— 自抓自评救不了自己
-  E1 恢复后 100 秒内，心跳的时刻重新走起来（≤ 40 秒）
+  E1 恢复后 100 秒内，心跳的时刻重新走起来（有一条 ≤ 40 秒）
 
 用法：
     python3 scripts/verify-alert-watchdog.py --yes
@@ -76,7 +76,10 @@ SELF_DOWN = "YichenPrometheusSelfDown"
 CADENCE_MIN = 8.0
 CADENCE_MAX = 60.0
 
+# 新鲜度分两层：FRESH_MAX 是"没有一条是陈的"，FRESH_TIGHT 是"真的有一条是刚评估的"。
+# 只有 FRESH_MAX 时，三条全 85 秒也算新鲜——那不是新鲜，只是没到 90。
 FRESH_MAX = 90.0
+FRESH_TIGHT = 40.0
 # 暂停期间允许的落后下限：低于这个就说明"冻住"没被测出来
 STALE_MIN = 60.0
 
@@ -350,7 +353,7 @@ def cadence(beats):
         len(beats), gaps, len(stamps))
 
 
-def inject_cadence(out, gap, n=3):
+def inject_cadence(out, gap, n=3, stale=0.0):
     """反证用：往落盘里塞 n 条相隔 gap 秒的假心跳。
 
     从外部往落盘写没用——C0 判完会擦两遍（第二遍迟 6 秒），外部的写入大概率被擦掉。
@@ -362,7 +365,8 @@ def inject_cadence(out, gap, n=3):
               "bot": "false", "application": "yichen-monitoring"}
     with open(out, "a", encoding="utf-8") as fp:
         for i in range(n):
-            t = base + gap * i
+            t = base + gap * i                    # 到达时刻
+            stamp_t = t - stale                   # 注解里的评估时刻（lag = stale）
             stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
             rec = {"receivedAt": stamp,
                    "payload": {"version": "4", "status": "firing", "alerts": [{
@@ -370,11 +374,12 @@ def inject_cadence(out, gap, n=3):
                        # 描述必须带一个像样的"评估时刻"，否则 C2 会因为
                        # "拿不到注解时刻"跟着红——反证 A 只想让 C1 红。
                        "annotations": {"summary": "告警链路心跳",
-                                       "description": "评估时刻 {}——cadence 反证注入".format(repr(t))},
+                                       "description": "评估时刻 {}——cadence 反证注入".format(
+                                           repr(stamp_t))},
                        "startsAt": stamp + "Z",
                        "endsAt": "0001-01-01T00:00:00Z"}]}}
             fp.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    info("反证：已注入 {} 条相隔 {:.0f} 秒的假心跳".format(n, gap))
+    info("反证：已注入 {} 条相隔 {:.0f} 秒、注解时刻早 {:.0f} 秒的假心跳".format(n, gap, stale))
 
 
 def probe_route(mark, wait=20.0):
@@ -467,11 +472,15 @@ def main():
                         help="反证用：配合 --inject-presence，灌的那条**不带** probe 标（老行为）")
     parser.add_argument("--inject-cadence", type=float, default=0.0,
                         help="反证用：在 C 段前往落盘塞 3 条相隔 N 秒的假心跳（0=关）")
+    parser.add_argument("--inject-stale", type=float, default=0.0,
+                        help="反证用：注入的心跳里注解时刻比到达时刻早 N 秒（配 --inject-cadence）")
     parser.add_argument("--sink-out", default="/tmp/yichen-wd-sink.jsonl")
     parser.add_argument("--beat-wait", type=float, default=140.0,
                         help="C 段最多等这么久收够 2 条心跳")
     parser.add_argument("--pause", type=float, default=105.0,
                         help="D 段暂停 Prometheus 的秒数")
+    parser.add_argument("--fresh-wait", type=float, default=120.0,
+                        help="C2 等一条新鲜心跳的上限（AM 重推缓存时手上的几条可能都是旧的）")
     parser.add_argument("--resume-wait", type=float, default=100.0)
     parser.add_argument("--yes", action="store_true", help="会 pause 容器，必须显式确认")
     parser.add_argument("--blind-identity", action="store_true",
@@ -586,7 +595,7 @@ def main():
             time.sleep(6)
 
     if ARGS.inject_cadence > 0:
-        inject_cadence(ARGS.beat_out, ARGS.inject_cadence)
+        inject_cadence(ARGS.beat_out, ARGS.inject_cadence, stale=ARGS.inject_stale)
 
     # ---------- C 心跳会来，而且新鲜 ----------
     want = baseline + 3   # 两个间隔才看得出节拍，一个间隔说明不了什么
@@ -602,13 +611,24 @@ def main():
     else:
         bad("C1 心跳节拍", cadence_why)
 
-    lags = [(round(r - s, 1), r) for r, s, _st in beats if s is not None]
-    if lags and all(lag <= FRESH_MAX for lag, _ in lags):
-        ok("C2 心跳新鲜", "每条到达时注解时刻只落后 {} 秒（上限 {:.0f}）".format(
-            [lag for lag, _ in lags], FRESH_MAX))
+    # C2 不能判"手上这几条每条都新鲜"：AM 对同一条 firing 会一遍遍重推它缓存的那份内容，
+    # 手上的三条常常是同一份缓存——间隔 20 秒、lag 却是递增的（141 主路实测 [48.7, 68.7, 88.7]）。
+    # 那种情形上游是活的，只是这一批没赶上新评估。要判的是"能不能等到一条新的"。
+    def fresh_now():
+        return [round(r - s, 1) for r, s, _st in beat_list()
+                if s is not None and r - s <= FRESH_TIGHT]
+
+    got_fresh = wait_for(fresh_now, ARGS.fresh_wait)
+    lags = [round(r - s, 1) for r, s, _st in beat_list() if s is not None]
+    if got_fresh:
+        ok("C2 心跳新鲜",
+           "等到了一条 ≤{:.0f} 秒的 {}；全部 {} 秒（最旧 {:.1f} 是 AM 重推的缓存，不算故障）".format(
+               FRESH_TIGHT, fresh_now(), lags, max(lags) if lags else 0.0))
+    elif not lags:
+        bad("C2 心跳新鲜", "拿不到注解时刻——心跳的描述里没有可解析的数字")
     else:
-        bad("C2 心跳新鲜", "落后 {} 秒，超过 {:.0f} 秒上限".format(
-            [lag for lag, _ in lags] or "拿不到注解时刻", FRESH_MAX))
+        bad("C2 心跳新鲜", "{} 秒内没等到 ≤{:.0f} 秒的心跳，手上全部落后 {} 秒".format(
+            int(ARGS.fresh_wait), FRESH_TIGHT, lags))
 
     noisy = beat_list(ARGS.sink_out)
     if not noisy:
@@ -672,7 +692,7 @@ def main():
     # ---------- E 恢复 ----------
     def fresh_again():
         tail = beat_list()[before + 1:]
-        return [r - s for r, s, _st in tail if s is not None and r - s <= FRESH_MAX]
+        return [r - s for r, s, _st in tail if s is not None and r - s <= FRESH_TIGHT]
 
     if wait_for(lambda: bool(fresh_again()), ARGS.resume_wait):
         got = fresh_again()
