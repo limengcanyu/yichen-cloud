@@ -27,8 +27,22 @@ declared_extra:
   - yichen_alert_escalation_oldest_seconds
   - yichen_alert_escalation_polls_total
   - yichen_alert_escalation_last_poll_success
+  - yichen_alert_escalation_skew_seconds
+  - yichen_alert_escalation_calibrated_age_seconds
 
 whitelist:
+  - metric: yichen_alert_escalation_skew_seconds
+    reason: >-
+      本机与 Prometheus 的钟差，升级判据在减它。它回答"这个「多久没人管」是在什么前提下
+      算的"，不是一个可设阈值的量：不知道时钟时升级进程自己会按 --skew-slack 取上界，
+      再设一条规则只是同一件事报两次。
+
+  - metric: yichen_alert_escalation_calibrated_age_seconds
+    reason: >-
+      钟差校准值多久没更新，NaN 表示从没成功过。校准源就是 Prometheus，它停掉时
+      YichenAlertEscalatorDown 已经直接推群了（升级进程本身没了）；这个值涨起来只说明
+      「判据改按上界算」，那不是故障，是降级后的正常工作状态。
+
   - metric: yichen_inventory_reconcile_reconciled_total
     reason: >-
       累计修复量，回答"修了多少"而不是"有没有在修"。对账停摆由 runs_total 覆盖；

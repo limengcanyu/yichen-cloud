@@ -9,9 +9,13 @@
 飞书的群机器人没有 ack，问不到"有没有人看"。所以只能按**时间**升级：一条告警
 持续超过阈值还没恢复，就换一个出口、换一套话说一遍。三条规矩缺一不可：
 
-1. 按时间（`now - startsAt`），不按推了几次；
+1. 按时间（`now - startsAt - 钟差`），不按推了几次；
 2. 同一个 fingerprint 只升级一次（否则升级本身也变成噪声）；
 3. 恢复后清账——再响是**新的**一次故障，应该能再升级一次。
+
+145：这个减法跨了两台机器的钟，所以它自己带尺子（`--prom` 校准，见
+`docs/design/escalate-owns-its-ruler.md`）。校准未知或过期时取上界 `+--skew-slack`：
+宁可早喊一声，不肯晚喊——多一条消息可恢复，漏掉一条已经 10 分钟没人管的告警不行。
 
 用法（常驻）：
 
@@ -19,7 +23,8 @@
     scripts/alert-escalate.py --after 600 --to http://127.0.0.1:9100/alert?channel=dingtalk
 
 运维端点：
-    GET /metrics   Prometheus 文本格式（tracked / sent_total / oldest_seconds / polls_total）
+    GET /metrics   Prometheus 文本格式（tracked / sent_total / oldest_seconds / polls_total
+                   / skew_seconds / calibrated_age_seconds）
     GET /status    JSON：正在跟踪哪些、各自多久、升级过几次
     GET /health    最近一轮轮询成功即 200，连续失败则 503
 
@@ -49,6 +54,14 @@ LOCK = threading.Lock()
 TRACKED = {}
 STATS = {"sent": 0, "polls": 0, "lastPollOk": 0, "lastPollAt": 0.0, "oldest": 0.0}
 STOP = threading.Event()
+
+# 判据在减两台机器的钟：SKEW 给判据用（--inject-skew 会盖它），SKEW_REAL 是实测值
+# （任何开关都不改它，反证开关只该影响被反证的那条判据——143 的教训）。
+SKEW = 0.0
+SKEW_REAL = None
+SKEW_AT = 0.0
+SKEW_RTT = 0.0
+SKEW_ERR = ""
 
 
 def log(msg):
@@ -95,6 +108,73 @@ def is_probe(labels):
             or labels.get("severity") in PROBE_SEVERITY)
 
 
+# ---------------------------------------------------------------- 钟差校准
+def measure_skew():
+    """量本机与 Prometheus 的钟差：返回 (skew, rtt, err)。
+
+    `time()` 是 scalar，值在 `result[1]`——写成 `result[0]["value"]` 会报
+    `'float' object is not subscriptable`（144 踩过）。
+    """
+    base = time.time()
+    url = "{}/api/v1/query?{}".format(
+        ARGS.prom, urllib.parse.urlencode({"query": "time()"}))
+    try:
+        data = http_json(url, timeout=5)
+        rtt = time.time() - base
+        payload = data.get("data") or {}
+        result = payload.get("result") or []
+        if payload.get("resultType") != "scalar" or len(result) < 2:
+            return None, rtt, "time() 不是 scalar：{}".format(str(result)[:80])
+        return float(result[1]) - (base + rtt / 2.0), rtt, ""
+    except Exception as exc:  # noqa: BLE001
+        return None, time.time() - base, "{}: {}".format(type(exc).__name__, exc)
+
+
+def calibrate_once():
+    """量一次。量不到只记错、保留旧值——把它当 0 就是 145 之前的状态。"""
+    global SKEW, SKEW_REAL, SKEW_AT, SKEW_RTT, SKEW_ERR
+    if ARGS.blind_calibrate:
+        return
+    skew, rtt, err = measure_skew()
+    if skew is None:
+        SKEW_ERR = err
+        return
+    SKEW = skew
+    SKEW_REAL = skew
+    SKEW_AT = time.time()
+    SKEW_RTT = rtt
+    SKEW_ERR = ""
+
+
+def calibrate_loop():
+    while not STOP.is_set():
+        calibrate_once()
+        STOP.wait(ARGS.calibrate_interval)
+
+
+def judge_skew():
+    """这次判据能减多少：(skew 或 None, 说明)。None 表示不知道，调用方取上界。"""
+    if ARGS.blind_calibrate:
+        return None, "未校准：--blind-calibrate"
+    if SKEW_REAL is None:
+        return None, "未校准（校准源 {} 还没成功过：{}）".format(
+            ARGS.prom, SKEW_ERR or "-")
+    age_cal = time.time() - SKEW_AT
+    if age_cal > ARGS.calibrate_stale:
+        return None, "校准 {:.0f} 秒没更新（上限 {:.0f} 秒）".format(
+            age_cal, ARGS.calibrate_stale)
+    return SKEW, "钟差 {:+.3f} 秒（校准 {:.0f} 秒前）".format(SKEW, age_cal)
+
+
+def judge_age(now, started):
+    """(age, 说明)：跨机器的时间差要减钟差；不知道就取上界，宁可早喊一声。"""
+    skew, why = judge_skew()
+    if skew is None:
+        return (now - started + ARGS.skew_slack,
+                "{}，按上界 +{:.0f} 秒算".format(why, ARGS.skew_slack))
+    return now - started - skew, why
+
+
 def fetch_firing():
     """从 AM 拿 active 的告警，返回 [(fp, labels, annotations, age, startsAt)]。"""
     data = http_json("{}/api/v2/alerts".format(ARGS.am))
@@ -110,14 +190,14 @@ def fetch_firing():
         started = parse_time(alert.get("startsAt"))
         if started is None:
             continue
-        age = now - started
+        age, why = judge_age(now, started)
         if age < 0:
             # startsAt 在未来：载荷或时钟不对，这种不该拿去升级（否则一升级就是负分钟）
-            log("跳过 startsAt 在未来的告警 {}（{:.0f} 秒后）".format(
-                labels.get("alertname", "?"), -age))
+            log("跳过 startsAt 在未来的告警 {}（{:.0f} 秒后；{}）".format(
+                labels.get("alertname", "?"), -age, why))
             continue
         out.append((fingerprint(labels), labels, alert.get("annotations") or {},
-                    age, alert.get("startsAt")))
+                    age, alert.get("startsAt"), why))
     return out
 
 
@@ -165,7 +245,7 @@ def poll_once():
     now = time.time()
     seen = set()
     oldest = 0.0
-    for fp, labels, annotations, age, starts_at in firing:
+    for fp, labels, annotations, age, starts_at, why in firing:
         seen.add(fp)
         oldest = max(oldest, age)
         with LOCK:
@@ -174,18 +254,19 @@ def poll_once():
                 TRACKED[fp] = {"first": now, "escalated": 0.0, "absent": 0,
                                "alertname": labels.get("alertname", "?"),
                                "instance": labels.get("instance", ""),
-                               "age": age}
+                               "age": age, "why": why}
                 log("开始跟踪 {}（已经 {:.0f} 秒）".format(labels.get("alertname", "?"), age))
                 entry = TRACKED[fp]
             entry["absent"] = 0
             entry["age"] = age
+            entry["why"] = why
             already = entry["escalated"] > 0
         if already or age <= ARGS.after:
             continue
         payload = escalation_payload(labels, annotations, age, starts_at)
         if ARGS.dry_run:
-            log("[dry-run] 该升级 {}（{:.0f} 秒）：{} {}".format(
-                labels.get("alertname", "?"), age, labels.get("instance", "-"),
+            log("[dry-run] 该升级 {}（{:.0f} 秒；{}）：{} {}".format(
+                labels.get("alertname", "?"), age, why, labels.get("instance", "-"),
                 annotations.get("summary", "")))
             with LOCK:
                 TRACKED[fp]["escalated"] = now
@@ -198,8 +279,8 @@ def poll_once():
                 STATS["sent"] += 1
             # 日志带 instance：同一条告警名可能落在很多台上，光看名字分不清
             # 升级的到底是哪一台，验证脚本也没法按它数「只升级了一次」。
-            log("已升级 {}（{:.0f} 分钟没人管）：{} HTTP {}".format(
-                labels.get("alertname", "?"), age / 60.0,
+            log("已升级 {}（{:.0f} 分钟没人管；{}）：{} HTTP {}".format(
+                labels.get("alertname", "?"), age / 60.0, why,
                 labels.get("instance", "-"), code))
         else:
             # 不记账：没发出去就不是"升级过了"，下一轮还要再试
@@ -247,6 +328,16 @@ def render_metrics():
         "# HELP yichen_alert_escalation_last_poll_success 最近一轮读 AM 成功为 1",
         "# TYPE yichen_alert_escalation_last_poll_success gauge",
         "yichen_alert_escalation_last_poll_success {}".format(stats["lastPollOk"]),
+        "# HELP yichen_alert_escalation_skew_seconds 本机与 Prometheus 的钟差"
+        "（startsAt 是它打的，判据在减它；没校准过报 NaN）",
+        "# TYPE yichen_alert_escalation_skew_seconds gauge",
+        "yichen_alert_escalation_skew_seconds {}".format(
+            "NaN" if SKEW_REAL is None else "{:.3f}".format(SKEW_REAL)),
+        "# HELP yichen_alert_escalation_calibrated_age_seconds 钟差校准值多久没更新"
+        "（从未成功报 NaN）",
+        "# TYPE yichen_alert_escalation_calibrated_age_seconds gauge",
+        "yichen_alert_escalation_calibrated_age_seconds {}".format(
+            "NaN" if not SKEW_AT else "{:.3f}".format(time.time() - SKEW_AT)),
     ]
     return "\n".join(lines) + "\n"
 
@@ -257,6 +348,7 @@ def render_status():
         "alertname": v["alertname"],
         "instance": v["instance"],
         "ageSeconds": round(v["age"], 1),
+        "ageBasis": v.get("why", ""),
         "escalatedAt": v["escalated"],
         "absentPolls": v["absent"],
     } for v in rows.values()]
@@ -267,6 +359,14 @@ def render_status():
         "am": ARGS.am,
         "to": ARGS.to,
         "afterSeconds": ARGS.after,
+        "prom": ARGS.prom,
+        "skew": None if SKEW_REAL is None else round(SKEW_REAL, 3),
+        "skewUsed": None if judge_skew()[0] is None else round(judge_skew()[0], 3),
+        "skewBasis": judge_skew()[1],
+        "skewSlack": ARGS.skew_slack,
+        "calibrateAge": None if not SKEW_AT else round(time.time() - SKEW_AT, 1),
+        "calibrateErr": SKEW_ERR,
+        "blindCalibrate": bool(ARGS.blind_calibrate),
         "intervalSeconds": ARGS.interval,
         "polledAt": stats["lastPollAt"],
         "oldestSeconds": round(stats["oldest"], 1),
@@ -307,13 +407,17 @@ class Handler(BaseHTTPRequestHandler):
 def loop():
     log("开始轮询：AM={}，阈值 {} 秒，每 {} 秒一次，升级发往 {}".format(
         ARGS.am, ARGS.after, ARGS.interval, ARGS.to))
+    log("判据在减两台机器的钟：校准源 {}，每 {:.0f} 秒一次，超过 {:.0f} 秒没更新"
+        "按不知道算（上界 +{:.0f} 秒）{}".format(
+            ARGS.prom, ARGS.calibrate_interval, ARGS.calibrate_stale, ARGS.skew_slack,
+            "；--blind-calibrate 生效，本次不校准" if ARGS.blind_calibrate else ""))
     while not STOP.is_set():
         poll_once()
         STOP.wait(ARGS.interval)
 
 
 def main():
-    global ARGS
+    global ARGS, SKEW, SKEW_REAL, SKEW_AT
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=9103)
     parser.add_argument("--am", default=os.environ.get("AM", "http://127.0.0.1:9093"))
@@ -324,7 +428,28 @@ def main():
     parser.add_argument("--idle-clear", type=int, default=3,
                         help="连续几轮没见到就当它恢复了（默认 3）")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"),
+                        help="校准源：startsAt 是它打的，判据要减两台机器的钟差")
+    parser.add_argument("--calibrate-interval", type=float, default=60.0,
+                        help="多久量一次钟差（默认 60 秒）")
+    parser.add_argument("--calibrate-stale", type=float, default=300.0,
+                        help="校准值多久没更新就按\"不知道\"算（默认 300 秒）")
+    parser.add_argument("--skew-slack", type=float, default=5.0,
+                        help="两台机器最长差多少秒；不知道时按它取上界，宁可早喊")
+    parser.add_argument("--blind-calibrate", action="store_true",
+                        help="反证：不校准，看它会不会照旧自信地判")
+    parser.add_argument("--inject-skew", type=float, default=None,
+                        help="反证：判据按这个钟差算（真实校准不参与，SKEW_REAL 不变）")
     ARGS = parser.parse_args()
+
+    if ARGS.inject_skew is not None:
+        # 反证用：判据按注入值算，SKEW_REAL 也一起给（否则会走进"从未校准"分支）
+        SKEW = SKEW_REAL = ARGS.inject_skew
+        SKEW_AT = time.time()
+        log("钟差被 --inject-skew 固定成 {:+.3f} 秒（反证用，不访问校准源）".format(
+            ARGS.inject_skew))
+    elif not ARGS.blind_calibrate:
+        threading.Thread(target=calibrate_loop, daemon=True).start()
 
     server = ThreadingHTTPServer(("0.0.0.0", ARGS.port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

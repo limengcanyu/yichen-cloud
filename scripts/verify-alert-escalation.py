@@ -202,6 +202,16 @@ def metrics():
     return out
 
 
+def status_of(port):
+    code, body = http("GET", "http://127.0.0.1:{}/status".format(port), timeout=5)
+    if code != 200:
+        return None
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
 def status():
     code, body = http("GET", "http://127.0.0.1:{}/status".format(ARGS.esc_port), timeout=5)
     if code != 200:
@@ -298,6 +308,10 @@ def main():
     parser.add_argument("--scrape-wait", type=float, default=60.0)
     # 反向证明用：压到 60 秒，D1 那条"2 分钟前的只算刚开始"就会立刻红。
     parser.add_argument("--after", type=float, default=600.0)
+    parser.add_argument("--esc2-port", type=int, default=9105,
+                        help="D2 的钟差反证实例（--after 30 + --dry-run，不动真群）")
+    parser.add_argument("--blind-skew", action="store_true",
+                        help="反证：D2 不给第二个实例注入钟差，看 D2 会不会红")
     ARGS = parser.parse_args()
 
     # 每轮实例名都不同：AM 不会因为同 fingerprint 的新告警去改写 startsAt，
@@ -492,6 +506,95 @@ def main():
     else:
         bad("F1 反证：心跳不升级",
             "心跳被升级了 {} 次：探针排除没生效（{}）".format(f_hits, inst("f1")))
+
+    # ---------- D2 升级的 10 分钟是两台机器的 10 分钟 ----------
+    # startsAt 是 Prometheus 打的，`now - startsAt` 跨两台机器的钟。这里用独立实例
+    # （--after 30 + --dry-run，不动真群）做一对反证：正常校准下 40 秒前的告警该升，
+    # 把钟差改成 +30 秒后它就只算 10 秒、不该升。只测"不升"会假绿——任何原因不升都算过。
+    require_free(ARGS.esc2_port, "钟差反证实例")
+    skew_p_log = "/tmp/yichen-escalation-skew-p.log"
+    skew_q_log = "/tmp/yichen-escalation-skew-q.log"
+
+    def esc2(extra, logfile):
+        args = [sys.executable, os.path.join(SCRIPTS, "alert-escalate.py"),
+                "--port", str(ARGS.esc2_port), "--am", ARGS.am,
+                "--to", "http://127.0.0.1:{}/alert?channel=dingtalk".format(ARGS.fwd_port),
+                "--after", "30", "--interval", "3", "--dry-run",
+                "--calibrate-interval", "5", "--calibrate-stale", "600"]
+        args.extend(extra)
+        proc = subprocess.Popen(args, stdout=open(logfile, "a"),
+                                stderr=subprocess.STDOUT)
+        PROCS.append(proc)
+        return proc
+
+    def esc2_item(instance):
+        snap = status_of(ARGS.esc2_port)
+        if not snap:
+            return None
+        for item in snap.get("items") or []:
+            if item.get("instance") == instance:
+                return item
+        return None
+
+    def esc2_up():
+        return wait_for(lambda: status_of(ARGS.esc2_port), 20)
+
+    def esc2_gone():
+        """等端口真的释放：同一个端口要连起两个实例，不能靠 sleep 赌。"""
+        def free():
+            with socket.socket() as sock:
+                sock.settimeout(0.4)
+                return sock.connect_ex(("127.0.0.1", ARGS.esc2_port)) != 0
+        return wait_for(free, 20)
+
+    def stop_proc(proc):
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def p_escalated():
+        item = esc2_item(inst("skew-p"))
+        return item if item and item.get("escalatedAt") else None
+
+    # P：正常校准，40 秒前的那条必须升级
+    proc_p = esc2([], skew_p_log)
+    p_snap = esc2_up()
+    am_fire("skew-p", 40 / 60.0)
+    p_item = wait_for(p_escalated, 25)
+    p_skew = None if not p_snap else p_snap.get("skew")
+    stop_proc(proc_p)
+    esc2_gone()
+
+    # Q：同一份 40 秒前的载荷，判据的钟差换成 +30 秒 → 只剩 10 秒，不该升级
+    q_extra = [] if ARGS.blind_skew else ["--inject-skew", "30"]
+    proc_q = esc2(q_extra, skew_q_log)
+    esc2_up()
+    am_fire("skew-q", 40 / 60.0)
+    time.sleep(12)
+    q_item = esc2_item(inst("skew-q"))
+    stop_proc(proc_q)
+    esc2_gone()
+
+    p_age = None if not p_item else p_item.get("ageSeconds")
+    p_basis = None if not p_item else p_item.get("ageBasis")
+    q_age = None if not q_item else q_item.get("ageSeconds")
+    q_esc = None if not q_item else q_item.get("escalatedAt")
+    if p_item and p_skew is not None and q_item and not q_esc:
+        ok("D2 升级的 10 分钟是两台机器的 10 分钟",
+           "同一份「40 秒前」的告警：正常校准（钟差 {} 秒）按 {} 秒升了；"
+           "把钟差改成 +30 后只算 {} 秒，没升（阈值 30）——{}".format(
+               p_skew, p_age, q_age, p_basis or "-"))
+    else:
+        bad("D2 升级的 10 分钟是两台机器的 10 分钟",
+            "P：跟踪到={}、实测钟差={}、判据={}；Q：跟踪到={}、算成={} 秒、升级时间={}——"
+            "钟差没进判据，那条「已经 10 分钟没人管」可能差着一整分钟（日志 {} / {}）".format(
+                p_item is not None, p_skew, p_basis, q_item is not None, q_age, q_esc,
+                skew_p_log, skew_q_log))
 
     return finish()
 
