@@ -80,6 +80,22 @@ D3 的两个实例只差 `--blind-for`（只测 for）。若不拆，D2 的载�
 `scripts/verify-alert-escalation.py`：补 D3、`esc2(..., blind_for)`、`--blind-for`。
 `docs/design/age-starts-at-for.md`。
 
+### CI 验收（run `51930288653` 全绿 53:28）
+
+| job | 结论 | 耗时 |
+| --- | --- | --- |
+| 格式 + 静态检查 + 单测 | success | 1:03 |
+| 集成验证 A · 业务链路 | success | 18:00 |
+| 集成验证 B · 调度 · 告警 · 故障注入 | success | 51:59 |
+
+B 的第 49 步（escalation，11 项含 D3）**114 秒**，比 145 的 95 秒多 19 秒——
+D3 要在 `:9105` 上连起两个实例、各等一条 10 秒前的告警。第 47 步 142 秒、第 45/46 步与基线持平。
+**D3 在 CI 里第一次真跑就绿了**：CI 的 Prometheus 规则表读得到 25 条，`for` 加成生效。
+
+顺手修的一处：`verify-alert-escalation.py` 起 `alert-escalate` 时现在**显式传 `--prom`**。
+之前靠环境变量 `PROM`，CI 与本机一旦不同就是两套前提——这类"默认值恰好对"的地方
+正是这条链路前几轮反复出问题的地方。
+
 ## 2026-12-26（第一百四十五轮）：升级判据的尺子
 
 ### 现象：`--after 600` 是拍在"两机同步"上的
