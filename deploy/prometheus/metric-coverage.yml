@@ -99,8 +99,9 @@ whitelist:
 
   - metric: yichen_watchdog_gap_seconds
     reason: >-
-      最近一条心跳里评估时刻落后多少秒，starting 阶段报 -1。它是 guard 的判据输入，
-      不是给人设规则的量：同一件事已经由 YichenAlertPipelineDead 直接推群覆盖。
+      最近一条心跳里评估时刻落后多少秒，还没收到过心跳时报 NaN（原来报 -1，会和
+      「两机时钟差一秒」算出来的值重叠）。它是 guard 的判据输入，不是给人设规则的量：
+      同一件事已经由 YichenAlertPipelineDead 直接推群覆盖。
 
   - metric: yichen_watchdog_sent_total
     reason: >-
