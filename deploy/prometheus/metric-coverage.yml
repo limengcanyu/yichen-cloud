@@ -19,6 +19,8 @@ declared_extra:
   - yichen_watchdog_state
   - yichen_watchdog_beats_total
   - yichen_watchdog_gap_seconds
+  - yichen_watchdog_skew_seconds
+  - yichen_watchdog_calibrated_age_seconds
   - yichen_watchdog_sent_total
   - yichen_alert_escalation_tracked
   - yichen_alert_escalation_sent_total
@@ -102,6 +104,17 @@ whitelist:
       最近一条心跳里评估时刻落后多少秒，还没收到过心跳时报 NaN（原来报 -1，会和
       「两机时钟差一秒」算出来的值重叠）。它是 guard 的判据输入，不是给人设规则的量：
       同一件事已经由 YichenAlertPipelineDead 直接推群覆盖。
+
+  - metric: yichen_watchdog_skew_seconds
+    reason: >-
+      本机与 Prometheus 的钟差，guard 的判据在减它。它回答的是"这个判据在什么前提下成立"，
+      不是一个可设阈值的量：钟差多大算异常由守卫自己的 --clock-slack 判，重复设规则只会多一条噪音。
+
+  - metric: yichen_watchdog_calibrated_age_seconds
+    reason: >-
+      钟差校准值多久没更新，NaN 表示从没成功过。校准源就是它要保护的那个 Prometheus，
+      停掉时这个值会一直涨——但那时 YichenAlertPipelineDead 已经直接推群了（校准过期本身
+      就是它判断据之一），再设一条规则是同一件事报两次。
 
   - metric: yichen_watchdog_sent_total
     reason: >-

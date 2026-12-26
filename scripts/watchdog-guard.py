@@ -53,6 +53,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ARGS = None
 STATE = {
+    "skew": 0.0,             # 本机 - Prometheus 的钟差（校准值）
+    "calibratedAt": None,    # 上一次校准成功的时刻（None = 从没成功）
+    "calibrateErr": "",      # 上一次校准失败的原因
     "state": "starting",
     "lastBeatAt": None,      # 最后一次收到心跳的本地时刻
     "lastStamp": None,       # 心跳里带的评估时刻（epoch 秒）
@@ -125,6 +128,50 @@ def post_forward(status, description):
     return True
 
 
+def measure_skew(base):
+    """问 Prometheus 那边现在几点，返回 (它比本机快多少秒, 往返秒, 错误)。
+
+    `time()` 是 scalar：`data.result` 形如 [时间戳, "值"]，值在 [1]。
+    这条请求发向**被保护的那个 Prometheus**——它停掉时这里必然失败，所以调用方必须能退化。
+    """
+    t0 = time.time()
+    url = "{}/api/v1/query?query=time%28%29".format(base.rstrip("/"))
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            body = json.loads(resp.read().decode("utf-8", "replace"))
+        t1 = time.time()
+        prom = float(body["data"]["result"][1])
+        return prom - (t0 + t1) / 2, t1 - t0, ""
+    except (urllib.error.URLError, OSError, KeyError, IndexError,
+            TypeError, ValueError) as exc:
+        return None, 0.0, "{}: {}".format(type(exc).__name__, exc)
+
+
+def calibrate_loop():
+    """定期校准。量不到就保留上一次的值——但要让 out 面看得见它过期了。"""
+    while True:
+        if ARGS.inject_skew is not None:
+            # 反证：本机的钟差永远接近 0（143 实测 +0.00x 秒），不造一个非零值就证明不了
+            # "校准真的进了判据"。这个开关只改校准值，不碰别的。
+            with LOCK:
+                STATE["skew"] = ARGS.inject_skew
+                STATE["calibratedAt"] = time.time()
+                STATE["calibrateErr"] = ""
+            time.sleep(ARGS.calibrate_interval)
+            continue
+        skew, rtt, err = measure_skew(ARGS.prom)
+        with LOCK:
+            if skew is None:
+                STATE["calibrateErr"] = err
+                say("校准失败（保留上次 {:+.3f} 秒）：{}".format(STATE["skew"], err[:80]))
+            else:
+                STATE["skew"] = skew
+                STATE["calibratedAt"] = time.time()
+                STATE["calibrateErr"] = ""
+                say("校准完成：两机时钟差 {:+.3f} 秒（往返 {:.0f}ms）".format(skew, rtt * 1000))
+        time.sleep(ARGS.calibrate_interval)
+
+
 def judge():
     """算一次“现在算不算断”，返回 (state, gap, 说明)。"""
     now = time.time()
@@ -132,6 +179,10 @@ def judge():
         last_beat = STATE["lastBeatAt"]
         last_stamp = STATE["lastStamp"]
         naive = ARGS.naive
+        skew = 0.0 if (ARGS.blind_calibrate or ARGS.naive) else STATE["skew"]
+        calibrated_at = STATE["calibratedAt"]
+        calib_err = STATE["calibrateErr"]
+        calib_age = None if calibrated_at is None else now - calibrated_at
 
     if naive:
         anchor = last_beat
@@ -140,6 +191,14 @@ def judge():
         anchor = last_stamp
         what = "心跳里的评估时刻"
 
+    # 校准值过期就说明判据已经不知道两台机器差多少了。只判"曾经成功、后来过期"：
+    # 从没成功过（比如 Prometheus 一直没起来）时不硬报，按 0 处理并在 note 里写明。
+    if not ARGS.naive and calib_age is not None and calib_age > ARGS.calibrate_stale:
+        return "alarm", calib_age, (
+            "校准 {:.0f} 秒没更新（上限 {:.0f}）——判据已经不知道两台机器差多少，"
+            "校准源 {} 的最新错误：{}").format(
+                calib_age, ARGS.calibrate_stale, ARGS.prom, (calib_err or "无")[:60])
+
     if anchor is None:
         # 从没收到过：给一个宽限期，别刚起来就喊
         waited = now - STARTED
@@ -147,7 +206,7 @@ def judge():
             return "alarm", waited, "启动 {:.0f} 秒仍没收到任何心跳（可能是断在它起来之前）".format(waited)
         return "starting", waited, "等第一条心跳（宽限 {:.0f} 秒）".format(ARGS.grace)
 
-    gap = now - anchor
+    gap = now - anchor - skew
     if gap < -ARGS.clock_slack:
         # gap 是个减法：现在（本机）减去评估时刻（Prometheus 那台）。两台钟差一分钟，
         # gap 就常年为负，而 `gap > max_gap` 对负数永远不成立——防线哑掉时不报错，
@@ -157,7 +216,17 @@ def judge():
             what, -gap, ARGS.clock_slack)
     if gap > ARGS.max_gap:
         return "alarm", gap, "{}落后 {:.1f} 秒（上限 {:.0f}）".format(what, gap, ARGS.max_gap)
-    return "ok", gap, "{}落后 {:.1f} 秒".format(what, gap)
+    tail = ""
+    if not ARGS.naive:
+        tail = "；钟差 {:+.3f} 秒".format(skew)
+        if calib_age is None:
+            if ARGS.blind_calibrate:
+                tail += "（未校准：--blind-calibrate）"
+            else:
+                tail += "（从未校准成功：{}）".format((calib_err or "还没问过")[:40])
+        else:
+            tail += "（校准 {:.0f} 秒前）".format(calib_age)
+    return "ok", gap, "{}落后 {:.1f} 秒{}".format(what, gap, tail)
 
 
 def check_loop():
@@ -226,6 +295,11 @@ class Handler(BaseHTTPRequestHandler):
             body.update({
                 "naive": ARGS.naive,
                 "maxGap": ARGS.max_gap,
+                "skew": round(STATE["skew"], 3),
+                "blindCalibrate": ARGS.blind_calibrate,
+                "calibrateErr": STATE["calibrateErr"][:120],
+                "calibrateAge": (None if STATE["calibratedAt"] is None
+                                 else round(time.time() - STATE["calibratedAt"], 1)),
                 "grace": ARGS.grace,
                 "bind": ARGS.bind,
                 "sinceStart": round(time.time() - STARTED, 1),
@@ -266,6 +340,14 @@ class Handler(BaseHTTPRequestHandler):
             # 哨兵不能再是 -1：一台跑快一秒的钟算出来的 gap 恰好也是 -1，"还没收到过"
             # 和"两机差一秒"就分不开了（142）。NaN 不在合法值域里，负数一眼可疑。
             "yichen_watchdog_gap_seconds {}".format("NaN" if stamp is None or gap is None else gap),
+            "# HELP yichen_watchdog_skew_seconds 本机与 Prometheus 的钟差，判据在减它",
+            "# TYPE yichen_watchdog_skew_seconds gauge",
+            "yichen_watchdog_skew_seconds {}".format(round(STATE["skew"], 3)),
+            "# HELP yichen_watchdog_calibrated_age_seconds 钟差校准值多久没更新；NaN 表示从没成功",
+            "# TYPE yichen_watchdog_calibrated_age_seconds gauge",
+            "yichen_watchdog_calibrated_age_seconds {}".format(
+                "NaN" if STATE["calibratedAt"] is None
+                else round(time.time() - STATE["calibratedAt"], 1)),
             "# HELP yichen_watchdog_sent_total 推给群适配器的通知条数（firing + resolved）",
             "# TYPE yichen_watchdog_sent_total counter",
             "yichen_watchdog_sent_total {}".format(sent),
@@ -287,6 +369,17 @@ def main():
                              "Linux 上源地址不是 loopback，绑 127.0.0.1 会一条都收不到")
     parser.add_argument("--max-gap", type=float, default=120.0,
                         help="评估时刻落后超过这么多秒就判断链（实测正常状态内容滞后 47~72 秒，取 1.7 倍余量）")
+    parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"),
+                        help="校准源。问它的 time() 得到两机钟差——它同时也是本进程要保护的"
+                             "那个对象，所以它不可达时必须能退化（见 --calibrate-stale）")
+    parser.add_argument("--calibrate-interval", type=float, default=60.0,
+                        help="多久量一次钟差。别调太短：Prometheus 的 HTTP 接口不是给高频探测用的")
+    parser.add_argument("--calibrate-stale", type=float, default=300.0,
+                        help="校准值超过这么多秒没更新就判 alarm——判据已经不知道两台机器差多少")
+    parser.add_argument("--inject-skew", type=float, default=None,
+                        help="反证用：把钟差强制成这个值（不真去问 Prometheus），看判据怎么变")
+    parser.add_argument("--blind-calibrate", action="store_true",
+                        help="反证用：不校准，钟差按 0 算（142 之前的老行为）")
     parser.add_argument("--clock-slack", type=float, default=5.0,
                         help="允许评估时刻比本机快多少秒（两机时钟的正常抖动）。超过就判 alarm："
                              "此刻判据已经失去判别力，不吭声等于装成链路正常")
@@ -302,12 +395,21 @@ def main():
 
     if ARGS.naive:
         say("退化模式：只看「有没有收到」，不看内容——AM 念旧时它会被骗")
+    if ARGS.inject_skew is not None:
+        say("反证模式：钟差强制 {:+.1f} 秒（不去问 {}）".format(ARGS.inject_skew, ARGS.prom))
+        threading.Thread(target=calibrate_loop, daemon=True).start()
+    elif ARGS.blind_calibrate:
+        say("反证模式：不校准钟差，gap 按 0 偏置判（142 之前的老行为）")
+    else:
+        threading.Thread(target=calibrate_loop, daemon=True).start()
     threading.Thread(target=check_loop, daemon=True).start()
 
     server = ThreadingHTTPServer((ARGS.bind, ARGS.port), Handler)
-    say("监听 {}:{}，判据={}，上限 {:.0f} 秒、容差 -{:.0f} 秒，推 {} ".format(
-        ARGS.bind, ARGS.port, "收到时间" if ARGS.naive else "评估时刻",
-        ARGS.max_gap, ARGS.clock_slack, ARGS.forward))
+    say("监听 {}:{}，判据={}，上限 {:.0f} 秒、容差 -{:.0f} 秒，校准源 {}（每 {:.0f} 秒，"
+        "{:.0f} 秒不更新就喊），推 {}".format(
+            ARGS.bind, ARGS.port, "收到时间" if ARGS.naive else "评估时刻",
+            ARGS.max_gap, ARGS.clock_slack, "关" if ARGS.blind_calibrate else ARGS.prom,
+            ARGS.calibrate_interval, ARGS.calibrate_stale, ARGS.forward))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

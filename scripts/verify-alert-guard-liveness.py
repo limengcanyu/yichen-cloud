@@ -325,7 +325,8 @@ clock_log = "/tmp/yichen-guard-liveness-clock.log"
 def main():
     global ARGS
     parser = argparse.ArgumentParser()
-    parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"))
+    parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"),
+                        help="D3 里交给 guard 当校准源")
     parser.add_argument("--am", default=os.environ.get("AM", "http://127.0.0.1:9093"))
     parser.add_argument("--fwd-port", type=int, default=9100)
     parser.add_argument("--guard-port", type=int, default=9101)
@@ -336,6 +337,10 @@ def main():
                         help="D2 时钟反证用的独立 guard 实例端口（:9101 上有 AM 的真心跳，判不准）")
     parser.add_argument("--inject-presence", action="store_true",
                         help="反证用：往 AM 灌一条带 probe 标、同名的 GuardDown，看 B3 会不会被它顶绿")
+    parser.add_argument("--blind-calibrate", action="store_true",
+                        help="D3 反证：让 guard 不校准，校准源停掉时它就没法察觉自己的判据已经失效")
+    parser.add_argument("--prom-container", default="yichen-cloud-prometheus-1",
+                        help="D3 要 pause 它：校准源就是它，停掉时 guard 必须说出\"我不知道\"")
     parser.add_argument("--blind-clock", action="store_true",
                         help="反证用：让 D2 的实例以 --clock-slack 99999 起，看 D2 会不会红")
     parser.add_argument("--yes", action="store_true", help="会真 kill 自己起的 guard，必须显式确认")
@@ -528,6 +533,60 @@ def main():
     except OSError:
         pass
     wait_port_released(clock_port)
+
+    # ---------- D3 反证：校准源停掉时它不能装正常 ----------
+    # 校准源就是它要保护的那个 Prometheus：拿它当尺子，就得能在它停掉时说出"我不知道
+    # 两台机器差多少"。这里用独立实例（不同端口、不同 stale 阈值），并且用 try/finally
+    # 保证一定 unpause——否则后面所有步骤都会看到一台被冻住的 Prometheus。
+    require_free(clock_port, "校准反证实例")
+    cal_args = [sys.executable, os.path.join(SCRIPTS, "watchdog-guard.py"),
+                "--port", str(clock_port), "--bind", "127.0.0.1",
+                "--forward", "http://127.0.0.1:{}/alert".format(ARGS.fwd_port),
+                "--prom", ARGS.prom, "--grace", "3", "--interval", "1", "--max-gap", "120",
+                "--calibrate-interval", "2", "--calibrate-stale", "15"]
+    if ARGS.blind_calibrate:
+        cal_args.append("--blind-calibrate")
+    cal_proc = subprocess.Popen(
+        cal_args,
+        stdout=open(clock_log, "a"), stderr=subprocess.STDOUT)
+    PROCS.append(cal_proc)
+    wait_for(lambda: http("GET", "http://127.0.0.1:{}/status".format(clock_port), timeout=2)[0] == 200, 20)
+
+    def cal_age():
+        code, body = http("GET", "http://127.0.0.1:{}/metrics".format(clock_port), timeout=5)
+        return None if code != 200 else guard_metric_from(body, "yichen_watchdog_calibrated_age_seconds")
+
+    def calibrated_ok():
+        age = cal_age()
+        return age is not None and age == age      # NaN != NaN：没校准过就是 NaN
+
+    calibrated = wait_for(calibrated_ok, 15)
+    beat(clock_port, age=5.0)
+    ok_before = wait_for(lambda: clock_state("ok") == 1, 20)
+    paused = False
+    try:
+        sh("docker pause {}".format(ARGS.prom_container))
+        paused = True
+        gone = wait_for(lambda: clock_state("alarm") == 1, 40)
+        note3 = clock_note()
+        age3 = cal_age()
+    finally:
+        if paused:
+            sh("docker unpause {}".format(ARGS.prom_container))
+    try:
+        cal_proc.kill()
+    except OSError:
+        pass
+    wait_port_released(clock_port)
+
+    if calibrated and ok_before and gone and "校准" in note3:
+        ok("D3 校准源停掉时它不能装正常",
+           "Prometheus pause 期间判 alarm，note：{}（校准年龄 {:.0f} 秒）".format(note3, age3 or -1))
+    else:
+        bad("D3 校准源停掉时它不能装正常",
+            "校准年龄读数={}、pause 前 ok={}、pause 后 alarm={}，note：{}——"
+            "尺子被冻住时它还在用旧值判，就没人知道判据已经不准了".format(
+                calibrated is not None, bool(ok_before), bool(gone), note3 or "读不到"))
 
     if fut and "未来" in note and back:
         ok("D2 时钟跑快时判据不能哑",
