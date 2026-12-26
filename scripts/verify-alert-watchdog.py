@@ -27,7 +27,9 @@ D2 实测：三条心跳的注解时刻都停在同一点，落后 146.1 秒。
   B2 运行态：AM 里有一条**不带 instance** 的心跳（带 instance 的是别人的探针，不算）
   C0 路由层：往 AM 塞两条同名告警（一条带 instance、一条不带），前者必须 0 条到达
   C1 心跳节拍：≥3 条、每个间隔在 [8, 60] 秒、至少两个不同的评估时刻
-  C2 心跳新鲜：等到过一条 ≤ 40 秒的（AM 会重推缓存，手上这批可能都是旧的，那不是故障）
+  C2 心跳新鲜：等到过一条 ≤ 40 秒的（AM 会重推缓存，手上这批可能都是旧的，那不是故障）。
+              秒级阈值都建立在"两机同步"上，所以先量钟差（Prometheus 的 `time()`）：容差内
+              按 `lag - skew` 判，容差外（> 5 秒）直接拒判——偏 60 秒的钟差面前 40 秒没有意义
   C3 群里不刷屏：本地接收端（:9099）收到的心跳条数 = 0
   D1 暂停期间**仍有**心跳到达（≥1 条）—— 收到心跳 ≠ 上游活着
   D2 暂停期间心跳的"当前时间 − 注解时刻" > 60 秒 —— 只有这个数字能揭穿
@@ -36,6 +38,10 @@ D2 实测：三条心跳的注解时刻都停在同一点，落后 146.1 秒。
 
 用法：
     python3 scripts/verify-alert-watchdog.py --yes
+
+反证开关：`--inject-skew N`（假装 Prometheus 快 N 秒）、`--inject-cadence N` /
+`--inject-stale S`（假心跳）、`--inject-presence` / `--blind-presence`（D3 探针）、
+`--blind-identity`（退回只按 alertname 认领）。
 
 需要：Prometheus 9090、Alertmanager 9093、宿主机 9099 与 9101 空闲、
 `yichen-cloud-prometheus-1` 容器在跑。会 pause / unpause 它，`finally` 兜底。
@@ -80,10 +86,18 @@ CADENCE_MAX = 60.0
 # 只有 FRESH_MAX 时，三条全 85 秒也算新鲜——那不是新鲜，只是没到 90。
 FRESH_MAX = 90.0
 FRESH_TIGHT = 40.0
+# 两台机器的钟差容差。上面的秒级阈值都建立在"两机同步"这个没写出来的前提上：
+# lag = receivedAt(本机 sink) - 注解时刻(Prometheus)。差 30 秒，≤40 实际就是 ≤10。
+# 容差内的偏置由 lag_of() 减掉，容差外直接拒判（见 C2）。
+CLOCK_SLACK = 5.0
 # 暂停期间允许的落后下限：低于这个就说明"冻住"没被测出来
 STALE_MIN = 60.0
 
 ARGS = None
+SKEW = 0.0          # Prometheus 那台比本机快多少秒（main 里量，--inject-skew 可覆盖）
+SKEW_REAL = 0.0     # 实测值，不被任何反证开关改：D2 这类物理量必须用真实的钟差
+SKEW_RTT = 0.0
+SKEW_ERR = ""
 results = []
 PROCS = []
 
@@ -167,6 +181,33 @@ def prom_query(expr):
         return json.loads(body)["data"]["result"], ""
     except (KeyError, ValueError) as exc:
         return None, "解析失败: {}".format(exc)
+
+
+def prom_skew():
+    """量两台机器差几秒：Prometheus 的 time() 减本机往返中点。
+
+    `time()` 返回 **scalar**，`data.result` 是 [时间戳, "值"]，不是 [{metric, value}]——
+    照 vector 的写法取 result[0]["value"] 会拿到一个 float，再报
+    'float' object is not subscriptable（本轮踩过）。
+    """
+    t0 = time.time()
+    res, err = prom_query("time()")
+    t1 = time.time()
+    if not res:
+        return 0.0, 0.0, err or "Prometheus 没返回 time()"
+    try:
+        prom = float(res[1])
+    except (IndexError, TypeError, ValueError):
+        return 0.0, 0.0, "time() 的返回不是 [时间戳, 值]：{!r}".format(res)[:120]
+    return prom - (t0 + t1) / 2, t1 - t0, ""
+
+
+def lag_of(r, s):
+    """本机收到时刻 - 注解里的评估时刻 - 两机钟差。
+
+    r 由本地 sink 打、s 由 Prometheus 打，相减之前必须先把钟差减掉，否则阈值自带偏置。
+    """
+    return r - s - SKEW
 
 
 def am_alerts(alertname):
@@ -458,7 +499,7 @@ def wait_for(fn, timeout):
 
 
 def main():
-    global ARGS, EXPECT_NO_INSTANCE, SINCE
+    global ARGS, EXPECT_NO_INSTANCE, SINCE, SKEW, SKEW_REAL, SKEW_RTT, SKEW_ERR
     parser = argparse.ArgumentParser()
     parser.add_argument("--am", default=os.environ.get("AM", "http://127.0.0.1:9093"))
     parser.add_argument("--prom", default=os.environ.get("PROM", "http://127.0.0.1:9090"))
@@ -474,6 +515,9 @@ def main():
                         help="反证用：在 C 段前往落盘塞 3 条相隔 N 秒的假心跳（0=关）")
     parser.add_argument("--inject-stale", type=float, default=0.0,
                         help="反证用：注入的心跳里注解时刻比到达时刻早 N 秒（配 --inject-cadence）")
+    parser.add_argument("--inject-skew", type=float, default=0.0,
+                        help="反证用：假装 Prometheus 那台比本机快这么多秒（0=用实测值）。"
+                             "容差内被 lag_of 吸收，容差外 C2 直接拒判")
     parser.add_argument("--sink-out", default="/tmp/yichen-wd-sink.jsonl")
     parser.add_argument("--beat-wait", type=float, default=140.0,
                         help="C 段最多等这么久收够 2 条心跳")
@@ -491,6 +535,18 @@ def main():
         print("这个脚本会 pause {} 约 {:.0f} 秒。确认请加 --yes。".format(
             ARGS.prom_container, ARGS.pause))
         return 2
+
+    # 先把两台机器的钟差量出来：下面所有秒级判据都在减两个不同机器打的时间戳。
+    SKEW, SKEW_RTT, SKEW_ERR = prom_skew()
+    SKEW_REAL = SKEW
+    if SKEW_ERR:
+        info("量不到两机钟差（{}）——判据按 0 处理，秒级阈值此刻没有校准".format(SKEW_ERR))
+    else:
+        info("两机时钟差 {:+.3f} 秒（往返 {:.0f}ms）——秒级判据按它校准".format(
+            SKEW, SKEW_RTT * 1000))
+    if ARGS.inject_skew:
+        SKEW = ARGS.inject_skew
+        info("反证：把钟差改成 {:+.1f} 秒（实测值不用了，容差 {:.0f}）".format(SKEW, CLOCK_SLACK))
 
     print("=" * 78)
     print("监控自己瞎了，谁去按警铃")
@@ -615,20 +671,31 @@ def main():
     # 手上的三条常常是同一份缓存——间隔 20 秒、lag 却是递增的（141 主路实测 [48.7, 68.7, 88.7]）。
     # 那种情形上游是活的，只是这一批没赶上新评估。要判的是"能不能等到一条新的"。
     def fresh_now():
-        return [round(r - s, 1) for r, s, _st in beat_list()
-                if s is not None and r - s <= FRESH_TIGHT]
+        # 下界也要有：lag 是减法，一个"未来时刻"算出来是负数，`<= 40` 会让它变成"最新鲜"。
+        # 这正是 142 在 guard 里修的那个病，脚本侧同样存在。
+        return [round(lag_of(r, s), 1) for r, s, _st in beat_list()
+                if s is not None and -CLOCK_SLACK <= lag_of(r, s) <= FRESH_TIGHT]
 
-    got_fresh = wait_for(fresh_now, ARGS.fresh_wait)
-    lags = [round(r - s, 1) for r, s, _st in beat_list() if s is not None]
-    if got_fresh:
-        ok("C2 心跳新鲜",
-           "等到了一条 ≤{:.0f} 秒的 {}；全部 {} 秒（最旧 {:.1f} 是 AM 重推的缓存，不算故障）".format(
-               FRESH_TIGHT, fresh_now(), lags, max(lags) if lags else 0.0))
-    elif not lags:
-        bad("C2 心跳新鲜", "拿不到注解时刻——心跳的描述里没有可解析的数字")
+    lags = [round(lag_of(r, s), 1) for r, s, _st in beat_list() if s is not None]
+    skew_note = "两机时钟差 {:+.3f} 秒（往返 {:.0f}ms，判据已按它校准）".format(SKEW, SKEW_RTT * 1000)
+    if abs(SKEW) > CLOCK_SLACK:
+        # 秒级阈值在这么大的钟差面前已经没有意义。与其默默用一个自带 60 秒偏置的判据，
+        # 不如把"判不了"说出来——142 在 guard 里也是这个立场。
+        bad("C2 心跳新鲜",
+            "两机时钟差 {:+.1f} 秒（超过容差 {:.0f}，往返 {:.0f}ms）——秒级判据全部不可信，"
+            "先校时；不是判不了新鲜，是这么判没有意义".format(
+                SKEW, CLOCK_SLACK, SKEW_RTT * 1000))
     else:
-        bad("C2 心跳新鲜", "{} 秒内没等到 ≤{:.0f} 秒的心跳，手上全部落后 {} 秒".format(
-            int(ARGS.fresh_wait), FRESH_TIGHT, lags))
+        got_fresh = wait_for(fresh_now, ARGS.fresh_wait)
+        if got_fresh:
+            ok("C2 心跳新鲜",
+               "等到了一条 ≤{:.0f} 秒的 {}；全部 {} 秒（最旧 {:.1f} 是 AM 重推的缓存，不算故障）；{}".format(
+                   FRESH_TIGHT, fresh_now(), lags, max(lags) if lags else 0.0, skew_note))
+        elif not lags:
+            bad("C2 心跳新鲜", "拿不到注解时刻——心跳的描述里没有可解析的数字；{}".format(skew_note))
+        else:
+            bad("C2 心跳新鲜", "{} 秒内没等到 ≤{:.0f} 秒的心跳，手上全部落后 {} 秒；{}".format(
+                int(ARGS.fresh_wait), FRESH_TIGHT, lags, skew_note))
 
     noisy = beat_list(ARGS.sink_out)
     if not noisy:
@@ -656,7 +723,9 @@ def main():
                 "{} 秒内 0 条——跟「AM 会重推」的预期不符，得回头看 repeat_interval".format(
                     int(ARGS.pause)))
 
-        stale = [round(t_now - s, 1) for _r, s, _st in during if s is not None]
+        # 用实测钟差，不用 SKEW：--inject-skew 是 C2 的反证开关，若也减进这里，
+        # 反证 A（假装差 60 秒）会把真实的 123 秒算成 63 秒，D2 跟着假红。
+        stale = [round(t_now - s - SKEW_REAL, 1) for _r, s, _st in during if s is not None]
         floor = max(STALE_MIN, FRESH_MAX + 10, ARGS.pause * 0.6)
         if stale and min(stale) > floor:
             frozen = sorted({round(s, 3) for _r, s, _st in during if s is not None})
@@ -692,7 +761,8 @@ def main():
     # ---------- E 恢复 ----------
     def fresh_again():
         tail = beat_list()[before + 1:]
-        return [r - s for r, s, _st in tail if s is not None and r - s <= FRESH_TIGHT]
+        return [lag_of(r, s) for r, s, _st in tail
+                if s is not None and -CLOCK_SLACK <= lag_of(r, s) <= FRESH_TIGHT]
 
     if wait_for(lambda: bool(fresh_again()), ARGS.resume_wait):
         got = fresh_again()
