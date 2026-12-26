@@ -224,6 +224,21 @@ def start_guard(guard_log):
     return proc
 
 
+def guard_metric_from(body, name, label=None):
+    """从一段 /metrics 文本里读一个值。端口由调用方决定（D2 要读独立实例）。"""
+    want = '{}="{}"'.format(label[0], label[1]) if label else None
+    for line in (body or "").splitlines():
+        if not line.startswith(name + "{") and not line.startswith(name + " "):
+            continue
+        if want and want not in line:
+            continue
+        try:
+            return float(line.rsplit(" ", 1)[1])
+        except (IndexError, ValueError):
+            return None
+    return None
+
+
 def guard_metric(name, label=None):
     """直连 guard 的 /metrics 读一个值。
 
@@ -234,17 +249,7 @@ def guard_metric(name, label=None):
     code, body = http("GET", "http://127.0.0.1:{}/metrics".format(ARGS.guard_port), timeout=5)
     if code != 200:
         return None
-    want = '{}="{}"'.format(label[0], label[1]) if label else None
-    for line in body.splitlines():
-        if not line.startswith(name + "{") and not line.startswith(name + " "):
-            continue
-        if want and want not in line:
-            continue
-        try:
-            return float(line.rsplit(" ", 1)[1])
-        except (IndexError, ValueError):
-            return None
-    return None
+    return guard_metric_from(body, name, label)
 
 
 def wait_for(fn, timeout, step=2.0):
@@ -314,6 +319,9 @@ def stop_all():
             wait_port_released(port)
 
 
+clock_log = "/tmp/yichen-guard-liveness-clock.log"
+
+
 def main():
     global ARGS
     parser = argparse.ArgumentParser()
@@ -324,8 +332,12 @@ def main():
     parser.add_argument("--scrape-wait", type=float, default=90.0)
     parser.add_argument("--fire-wait", type=float, default=200.0)
     parser.add_argument("--recover-wait", type=float, default=150.0)
+    parser.add_argument("--clock-port", type=int, default=9104,
+                        help="D2 时钟反证用的独立 guard 实例端口（:9101 上有 AM 的真心跳，判不准）")
     parser.add_argument("--inject-presence", action="store_true",
                         help="反证用：往 AM 灌一条带 probe 标、同名的 GuardDown，看 B3 会不会被它顶绿")
+    parser.add_argument("--blind-clock", action="store_true",
+                        help="反证用：让 D2 的实例以 --clock-slack 99999 起，看 D2 会不会红")
     parser.add_argument("--yes", action="store_true", help="会真 kill 自己起的 guard，必须显式确认")
     ARGS = parser.parse_args()
 
@@ -339,7 +351,7 @@ def main():
 
     fwd_log = "/tmp/yichen-guard-liveness-fwd.log"
     guard_log = "/tmp/yichen-guard-liveness-guard.log"
-    for path in (fwd_log, guard_log):
+    for path in (fwd_log, guard_log, clock_log):
         try:
             os.remove(path)
         except FileNotFoundError:
@@ -477,6 +489,53 @@ def main():
         bad("D1 它响的是「人不在」，不是「人在喊」",
             "up={}（原 {}）、state{{alarm}}={}、规则 firing={}".format(
                 after_up, before, alarm_state, wrong_rule))
+
+    # ---------- D2 反证：时钟跑快时判据不能哑 ----------
+    # 用一个独立实例：:9101 那头 AM 还在推真心跳（每一拍都把评估时刻换成本机时间），
+    # 会把这里灌的未来时刻顶掉，判成偶发。独立实例上没有别的写入者，结论是确定的。
+    clock_port = ARGS.clock_port
+    require_free(clock_port, "时钟反证实例")
+    clock_proc = subprocess.Popen(
+        [sys.executable, os.path.join(SCRIPTS, "watchdog-guard.py"),
+         "--port", str(clock_port), "--bind", "127.0.0.1",
+         "--forward", "http://127.0.0.1:{}/alert".format(ARGS.fwd_port),
+         "--grace", "3", "--interval", "1", "--max-gap", "20",
+         "--clock-slack", "99999" if ARGS.blind_clock else "5"],
+        stdout=open(clock_log, "a"), stderr=subprocess.STDOUT)
+    PROCS.append(clock_proc)
+    wait_for(lambda: http("GET", "http://127.0.0.1:{}/status".format(clock_port), timeout=2)[0] == 200, 20)
+
+    def clock_state(name):
+        code, body = http("GET", "http://127.0.0.1:{}/metrics".format(clock_port), timeout=5)
+        return None if code != 200 else guard_metric_from(body, "yichen_watchdog_state", ("state", name))
+
+    def clock_note():
+        code, body = http("GET", "http://127.0.0.1:{}/status".format(clock_port), timeout=5)
+        if code != 200:
+            return ""
+        try:
+            return json.loads(body).get("note") or ""
+        except ValueError:
+            return ""
+
+    beat(clock_port, age=-60.0)               # 评估时刻在未来 60 秒
+    fut = wait_for(lambda: clock_state("alarm") == 1, 20)
+    note = clock_note()
+    beat(clock_port, age=5.0)                 # 灌回正常：负 gap 不是终态
+    back = wait_for(lambda: clock_state("ok") == 1, 20)
+    try:
+        clock_proc.kill()
+    except OSError:
+        pass
+    wait_port_released(clock_port)
+
+    if fut and "未来" in note and back:
+        ok("D2 时钟跑快时判据不能哑",
+           "灌了一条「评估时刻在未来 60 秒」的心跳，判 alarm；note：{}；灌回正常心跳后回 ok".format(note))
+    else:
+        bad("D2 时钟跑快时判据不能哑",
+            "未来时刻的心跳没让它 alarm（state{{alarm}}=1 有={}），note：{}，灌回后回 ok={}——"
+            "gap 是减法，负数时上限判据永远不触发".format(bool(fut), note or "读不到", bool(back)))
 
     return finish()
 

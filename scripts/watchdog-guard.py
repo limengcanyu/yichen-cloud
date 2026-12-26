@@ -11,6 +11,12 @@
 2. 这个时刻超过 `--max-gap` 秒没往前走，就**绕过 Alertmanager 和 Prometheus**，
    直接把一条 `YichenAlertPipelineDead` 推到群适配器（:9100）。
 
+`gap = 现在 - 评估时刻` 是个减法，两头来自**两台机器**（本机 / Prometheus 那台）。减法能是
+负数，而 `gap > max_gap` 对负数永远不成立——对方的钟快一分钟，这个看门人就永远 ok，
+断链时还会推一条“心跳恢复：落后 -60 秒”（142 实测）。所以还有第三条：
+
+3. `gap < -(--clock-slack)` 就判 alarm：判据已经失去判别力，必须说出来，不能装成链路正常。
+
 绕过是刻意的：这条通知的存在意义就是“告警链路断了”，再经 AM 转发等于让病人自己
 开诊断书。B3 断言：AM 里查不到这条告警。
 
@@ -142,6 +148,13 @@ def judge():
         return "starting", waited, "等第一条心跳（宽限 {:.0f} 秒）".format(ARGS.grace)
 
     gap = now - anchor
+    if gap < -ARGS.clock_slack:
+        # gap 是个减法：现在（本机）减去评估时刻（Prometheus 那台）。两台钟差一分钟，
+        # gap 就常年为负，而 `gap > max_gap` 对负数永远不成立——防线哑掉时不报错，
+        # 只报"落后 -60 秒"，还会把断链翻成"心跳恢复"（142 实测）。
+        # 这时判据已经没有判别力，唯一正确的动作是把这件事说出来。
+        return "alarm", gap, "{}在未来 {:.1f} 秒（容差 {:.0f}）——两机时钟不同步，判据已失效".format(
+            what, -gap, ARGS.clock_slack)
     if gap > ARGS.max_gap:
         return "alarm", gap, "{}落后 {:.1f} 秒（上限 {:.0f}）".format(what, gap, ARGS.max_gap)
     return "ok", gap, "{}落后 {:.1f} 秒".format(what, gap)
@@ -248,11 +261,11 @@ class Handler(BaseHTTPRequestHandler):
             "# HELP yichen_watchdog_beats_total 收到的心跳条数（累计）",
             "# TYPE yichen_watchdog_beats_total counter",
             "yichen_watchdog_beats_total {}".format(beats),
-            "# HELP yichen_watchdog_gap_seconds 评估时刻落后多少秒；-1 表示还没收到过心跳",
+            "# HELP yichen_watchdog_gap_seconds 评估时刻落后多少秒；NaN 表示还没收到过心跳",
             "# TYPE yichen_watchdog_gap_seconds gauge",
-            # starting 阶段的 gap 是「等了多久」，不是「落后多少」——没收到过心跳就报 -1，
-            # 别让抓指标的人把它误读成「链路落后 0 秒」。
-            "yichen_watchdog_gap_seconds {}".format(-1 if stamp is None or gap is None else gap),
+            # 哨兵不能再是 -1：一台跑快一秒的钟算出来的 gap 恰好也是 -1，"还没收到过"
+            # 和"两机差一秒"就分不开了（142）。NaN 不在合法值域里，负数一眼可疑。
+            "yichen_watchdog_gap_seconds {}".format("NaN" if stamp is None or gap is None else gap),
             "# HELP yichen_watchdog_sent_total 推给群适配器的通知条数（firing + resolved）",
             "# TYPE yichen_watchdog_sent_total counter",
             "yichen_watchdog_sent_total {}".format(sent),
@@ -274,6 +287,9 @@ def main():
                              "Linux 上源地址不是 loopback，绑 127.0.0.1 会一条都收不到")
     parser.add_argument("--max-gap", type=float, default=120.0,
                         help="评估时刻落后超过这么多秒就判断链（实测正常状态内容滞后 47~72 秒，取 1.7 倍余量）")
+    parser.add_argument("--clock-slack", type=float, default=5.0,
+                        help="允许评估时刻比本机快多少秒（两机时钟的正常抖动）。超过就判 alarm："
+                             "此刻判据已经失去判别力，不吭声等于装成链路正常")
     parser.add_argument("--grace", type=float, default=240.0,
                         help="启动后等第一条心跳的宽限。别调小：宽限期内收不到第一拍，"
                              "分不清是「链路断在它起来之前」还是「AM 首包还没到」，"
@@ -289,8 +305,9 @@ def main():
     threading.Thread(target=check_loop, daemon=True).start()
 
     server = ThreadingHTTPServer((ARGS.bind, ARGS.port), Handler)
-    say("监听 {}:{}，判据={}，上限 {:.0f} 秒，推 {} ".format(
-        ARGS.bind, ARGS.port, "收到时间" if ARGS.naive else "评估时刻", ARGS.max_gap, ARGS.forward))
+    say("监听 {}:{}，判据={}，上限 {:.0f} 秒、容差 -{:.0f} 秒，推 {} ".format(
+        ARGS.bind, ARGS.port, "收到时间" if ARGS.naive else "评估时刻",
+        ARGS.max_gap, ARGS.clock_slack, ARGS.forward))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

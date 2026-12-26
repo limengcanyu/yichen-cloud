@@ -778,6 +778,7 @@ jobs:
           for f in /tmp/logs/alert-deadman.log /tmp/yichen-deadman-guard.log \
                    /tmp/yichen-deadman-naive.log /tmp/logs/alert-guard-liveness.log \
                    /tmp/yichen-guard-liveness-guard.log /tmp/yichen-guard-liveness-fwd.log \
+                   /tmp/yichen-guard-liveness-clock.log \
                    /tmp/logs/alert-channel-dead.log /tmp/yichen-channel-dead-fwd.log \
                    /tmp/logs/alert-escalation.log /tmp/yichen-escalation-esc.log \
                    /tmp/yichen-escalation-fwd.log /tmp/logs/chain-coverage.log \
