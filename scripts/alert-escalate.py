@@ -9,7 +9,7 @@
 飞书的群机器人没有 ack，问不到"有没有人看"。所以只能按**时间**升级：一条告警
 持续超过阈值还没恢复，就换一个出口、换一套话说一遍。三条规矩缺一不可：
 
-1. 按时间（`now - startsAt - 钟差`），不按推了几次；
+1. 按时间（`now - startsAt - 钟差 + 规则的 for`），不按推了几次；
 2. 同一个 fingerprint 只升级一次（否则升级本身也变成噪声）；
 3. 恢复后清账——再响是**新的**一次故障，应该能再升级一次。
 
@@ -25,7 +25,7 @@
 运维端点：
     GET /metrics   Prometheus 文本格式（tracked / sent_total / oldest_seconds / polls_total
                    / skew_seconds / calibrated_age_seconds）
-    GET /status    JSON：正在跟踪哪些、各自多久、升级过几次
+    GET /status    JSON：正在跟踪哪些、各自多久（含判据依据）、升级过几次、钟差与 for 表的状态
     GET /health    最近一轮轮询成功即 200，连续失败则 503
 
 退出：SIGTERM / SIGINT，退出前不补发任何东西。
@@ -52,7 +52,8 @@ PROBE_SEVERITY = {"none"}
 ARGS = None
 LOCK = threading.Lock()
 TRACKED = {}
-STATS = {"sent": 0, "polls": 0, "lastPollOk": 0, "lastPollAt": 0.0, "oldest": 0.0}
+STATS = {"sent": 0, "polls": 0, "lastPollOk": 0, "lastPollAt": 0.0, "oldest": 0.0,
+         "forUnknown": 0}
 STOP = threading.Event()
 
 # 判据在减两台机器的钟：SKEW 给判据用（--inject-skew 会盖它），SKEW_REAL 是实测值
@@ -62,6 +63,12 @@ SKEW_REAL = None
 SKEW_AT = 0.0
 SKEW_RTT = 0.0
 SKEW_ERR = ""
+
+# startsAt 是"for 满足"的时刻，不是"故障开始"：起算点要把它加回去。
+# 表从 Prometheus 的规则表来（AM 不转发 activeAt，只能翻译回去）。
+FOR_TABLE = {}
+FOR_AT = 0.0
+FOR_ERR = ""
 
 
 def log(msg):
@@ -166,13 +173,67 @@ def judge_skew():
     return SKEW, "钟差 {:+.3f} 秒（校准 {:.0f} 秒前）".format(SKEW, age_cal)
 
 
-def judge_age(now, started):
-    """(age, 说明)：跨机器的时间差要减钟差；不知道就取上界，宁可早喊一声。"""
+def fetch_rules():
+    """按 alertname 建 for 时长表。查不到就保留旧表并记错——空表会让每条都按 0 加。"""
+    global FOR_TABLE, FOR_AT, FOR_ERR
+    url = "{}/api/v1/rules?type=alert".format(ARGS.prom)
+    try:
+        data = http_json(url, timeout=5)
+    except Exception as exc:  # noqa: BLE001
+        FOR_ERR = "{}: {}".format(type(exc).__name__, exc)
+        return
+    table = {}
+    for group in ((data.get("data") or {}).get("groups") or []):
+        for rule in group.get("rules") or []:
+            name = rule.get("name")
+            if not name:
+                continue
+            try:
+                table[name] = float(rule.get("duration") or 0)
+            except (TypeError, ValueError):
+                continue
+    if not table:
+        FOR_ERR = "规则表是空的（{}）".format(url)
+        return
+    FOR_TABLE = table
+    FOR_AT = time.time()
+    FOR_ERR = ""
+
+
+def rules_loop():
+    while not STOP.is_set():
+        fetch_rules()
+        STOP.wait(ARGS.rules_interval)
+
+
+def for_of(alertname):
+    """(秒, 说明)：这条规则的 for 有多长。查不到按 0 加，不猜、不默认 60。"""
+    if ARGS.blind_for:
+        return 0.0, ""
+    if not alertname:
+        return 0.0, ""
+    if alertname in FOR_TABLE:
+        seconds = FOR_TABLE[alertname]
+        return seconds, "起算点 +{:.0f} 秒（for {:.0f} 秒）".format(seconds, seconds)
+    with LOCK:
+        STATS["forUnknown"] += 1
+    return 0.0, "查不到 {} 的 for（规则表 {} 条：{}）".format(
+        alertname, len(FOR_TABLE), FOR_ERR or "没报错但也没有这个名")
+
+
+def judge_age(now, started, alertname=""):
+    """(age, 说明)：跨机器的时间差要减钟差；不知道就取上界，宁可早喊一声。
+    再把规则的 for 加回去：startsAt 是"for 满足"的时刻，不是"故障开始"。"""
     skew, why = judge_skew()
     if skew is None:
-        return (now - started + ARGS.skew_slack,
-                "{}，按上界 +{:.0f} 秒算".format(why, ARGS.skew_slack))
-    return now - started - skew, why
+        age = now - started + ARGS.skew_slack
+        why = "{}，按上界 +{:.0f} 秒算".format(why, ARGS.skew_slack)
+    else:
+        age = now - started - skew
+    extra, why_for = for_of(alertname)
+    if why_for:
+        why = "{}，{}".format(why, why_for)
+    return age + extra, why
 
 
 def fetch_firing():
@@ -190,7 +251,7 @@ def fetch_firing():
         started = parse_time(alert.get("startsAt"))
         if started is None:
             continue
-        age, why = judge_age(now, started)
+        age, why = judge_age(now, started, labels.get("alertname", ""))
         if age < 0:
             # startsAt 在未来：载荷或时钟不对，这种不该拿去升级（否则一升级就是负分钟）
             log("跳过 startsAt 在未来的告警 {}（{:.0f} 秒后；{}）".format(
@@ -367,6 +428,11 @@ def render_status():
         "calibrateAge": None if not SKEW_AT else round(time.time() - SKEW_AT, 1),
         "calibrateErr": SKEW_ERR,
         "blindCalibrate": bool(ARGS.blind_calibrate),
+        "forRules": len(FOR_TABLE),
+        "forUnknown": stats["forUnknown"],
+        "rulesAge": None if not FOR_AT else round(time.time() - FOR_AT, 1),
+        "rulesErr": FOR_ERR,
+        "blindFor": bool(ARGS.blind_for),
         "intervalSeconds": ARGS.interval,
         "polledAt": stats["lastPollAt"],
         "oldestSeconds": round(stats["oldest"], 1),
@@ -411,6 +477,10 @@ def loop():
         "按不知道算（上界 +{:.0f} 秒）{}".format(
             ARGS.prom, ARGS.calibrate_interval, ARGS.calibrate_stale, ARGS.skew_slack,
             "；--blind-calibrate 生效，本次不校准" if ARGS.blind_calibrate else ""))
+    log("起算点要加规则的 for（startsAt 是 for 满足的时刻，不是故障开始）："
+        "规则表每 {:.0f} 秒刷新一次{}".format(
+            ARGS.rules_interval,
+            "；--blind-for 生效，本轮不加" if ARGS.blind_for else ""))
     while not STOP.is_set():
         poll_once()
         STOP.wait(ARGS.interval)
@@ -436,6 +506,10 @@ def main():
                         help="校准值多久没更新就按\"不知道\"算（默认 300 秒）")
     parser.add_argument("--skew-slack", type=float, default=5.0,
                         help="两台机器最长差多少秒；不知道时按它取上界，宁可早喊")
+    parser.add_argument("--rules-interval", type=float, default=60.0,
+                        help="多久刷新一次规则表（for 时长，默认 60 秒）")
+    parser.add_argument("--blind-for", action="store_true",
+                        help="反证：不加规则的 for，回到把 startsAt 当故障开始的行为")
     parser.add_argument("--blind-calibrate", action="store_true",
                         help="反证：不校准，看它会不会照旧自信地判")
     parser.add_argument("--inject-skew", type=float, default=None,
@@ -450,6 +524,9 @@ def main():
             ARGS.inject_skew))
     elif not ARGS.blind_calibrate:
         threading.Thread(target=calibrate_loop, daemon=True).start()
+
+    if not ARGS.blind_for:
+        threading.Thread(target=rules_loop, daemon=True).start()
 
     server = ThreadingHTTPServer(("0.0.0.0", ARGS.port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()

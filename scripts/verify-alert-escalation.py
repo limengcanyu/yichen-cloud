@@ -312,6 +312,8 @@ def main():
                         help="D2 的钟差反证实例（--after 30 + --dry-run，不动真群）")
     parser.add_argument("--blind-skew", action="store_true",
                         help="反证：D2 不给第二个实例注入钟差，看 D2 会不会红")
+    parser.add_argument("--blind-for", action="store_true",
+                        help="反证：D3 的第一个实例也不加规则的 for，看 D3 会不会红")
     ARGS = parser.parse_args()
 
     # 每轮实例名都不同：AM 不会因为同 fingerprint 的新告警去改写 startsAt，
@@ -515,12 +517,15 @@ def main():
     skew_p_log = "/tmp/yichen-escalation-skew-p.log"
     skew_q_log = "/tmp/yichen-escalation-skew-q.log"
 
-    def esc2(extra, logfile):
+    def esc2(extra, logfile, blind_for=True):
+        """D2 只测钟差、D3 只测 for：反证开关只该影响被反证的那条判据（143 的教训）。"""
         args = [sys.executable, os.path.join(SCRIPTS, "alert-escalate.py"),
                 "--port", str(ARGS.esc2_port), "--am", ARGS.am,
                 "--to", "http://127.0.0.1:{}/alert?channel=dingtalk".format(ARGS.fwd_port),
                 "--after", "30", "--interval", "3", "--dry-run",
                 "--calibrate-interval", "5", "--calibrate-stale", "600"]
+        if blind_for:
+            args.append("--blind-for")
         args.extend(extra)
         proc = subprocess.Popen(args, stdout=open(logfile, "a"),
                                 stderr=subprocess.STDOUT)
@@ -595,6 +600,46 @@ def main():
             "钟差没进判据，那条「已经 10 分钟没人管」可能差着一整分钟（日志 {} / {}）".format(
                 p_item is not None, p_skew, p_basis, q_item is not None, q_age, q_esc,
                 skew_p_log, skew_q_log))
+
+    # ---------- D3 起算点是"故障开始"，不是"for 满足" ----------
+    # startsAt 是"for 满足"的时刻：一个 for: 60s 的规则，一条 10 秒前 startsAt 的告警，
+    # 对应的故障其实已经在 70 秒前发生了。阈值 30 秒时它该升；不把 for 加回去就只算 10 秒。
+    for_p_log = "/tmp/yichen-escalation-for-p.log"
+    for_q_log = "/tmp/yichen-escalation-for-q.log"
+
+    proc_fp = esc2([], for_p_log, blind_for=ARGS.blind_for)
+    fp_snap = esc2_up()
+    am_fire("for-p", 10 / 60.0)
+    fp_item = wait_for(lambda: (lambda it: it if it and it.get("escalatedAt") else None)(
+        esc2_item(inst("for-p"))), 25)
+    fp_rules = None if not fp_snap else fp_snap.get("forRules")
+    stop_proc(proc_fp)
+    esc2_gone()
+
+    proc_fq = esc2([], for_q_log, blind_for=True)
+    esc2_up()
+    am_fire("for-q", 10 / 60.0)
+    time.sleep(12)
+    fq_item = esc2_item(inst("for-q"))
+    stop_proc(proc_fq)
+    esc2_gone()
+
+    fp_age = None if not fp_item else fp_item.get("ageSeconds")
+    fp_basis = None if not fp_item else fp_item.get("ageBasis")
+    fq_age = None if not fq_item else fq_item.get("ageSeconds")
+    fq_esc = None if not fq_item else fq_item.get("escalatedAt")
+    if fp_item and fp_rules and fq_item and not fq_esc:
+        ok("D3 起算点是「故障开始」，不是「for 满足」",
+           "同一份「startsAt 在 10 秒前」的告警（规则 for: 60s，阈值 30）："
+           "把 for 加回去按 {} 秒升了；不加只算 {} 秒、没升——规则表 {} 条，{}".format(
+               fp_age, fq_age, fp_rules, fp_basis or "-"))
+    else:
+        bad("D3 起算点是「故障开始」，不是「for 满足」",
+            "P：跟踪到={}、规则表={} 条、判据={}；Q：跟踪到={}、算成={} 秒、升级时间={}——"
+            "for 没加回起算点，一条 for: 10m 的规则会让「多久没人管」少算 10 分钟"
+            "（日志 {} / {}）".format(
+                fp_item is not None, fp_rules, fp_basis, fq_item is not None,
+                fq_age, fq_esc, for_p_log, for_q_log))
 
     return finish()
 
