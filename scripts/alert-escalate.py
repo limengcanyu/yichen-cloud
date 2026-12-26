@@ -27,9 +27,16 @@
 是另一句话（"第二次升级"），不是把第一页再发一遍——不然第二次也照样淹掉。
 阶梯必须递增，`--after2 <= --after` 直接当没配第二级：不猜它想干嘛。
 
+148：升级记账原来只在内存里。进程一重启，`TRACKED` 全空，AM 里那批还 active 的
+告警从第 0 级重新爬——已经喊过第一级、第二级的，会被**再喊一遍**。实测：起一个
+（`--after 5 --after2 20 --dry-run`）灌一条告警，5 秒喊一级、20 秒喊二级；kill 掉
+再起，同一份载荷在 27 秒时又喊了一次二级。所以账要落到 `--state-file`（原子写，
+键含 `startsAt`：同一 fingerprint 恢复后又响是**新的一次故障**，不许继承旧级数）。
+
 运维端点：
     GET /metrics   Prometheus 文本格式（tracked / sent_total / oldest_seconds / polls_total
-                   / skew_seconds / calibrated_age_seconds / level2_total / max_level）
+                   / skew_seconds / calibrated_age_seconds / level2_total / max_level
+                   / state_restored）
     GET /status    JSON：正在跟踪哪些、各自多久（含判据依据）、升级过几次、钟差与 for 表的状态
     GET /health    最近一轮轮询成功即 200，连续失败则 503
 
@@ -75,6 +82,13 @@ FOR_TABLE = {}
 FOR_AT = 0.0
 FOR_ERR = ""
 
+# 升级记账要跨重启：内存里那份一重启就没了，已经喊过的会被再喊一遍。
+# 状态文件是"只用来少喊"的：读不出来就当没有（宁可多喊一声，不能漏喊）。
+STATE_LOADED = 0
+STATE_SAVED = 0
+STATE_AT = 0.0
+STATE_ERR = ""
+
 
 def log(msg):
     stamp = datetime.now().strftime("%H:%M:%S")
@@ -118,6 +132,82 @@ def fingerprint(labels):
 def is_probe(labels):
     return (labels.get("alertname") in PROBE_ALERTS
             or labels.get("severity") in PROBE_SEVERITY)
+
+
+def track_key(fp, starts_at):
+    """跟踪表的键：fingerprint + startsAt。
+
+    只按 fingerprint 的话，一条告警恢复后又响（AM 换了新的 startsAt）会被当成
+    "那条已经升级过的"，从此再也不会升级。加上 startsAt 才是"这一次故障"。
+    """
+    return "{}@{}".format(fp, starts_at or "")
+
+
+# ---------------------------------------------------------------- 升级记账落盘
+def load_state():
+    """启动时读回记账。读不出来就当没有：这是"少喊"用的，不是判据。"""
+    global STATE_LOADED, STATE_ERR, STATE_AT
+    if not ARGS.state_file or ARGS.blind_state:
+        return
+    try:
+        with open(ARGS.state_file, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        STATE_AT = time.time()
+        return
+    except (OSError, ValueError) as exc:
+        STATE_ERR = "{}: {}".format(type(exc).__name__, exc)
+        log("读状态文件失败（当没有处理）：{}".format(STATE_ERR))
+        return
+    entries = (data or {}).get("entries") or {}
+    saved = float((data or {}).get("savedAt") or 0)
+    if time.time() - saved > ARGS.state_ttl:
+        STATE_ERR = "状态文件太老（{:.0f} 秒前写的）".format(time.time() - saved)
+        log("不读状态文件：{}".format(STATE_ERR))
+        return
+    restored = 0
+    for key, item in entries.items():
+        level = int(item.get("level") or 0)
+        if level <= 0:
+            continue
+        TRACKED[key] = {"first": time.time(), "escalated": float(item.get("escalatedAt") or 0),
+                        "level": level, "level2": float(item.get("level2At") or 0),
+                        "escalatedAge": float(item.get("escalatedAge") or 0), "absent": 0,
+                        "alertname": item.get("alertname", "?"),
+                        "instance": item.get("instance", ""), "age": 0.0,
+                        "why": "从状态文件恢复（第 {} 级）".format(level)}
+        restored += 1
+    STATE_LOADED = restored
+    STATE_AT = time.time()
+    log("从状态文件恢复了 {} 条升级记账（{}）".format(restored, ARGS.state_file))
+
+
+def save_state():
+    """原子写：先写临时文件再 replace，中途被 kill 也不会留下半个 JSON。"""
+    global STATE_SAVED, STATE_AT, STATE_ERR
+    if not ARGS.state_file or ARGS.blind_state:
+        return
+    rows, _stats = snapshot()
+    entries = {}
+    for key, item in rows.items():
+        if item["level"] <= 0:
+            continue
+        entries[key] = {"level": item["level"], "escalatedAt": item["escalated"],
+                        "escalatedAge": item.get("escalatedAge", 0.0),
+                        "level2At": item.get("level2", 0.0),
+                        "alertname": item["alertname"], "instance": item["instance"]}
+    payload = {"version": 1, "savedAt": time.time(), "entries": entries}
+    tmp = "{}.tmp".format(ARGS.state_file)
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+        os.replace(tmp, ARGS.state_file)
+        STATE_SAVED = len(entries)
+        STATE_AT = time.time()
+        STATE_ERR = ""
+    except OSError as exc:
+        STATE_ERR = "{}: {}".format(type(exc).__name__, exc)
+        log("写状态文件失败：{}".format(STATE_ERR))
 
 
 # ---------------------------------------------------------------- 钟差校准
@@ -331,23 +421,25 @@ def poll_once():
     seen = set()
     oldest = 0.0
     for fp, labels, annotations, age, starts_at, why in firing:
-        seen.add(fp)
+        key = track_key(fp, starts_at)
+        seen.add(key)
         oldest = max(oldest, age)
         with LOCK:
-            entry = TRACKED.get(fp)
+            entry = TRACKED.get(key)
             if entry is None:
-                TRACKED[fp] = {"first": now, "escalated": 0.0, "level": 0, "level2": 0.0,
-                               "escalatedAge": 0.0, "absent": 0,
-                               "alertname": labels.get("alertname", "?"),
-                               "instance": labels.get("instance", ""),
-                               "age": age, "why": why}
+                TRACKED[key] = {"first": now, "escalated": 0.0, "level": 0, "level2": 0.0,
+                                "escalatedAge": 0.0, "absent": 0,
+                                "alertname": labels.get("alertname", "?"),
+                                "instance": labels.get("instance", ""),
+                                "age": age, "why": why}
                 log("开始跟踪 {}（已经 {:.0f} 秒）".format(labels.get("alertname", "?"), age))
-                entry = TRACKED[fp]
+                entry = TRACKED[key]
             entry["absent"] = 0
             entry["age"] = age
             entry["why"] = why
             level_now = entry["level"]
-        # 每级只喊一次：已经喊到这一级（或更高）就不再喊
+        # 每级只喊一次：已经喊到这一级（或更高）就不再喊。
+        # 这一条要在重启后也成立，所以 level 会跟着 --state-file 一起落盘。
         want = next_level(age)
         if want <= level_now:
             continue
@@ -358,25 +450,25 @@ def poll_once():
                 labels.get("alertname", "?"), age, why, labels.get("instance", "-"),
                 annotations.get("summary", "")))
             with LOCK:
-                TRACKED[fp]["level"] = want
+                TRACKED[key]["level"] = want
                 if want <= 1:
-                    TRACKED[fp]["escalated"] = now
-                    TRACKED[fp]["escalatedAge"] = age
+                    TRACKED[key]["escalated"] = now
+                    TRACKED[key]["escalatedAge"] = age
                     STATS["sent"] += 1
                 else:
-                    TRACKED[fp]["level2"] = now
+                    TRACKED[key]["level2"] = now
                     STATS["sent2"] += 1
             continue
         code, body = http_post(ARGS.to, payload)
         if code in (200, 202, 204):
             with LOCK:
-                TRACKED[fp]["level"] = want
+                TRACKED[key]["level"] = want
                 if want <= 1:
-                    TRACKED[fp]["escalated"] = now
-                    TRACKED[fp]["escalatedAge"] = age
+                    TRACKED[key]["escalated"] = now
+                    TRACKED[key]["escalatedAge"] = age
                     STATS["sent"] += 1
                 else:
-                    TRACKED[fp]["level2"] = now
+                    TRACKED[key]["level2"] = now
                     STATS["sent2"] += 1
             # 日志带 instance：同一条告警名可能落在很多台上，光看名字分不清
             # 升级的到底是哪一台，验证脚本也没法按它数「只升级了一次」。
@@ -396,12 +488,12 @@ def poll_once():
 
     # 清账：连续 --idle-clear 轮没出现，就当它恢复了
     with LOCK:
-        for fp in list(TRACKED):
-            if fp in seen:
+        for key in list(TRACKED):
+            if key in seen:
                 continue
-            TRACKED[fp]["absent"] += 1
-            if TRACKED[fp]["absent"] >= ARGS.idle_clear:
-                gone = TRACKED.pop(fp)
+            TRACKED[key]["absent"] += 1
+            if TRACKED[key]["absent"] >= ARGS.idle_clear:
+                gone = TRACKED.pop(key)
                 if gone["level"] > 0:
                     log("清账（已恢复，升到第 {} 级）：{}".format(gone["level"],
                                                             gone["alertname"]))
@@ -409,6 +501,8 @@ def poll_once():
         STATS["lastPollOk"] = 1
         STATS["lastPollAt"] = now
         STATS["oldest"] = oldest
+    # 落了盘才叫"重启不会重喊"：放在 LOCK 外面（save_state 自己会拿 LOCK）
+    save_state()
 
 
 def snapshot():
@@ -436,6 +530,13 @@ def render_metrics():
         "# TYPE yichen_alert_escalation_max_level gauge",
         "yichen_alert_escalation_max_level {}".format(
             max([v["level"] for v in rows.values()] or [0])),
+        "# HELP yichen_alert_escalation_state_restored 启动时从状态文件恢复了几条升级记账",
+        "# TYPE yichen_alert_escalation_state_restored gauge",
+        "yichen_alert_escalation_state_restored {}".format(STATE_LOADED),
+        "# HELP yichen_alert_escalation_state_entries 最近一次落盘里记着几条"
+        "（0 = 没配 --state-file 或还没落过盘）",
+        "# TYPE yichen_alert_escalation_state_entries gauge",
+        "yichen_alert_escalation_state_entries {}".format(STATE_SAVED),
         "# HELP yichen_alert_escalation_oldest_seconds 最老的那条 active 已经多久（没有则 0）",
         "# TYPE yichen_alert_escalation_oldest_seconds gauge",
         "yichen_alert_escalation_oldest_seconds {:.3f}".format(stats["oldest"]),
@@ -500,6 +601,12 @@ def render_status():
         "tracked": len(rows),
         "sent": stats["sent"],
         "sent2": stats["sent2"],
+        "stateFile": ARGS.state_file,
+        "stateRestored": STATE_LOADED,
+        "stateEntries": STATE_SAVED,
+        "stateSavedAge": None if not STATE_AT else round(time.time() - STATE_AT, 1),
+        "stateErr": STATE_ERR,
+        "blindState": bool(ARGS.blind_state),
         "items": items,
     }, ensure_ascii=False)
 
@@ -550,6 +657,13 @@ def loop():
         log("阶梯：只喊一级（{}）".format(
             "--blind-level2 生效" if ARGS.blind_level2
             else "--after2 没配或不递增，{:.0f} 秒以上只喊一次".format(ARGS.after)))
+    if not ARGS.state_file:
+        log("升级记账只存内存（没配 --state-file）：重启之后喊过的会被再喊一遍")
+    elif ARGS.blind_state:
+        log("--blind-state 生效：本次不读也不写 {}，重启会重喊".format(ARGS.state_file))
+    else:
+        log("升级记账落盘到 {}（超过 {:.0f} 秒没更新的整份不读）".format(
+            ARGS.state_file, ARGS.state_ttl))
     while not STOP.is_set():
         poll_once()
         STOP.wait(ARGS.interval)
@@ -584,11 +698,20 @@ def main():
                         help="反证：不加规则的 for，回到把 startsAt 当故障开始的行为")
     parser.add_argument("--blind-level2", action="store_true",
                         help="反证：不设第二级，回到「升一次就完」")
+    parser.add_argument("--state-file", default="",
+                        help="升级记账落盘到哪个文件（空 = 只存内存，重启就会重喊）")
+    parser.add_argument("--state-ttl", type=float, default=86400.0,
+                        help="状态文件超过多少秒算太老、整份不读（默认 86400）")
+    parser.add_argument("--blind-state", action="store_true",
+                        help="反证：不读不写状态文件，回到「重启就把喊过的再喊一遍」")
     parser.add_argument("--blind-calibrate", action="store_true",
                         help="反证：不校准，看它会不会照旧自信地判")
     parser.add_argument("--inject-skew", type=float, default=None,
                         help="反证：判据按这个钟差算（真实校准不参与，SKEW_REAL 不变）")
     ARGS = parser.parse_args()
+
+    # 先读账再开始轮询：否则第一轮的空表会把上一轮"已经喊过"的覆盖掉
+    load_state()
 
     if ARGS.inject_skew is not None:
         # 反证用：判据按注入值算，SKEW_REAL 也一起给（否则会走进"从未校准"分支）
@@ -613,6 +736,7 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     loop()
+    save_state()
     server.shutdown()
     return 0
 

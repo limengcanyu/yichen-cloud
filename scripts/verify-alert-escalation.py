@@ -23,6 +23,7 @@
   D2 升级的 10 分钟是两台机器的 10 分钟（钟差进判据）
   D3 起算点是「故障开始」，不是「for 满足」（规则的 for 加回去）
   D4 喊了一次还是没人管 → 第二级换一套话再喊（`--after2`；反证只喊一级）
+  D5 记账跨重启（`--state-file`）：重启后不许把已经喊过的再喊一遍
 
 用法：
     python3 scripts/verify-alert-escalation.py
@@ -319,6 +320,8 @@ def main():
                         help="反证：D3 的第一个实例也不加规则的 for，看 D3 会不会红")
     parser.add_argument("--blind-level2", action="store_true",
                         help="反证：D4 的第一个实例也只喊一级，看 D4 会不会红")
+    parser.add_argument("--blind-state", action="store_true",
+                        help="反证：D5 重启后的那一波也不读状态文件，看 D5 会不会红")
     ARGS = parser.parse_args()
 
     # 每轮实例名都不同：AM 不会因为同 fingerprint 的新告警去改写 startsAt，
@@ -718,6 +721,68 @@ def main():
                 lp_item is not None, lp_level, lp_at, lq_item is not None,
                 lq_age, lq_level, lq_at, "二次升级" in lq_text,
                 ladder_p_log, ladder_q_log))
+
+    # ---------- D5 记账跨重启：已经喊过的不许再喊一遍 ----------
+    # 内存里的账一重启就没了，AM 里那批还 active 的告警从第 0 级重新爬。实测（148）：
+    # 起实例灌一条告警，5 秒一级、20 秒二级；kill 掉再起，同一份载荷 27 秒时又喊了
+    # 一次二级。所以账要落盘，键还得含 startsAt——恢复后又响是**新的一次故障**。
+    state_p = "/tmp/yichen-escalation-state-p.json"
+    wave1_log = "/tmp/yichen-escalation-state-w1.log"
+    wave2_log = "/tmp/yichen-escalation-state-w2.log"
+    wave3_log = "/tmp/yichen-escalation-state-w3.log"
+    for path in (state_p, wave1_log, wave2_log, wave3_log):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    def waves(logfile, instance):
+        """这一次实例运行里，这条告警被喊了几声（dry-run 也打这一行）。"""
+        return sum(1 for line in read_text(logfile).splitlines()
+                   if instance in line and ("该升级" in line or "该二次升级" in line))
+
+    proc_w1 = esc2(["--state-file", state_p], wave1_log, after="5", after2="20")
+    esc2_up()
+    am_fire("state-p", 0)
+    w1_item = wait_for(lambda: ladder_reached(inst("state-p")), 50)
+    stop_proc(proc_w1)
+    esc2_gone()
+    w1 = waves(wave1_log, inst("state-p"))
+
+    # 第二次起：同一份载荷还在 AM 里，同一个状态文件——一声都不该再发
+    wave2_extra = ["--state-file", state_p]
+    if ARGS.blind_state:
+        wave2_extra.append("--blind-state")
+    proc_w2 = esc2(wave2_extra, wave2_log, after="5", after2="20")
+    w2_snap = esc2_up()
+    time.sleep(15)
+    w2_item = esc2_item(inst("state-p"))
+    stop_proc(proc_w2)
+    esc2_gone()
+    w2 = waves(wave2_log, inst("state-p"))
+
+    # 第三次起：--blind-state，不许读账——必须又喊一声（这条让它能红）
+    proc_w3 = esc2(["--state-file", state_p, "--blind-state"], wave3_log,
+                   after="5", after2="20")
+    esc2_up()
+    time.sleep(12)
+    stop_proc(proc_w3)
+    esc2_gone()
+    w3 = waves(wave3_log, inst("state-p"))
+
+    w2_level = None if not w2_item else w2_item.get("level")
+    w2_restored = None if not w2_snap else w2_snap.get("stateRestored")
+    if w1_item and w1 == 2 and w2_level == 2 and w2 == 0 and w3 >= 1:
+        ok("D5 记账跨重启：重启后不再重喊",
+           "第一波喊了 {} 声（一级 + 二级）；重启后读回 {} 条账、这条 still 第 {} 级、"
+           "又喊了 {} 声；命令行上加 --blind-state 才又喊 {} 声".format(
+               w1, w2_restored, w2_level, w2, w3))
+    else:
+        bad("D5 记账跨重启：重启后不再重喊",
+            "第一波 {} 声（期望 2）、第二波 {} 声（期望 0，level={}、恢复账 {} 条）、"
+            "第三波 {} 声（期望 ≥1）——账没跨重启，进程重启一次就把已经喊过的再喊一遍"
+            "（日志 {} / {} / {}，状态 {}）".format(
+                w1, w2, w2_level, w2_restored, w3, wave1_log, wave2_log, wave3_log, state_p))
 
     return finish()
 
