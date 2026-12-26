@@ -1,5 +1,79 @@
 # 变更记录
 
+## 2026-12-26（第一百四十五轮）：升级判据的尺子
+
+### 现象：`--after 600` 是拍在"两机同步"上的
+
+`alert-escalate.py` 判"这条告警多久没人管了"，用的是 `time.time() - startsAt`。
+`startsAt` 是 **Prometheus 的**钟（规则评估那刻它自己打的），`time.time()` 是本机的钟。
+它的参数表里只有 `--am`，连 Prometheus 地址都没有——这个减法从 145 之前从没被校准过。
+
+60 秒钟差放在 600 秒阈值上：
+
+| 真实已经多久 | 钟差 +60（对方快） | 钟差 −60（对方慢） |
+| --- | --- | --- |
+| 10 分 0 秒 | 算成 9 分 → **晚 1 分钟才喊** | 算成 11 分 → 到点喊 |
+| 9 分 0 秒 | 8 分 → 不喊 | 10 分 → **提前 1 分钟喊** |
+
+上一轮（144）给 guard 配了尺子，但**升级这条线比 guard 更依赖它**：guard 判"心跳新不新"，
+升级判"要不要再喊一个人"。
+
+### 判据：不知道的时候往"早喊"那边错
+
+`--prom`（默认 9090）+ `--calibrate-interval`（60 秒）+ `--calibrate-stale`（300 秒）
++ `--skew-slack`（5 秒），算法与 144 同一套（`time()` 是 scalar，值在 `result[1]`）。
+
+与 guard 不同的是**过期不判 alarm**：升级进程的输出是"再喊一个人"，不是状态判据，
+把"我校准过期了"混进去会让语义乱掉。过期只改一件事——这次按不知道算，而不知道时：
+
+| 错的方向 | 后果 |
+| --- | --- |
+| 偏高 `age + slack` | 9 分 55 秒的告警提前 5 秒喊一声——多一条消息，可恢复 |
+| 偏低 `age - slack` | 已经 10 分钟没人管的告警**再等 5 秒**——这条链路存在的理由就是不让它等 |
+
+所以未知/过期取上界。`--skew-slack` 把"我不知道"量化成 5 秒，日志与 `/status`
+里能读到这一次是按哪个值判的。
+
+### 实测（本机，`--after 30 --dry-run`，同一份"40 秒前"的载荷）
+
+| 编号 | 起法 | 结果 |
+| --- | --- | --- |
+| A 正常 | 默认校准 | **升级**：`[dry-run] 该升级 YichenServiceDown（41 秒；钟差 -0.001 秒（校准 1 秒前））` |
+| B 校准了 | `--inject-skew 30` | **不升级**：日志里这台出现 **0 次**（40 − 30 = 10 < 30） |
+| C 不知道 | `--blind-calibrate` | **升级**：`（48 秒；未校准：--blind-calibrate，按上界 +5 秒算）` |
+
+A 的 `/status`：`skew=-0.002`、`skewBasis="钟差 -0.002 秒（校准 3 秒前）"`、`calibrateAge=3.0`。
+
+### 进 CI：`verify-alert-escalation.py` 补 D2（第 10 项）
+
+两个独立实例（`:9105`，`--after 30 --dry-run`，不动真群），同一份"40 秒前"的载荷：
+
+| 编号 | 起法 | 结果 |
+| --- | --- | --- |
+| 主路 | 默认 | **10/10**，D2 打"正常校准（钟差 0.007 秒）按 41.8 秒升了；把钟差改成 +30 后只算 20.9 秒，没升（阈值 30）" |
+| 反证 | `--blind-skew` | **9/10，只 D2 红**："Q：算成 51.3 秒、升级时间=1798271082"——不注入钟差，Q 与 P 一样升了 |
+
+只测"Q 不升"会假绿（任何原因不升都算过），所以 P 必须先升：成对才是证据。
+`:9105` 要连起两个实例，端口释放用 socket 探测等，不靠 sleep 赌。
+
+### 边界
+
+- 不替代 AM 的 `repeat_interval`：AM 管"还在响就每小时再说一次"，这里管"多久没人管就换个人"。
+- 只校准 `startsAt` 这一处减法；`TRACKED` 里的 `first`/`escalated` 都是本机时间，同源相减不用校准。
+- `startsAt` 在未来的告警仍跳过，但"未来"判定改用校准后的差。
+- 校准值不持久化，重启后重量；`--calibrate-stale` 内会有一次按"不知道"处理。
+
+### 改动
+
+`scripts/alert-escalate.py`：`SKEW` / `SKEW_REAL` / `SKEW_AT` / `SKEW_RTT` / `SKEW_ERR`、
+`measure_skew()`、`calibrate_once()`、`calibrate_loop()`、`judge_skew()`、`judge_age()`、
+`fetch_firing()` 改判 `judge_age` 并把判据依据带进日志、`/metrics` 两条新指标、
+`/status` 六个新字段、参数 `--prom`/`--calibrate-interval`/`--calibrate-stale`/`--skew-slack`/
+`--blind-calibrate`/`--inject-skew`。
+`scripts/verify-alert-escalation.py`：补 D2、`status_of(port)`、`--esc2-port`、`--blind-skew`。
+`deploy/prometheus/metric-coverage.yml`：两条新指标进 `declared_extra` + 白名单（含理由）。
+`docs/design/escalate-owns-its-ruler.md`。
+
 ## 2026-12-26（第一百四十四轮）：看门人的尺子得自己带
 
 ### 现象：上一轮量出了钟差，这一轮发现量钟差的人手里没尺子

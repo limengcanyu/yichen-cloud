@@ -6108,6 +6108,39 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 升级判据的尺子（`alert-escalate.py`）
+
+`age = now - startsAt` 跨两台机器的钟：`startsAt` 是 Prometheus 打的，`now` 是本机的。
+145 起它自己带尺子。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--prom` | `http://127.0.0.1:9090` | 校准源 |
+| `--calibrate-interval` | 60 秒 | 多久量一次 |
+| `--calibrate-stale` | 300 秒 | 超过多久没更新就按"不知道"算（**不判 alarm**，只降级） |
+| `--skew-slack` | 5 秒 | 两台机器最长差多少；不知道时按它取上界 |
+| `--blind-calibrate` | 关 | 反证：不校准 |
+| `--inject-skew` | 无 | 反证：判据按这个钟差算（`SKEW_REAL` 不变） |
+
+判据：已知 → `age = now - startsAt - skew`；不知道 → `age = now - startsAt + slack`。
+方向是设计出来的：升级的误判代价不对称，多喊一声可恢复，漏掉一条 10 分钟没人管的告警不行。
+
+### D2（`verify-alert-escalation.py` 第 10 项）
+
+独立实例 `:9105`（`--after 30 --dry-run --calibrate-interval 5`），同一份"40 秒前"的载荷：
+
+| 实例 | 起法 | 期望 |
+| --- | --- | --- |
+| P | 默认校准 | `/status` 里该 instance 的 `escalatedAt > 0`（40 > 30） |
+| Q | `--inject-skew 30` | `escalatedAt == 0`（40 − 30 = 10 < 30） |
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-alert-escalation.py` | **10/10**，D2 打"按 41.8 秒升了；改成 +30 后只算 20.9 秒，没升" |
+| 加 `--blind-skew` | **9/10，只 D2 红**（Q 算成 51.3 秒也升了） |
+
+`:9105` 要连起两个实例，端口释放靠 socket 探测等（`esc2_gone()`），不靠 sleep 赌。
+
 ## 看门人的尺子得自己带
 
 143 给 guard 的判据补了钟差，可 guard 原本连一个 Prometheus 地址都没有——那个 `SKEW`
