@@ -6108,6 +6108,40 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 看门人的尺子得自己带
+
+143 给 guard 的判据补了钟差，可 guard 原本连一个 Prometheus 地址都没有——那个 `SKEW`
+是拍的 0。给它量钟差的人，正是它要保护的那个 Prometheus。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--prom` | `http://127.0.0.1:9090` | 校准源；量不到就保留旧值 |
+| `--calibrate-interval` | 60 秒 | 后台线程多久量一次 |
+| `--calibrate-stale` | 300 秒 | 校准值多久没更新就判 alarm |
+| `--blind-calibrate` | 关 | 反证用：不校准，看它会不会装正常 |
+| `--inject-skew` | 0 | 反证用：强行给判据灌一个钟差 |
+
+判据链：`gap = 现在 - 评估时刻 - skew`，且**校准过期优先于新鲜度**——
+"我不知道两台机器差多少"比"心跳看起来挺新"更要紧。规则只在"曾经成功校准过"之后
+才生效，Prometheus 从没就绪的机器上不会一启动就报警。
+
+### D3（`verify-alert-guard-liveness.py` 第 11 项）
+
+独立实例 `:9104`（`--calibrate-interval 2 --calibrate-stale 15`）先校准成功 + 灌一条
+5 秒前的心跳判 ok，然后 `docker pause yichen-cloud-prometheus-1`，等它改判 alarm。
+`docker pause` 用 `try/finally` 包住：一次异常留下一台被冻住的 Prometheus，
+后面 CI 每一步都会跟着崩。
+
+| 命令 | 期望 |
+| --- | --- |
+| `--yes` | **11/11**，D3 打"校准 15 秒没更新（上限 15）……TimeoutError: timed out（校准年龄 16 秒）" |
+| `--yes --blind-calibrate` | **10/11，只 D3 红**："pause 前 ok=True、pause 后 alarm=False，note：心跳里的评估时刻落后 47.3 秒；钟差 +0.000 秒（未校准：--blind-calibrate）" |
+
+反证那句 note 就是这一轮的病：尺子被冻住，它还在判 ok，而且自己写着"未校准"。
+
+复跑：`docker pause/unpause` 只碰 Prometheus 容器；跑完照旧
+`kill -9 $(cat /tmp/yichen-guard-liveness.pid)` 再跑第 45 步 watchdog。
+
 ## 判据在减两台机器的钟，先把钟差量出来
 
 `watchdog.py` 的 C2 / E1 判的是 `receivedAt`（本机 sink）− 注解时刻（Prometheus），

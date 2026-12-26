@@ -1,5 +1,81 @@
 # 变更记录
 
+## 2026-12-26（第一百四十四轮）：看门人的尺子得自己带
+
+### 现象：上一轮量出了钟差，这一轮发现量钟差的人手里没尺子
+
+143 把 `CLOCK_SLACK = 5.0` 写进了 guard 的判据：`gap = 现在 - 评估时刻 - SKEW`。
+可是 guard 的参数表里**一个 Prometheus 地址都没有**——那个 `SKEW` 是拍出来的 0，
+而且从 142 到 143 一直没人注意到"守卫在用一个自己量不了的前提做判断"。
+
+更难看的地方在于尺子的归属：
+
+```
+YichenWatchdogGuardDown ──── 保护 ────> guard ──── 需要 ────> Prometheus 的 time()
+        ↑                                                            │
+        └──────────────── 要喊人就得先知道 Prometheus 挂了 <──────────┘
+```
+
+能量钟差的只有 Prometheus，而 Prometheus 恰恰是 guard 要保护的对象。
+它停掉的时候，正是 `gap` 最需要准确的时候；而旧代码在那个时候仍然拿一个
+固定的 0 去减，判得比谁都自信。
+
+### 判据
+
+1. `--prom`（默认 `http://127.0.0.1:9090`）+ `--calibrate-interval`（默认 60 秒）：
+   guard 后台起一个校准线程，读 `time()` 算钟差（往返中点）。
+2. 量不到就**保留旧值**并把错误暴露在 `/status` 的 `calibrateErr` 里——
+   不静默当成 0，那是 143 之前的状态。
+3. `--calibrate-stale`（默认 300 秒）：校准值超过这个岁数没更新 → 判 alarm，
+   note 直接写"判据已经不知道两台机器差多少"+ 校准源 + 最后一次错误。
+   **只在"曾经成功过"之后才判**，否则 Prometheus 从未就绪的机器上会一启动就报警。
+4. `/metrics` 加 `yichen_watchdog_skew_seconds`、`yichen_watchdog_calibrated_age_seconds`
+   （从没成功报 `NaN`，不用 -1——142 已经吃过这个亏）。
+
+### 实测（三项，都为夜里本机实跑）
+
+| 场景 | 起法 | 结果 |
+| --- | --- | --- |
+| 正常 | 默认 | ok，note："心跳里的评估时刻落后 7.1 秒；钟差 -0.001 秒（校准 2 秒前）" |
+| 不校准 | `--blind-calibrate`，同一条 100 秒前的心跳 | **ok，gap 102.1**（拿 0 减，判得理直气壮） |
+| 校准了 | `--inject-skew -40`，同一条心跳 | **alarm，gap 142.1**（校准真进了判据） |
+| 尺子被冻住 | `docker pause yichen-cloud-prometheus-1` + `--calibrate-stale 20` | **alarm**："校准 26 秒没更新（上限 20）——判据已经不知道两台机器差多少，校准源 http://127.0.0.1:9090 的最新错误：TimeoutError: timed out"；`unpause` 后回 ok |
+
+第二行和第三行是同一份载荷、只换一个开关：102.1 是**错的**（真值 142.1），
+差别正好是那 40 秒的钟差。
+
+### 进 CI：guard-liveness 补 D3
+
+真跑里 D3 用的是**独立实例**（`:9104`，`--calibrate-interval 2 --calibrate-stale 15`），
+`docker pause` 用 `try/finally` 包住——否则一次异常就会留下一台被冻住的 Prometheus，
+后面 CI 的每一步都会跟着崩。
+
+| 编号 | 命令 | 结果 |
+| --- | --- | --- |
+| 主路 | `verify-alert-guard-liveness.py --yes` | **11/11**，D3 打"Prometheus pause 期间判 alarm，note：校准 15 秒没更新（上限 15）——判据已经不知道两台机器差多少，校准源 http://127.0.0.1:9090 的最新错误：TimeoutError: timed out（校准年龄 16 秒）" |
+| 反证 | `--blind-calibrate` | **10/11，只 D3 红**："校准年龄读数=False、pause 前 ok=True、pause 后 alarm=False，note：心跳里的评估时刻落后 47.3 秒；钟差 +0.000 秒（未校准：--blind-calibrate）" |
+
+反证那一行正是这一轮要说的事：Prometheus 被冻住了，guard 还在判 ok，
+而且它判 gap 用的那个 47.3 秒自己也承认是"未校准"的。
+
+### 边界
+
+- 不替代 NTP：这是守卫**给自己判据**校准，不是给机器校时。
+- 校准值不持久化：重启后重新量，最长 `--calibrate-stale` 内会有一次不知道。
+- 只校准 guard 这一环：sink / forward / escalate 的秒级判据仍在各自脚本侧按 143 的方式处理。
+- 间隔不能太短：`time()` 是 scalar 查询，`--calibrate-interval 2` 只用于反证。
+
+### 改动
+
+`scripts/watchdog-guard.py`：STATE 加 `skew`/`calibratedAt`/`calibrateErr`、
+`measure_skew()`、`calibrate_loop()`、`judge()` 里校准过期判 alarm + `gap = now - anchor - skew`、
+参数 `--prom`/`--calibrate-interval`/`--calibrate-stale`/`--blind-calibrate`/`--inject-skew`、
+`/status` 与 `/metrics` 新字段、启动日志。
+`scripts/verify-alert-guard-liveness.py`：补 D3、`--blind-calibrate`、`--prom-container`、
+独立实例端口沿用 `--clock-port`。
+`deploy/prometheus/metric-coverage.yml`：两条新指标进 `declared_extra` + 白名单（含理由）。
+`docs/design/guard-owns-its-ruler.md`。
+
 ## 2026-12-26（第一百四十三轮）：判据在减两台机器的钟，先把钟差量出来
 
 ### 现象：每个秒级判据都自带一个没写出来的偏置
