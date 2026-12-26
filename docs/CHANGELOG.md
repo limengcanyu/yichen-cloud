@@ -1,5 +1,85 @@
 # 变更记录
 
+## 2026-12-26（第一百四十六轮）：起算点是"故障开始"，不是"for 满足"
+
+### 现象：`startsAt` 不是故障发生的时刻
+
+145 校准了 `age = now - startsAt` 里的钟差。这一轮量的是同一个减法里的**另一个词**：
+`startsAt` 到底是什么时刻。
+
+Prometheus 的 `/api/v1/alerts` 给 `activeAt`，AM 的 `/api/v2/alerts` 给 `startsAt`。
+本机 11 条逐条对表：
+
+| alertname | 规则 `for` | `startsAt − activeAt` | 差 − for |
+| --- | --- | --- | --- |
+| YichenAlertForwardDown | 60s | **60.00** | −0.00 |
+| YichenServiceDown（7 台） | 60s | **60.00** | −0.00 |
+| YichenAlertEscalatorDown | 60s | **60.00** | −0.00 |
+| YichenWatchdogGuardDown | 60s | **60.00** | −0.00 |
+| YichenWatchdog（心跳，对照组） | 0s | **−0.00** | −0.00 |
+
+差值不是抖动，是**精确等于规则的 `for`**：`startsAt = activeAt + for`。
+`for: 0` 的心跳这一对是零，正好证明差值不是 AM、也不是时钟造成的。
+
+### 为什么这是升级链路的病
+
+`alert-escalate.py` 减的是 `startsAt`，所以它算出来的每一秒都少了一整段 `for`：
+
+| 规则的 `for` | 真实已经发生 | 判据看到 | 偏差 |
+| --- | --- | --- | --- |
+| 1m（本仓现状） | 5 分钟 | 4 分钟 | 少 1 分钟 |
+| 10m | 5 分钟 | **还没到 for，根本不发** | 少 10 分钟 |
+| 30m | 40 分钟 | 10 分钟 | 少 30 分钟 |
+
+方向是"更晚才喊人"——145 刚论证过这个方向不能有，而它的量级是钟差的一千倍
+（钟差毫秒、`for` 分钟）。
+
+### 判据：把 `for` 加回起算点
+
+- 后台线程读 `/api/v1/rules?type=alert`，按 `alertname` 建 `for` 秒数表，`--rules-interval`（60 秒）刷新。
+- `age = now - startsAt - skew + for_of(alertname)`。
+- 查不到这条规则 → **按 0 加**，并计数 `forUnknown`（`/status` 可读）。不猜、不默认 60。
+- `--blind-for`：反证开关，不加 `for`（回到 145 的行为）。
+
+**为什么不用 `activeAt`**：AM 的 `/api/v2/alerts` 只有 `startsAt`/`endsAt`/`updatedAt`，
+不转发 `activeAt`。升级进程能拿到的只有 `startsAt`，所以只能用规则表把它翻译回去。
+
+### 实测（本机，`--after 30 --dry-run`，同一份"startsAt 在 10 秒前"的载荷）
+
+| 编号 | 起法 | 结果 |
+| --- | --- | --- |
+| A 默认 | 读规则表 | **升级**：`（72 秒；钟差 +0.011 秒（校准 6 秒前），起算点 +60 秒（for 60 秒））`；`/status` 里 `forRules=25`、`forUnknown=0`、`rulesAge=13.0` |
+| B `--blind-for` | 不加 for | **不升级**：同一份载荷在日志里出现 **0 次**（10 < 30） |
+
+A 的 72 秒 = 10 秒（startsAt 到现在）+ 60 秒（for）+ 2 秒（轮询延迟）。
+
+### 进 CI：`verify-alert-escalation.py` 补 D3（第 11 项）
+
+| 编号 | 起法 | 结果 |
+| --- | --- | --- |
+| 主路 | 默认 | **11/11**，D3 打"把 for 加回去按 72.7 秒升了；不加只算 21.7 秒、没升——规则表 25 条" |
+| 反证 | `--blind-for` | **10/11，只 D3 红**："P：规则表=0 条、判据=钟差 -0.002 秒；Q：算成 21.0 秒、升级时间=0.0" |
+
+D2 与 D3 各自关掉对方那一层：D2 的两个实例都带 `--blind-for`（只测钟差），
+D3 的两个实例只差 `--blind-for`（只测 for）。若不拆，D2 的载荷（`YichenServiceDown`，
+`for: 60s`）在加了 for 之后会算出 `40 − 30 + 60 = 70 > 30`，D2 立刻假红——这是 143
+"反证开关只该影响被反证的那条判据"的同一课。
+
+### 边界
+
+- 只改"多久没人管"这一处；`TRACKED["first"]` 仍记本机首次看见的时刻。
+- 规则表以 Prometheus 为准（`startsAt` 是它打的），与 AM 的配置不一致时信 Prometheus。
+- 不解决"`for` 期间还没告警"：`for: 10m` 的规则在 pending 那 10 分钟里没有任何东西能喊人，
+  那是 `for` 本身的取舍。
+
+### 改动
+
+`scripts/alert-escalate.py`：`FOR_TABLE`/`FOR_AT`/`FOR_ERR`、`fetch_rules()`、`rules_loop()`、
+`for_of()`、`judge_age(now, started, alertname)` 加 `for`、`STATS["forUnknown"]`、
+`/status` 五个新字段、参数 `--rules-interval`/`--blind-for`、启动日志与 docstring。
+`scripts/verify-alert-escalation.py`：补 D3、`esc2(..., blind_for)`、`--blind-for`。
+`docs/design/age-starts-at-for.md`。
+
 ## 2026-12-26（第一百四十五轮）：升级判据的尺子
 
 ### 现象：`--after 600` 是拍在"两机同步"上的

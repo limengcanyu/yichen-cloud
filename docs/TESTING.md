@@ -6108,6 +6108,37 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 起算点是「故障开始」，不是「for 满足」
+
+`startsAt` 是 Prometheus 在**规则 `for` 满足那一刻**打的，不是故障发生的时刻。
+本机 11 条实测：`startsAt − activeAt` 精确等于规则的 `for`（都是 60 秒），
+`for: 0` 的心跳这条为 0——所以差值来自 `for`，不是时钟。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--rules-interval` | 60 秒 | 多久刷新一次 `alertname → for` 的表 |
+| `--blind-for` | 关 | 反证：不加 `for`，回到 145 的行为 |
+
+判据：`age = now - startsAt - skew + for_of(alertname)`。查不到规则按 0 加并计
+`forUnknown`（`/status` 可读）——不猜、不默认 60。AM 不转发 `activeAt`，只能翻译回去。
+
+### D3（`verify-alert-escalation.py` 第 11 项）
+
+同一份 `startsAt` 在 10 秒前的载荷（`YichenServiceDown`，规则 `for: 60s`），阈值 30 秒：
+
+| 实例 | 起法 | 期望 |
+| --- | --- | --- |
+| P | 默认（读规则表） | `escalatedAt > 0`（10 + 60 = 70 > 30） |
+| Q | `--blind-for` | `escalatedAt == 0`（10 < 30） |
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-alert-escalation.py` | **11/11**，D3 打"按 72.7 秒升了；不加只算 21.7 秒、没升" |
+| 加 `--blind-for` | **10/11，只 D3 红**（P 规则表 0 条、Q 算成 21.0 秒） |
+
+D2 的两个实例都带 `--blind-for`（D2 只测钟差），D3 的两个实例只差 `--blind-for`。
+不拆的话 D2 的载荷会因为 `+60` 变成 `70 > 30` 而假绿/假红——反证开关只该影响被反证的那条判据。
+
 ## 升级判据的尺子（`alert-escalate.py`）
 
 `age = now - startsAt` 跨两台机器的钟：`startsAt` 是 Prometheus 打的，`now` 是本机的。
