@@ -351,6 +351,8 @@ def main():
         [sys.executable, os.path.join(SCRIPTS, "alert-escalate.py"),
          "--port", str(ARGS.esc_port),
          "--am", ARGS.am,
+         # 显式传校准源：不传就吃 PROM 环境变量，CI 与本机一旦不同就是两套前提
+         "--prom", ARGS.prom,
          "--to", "http://127.0.0.1:{}/alert?channel=dingtalk".format(ARGS.fwd_port),
          "--after", str(ARGS.after),
          "--interval", str(ARGS.interval)],
@@ -520,7 +522,7 @@ def main():
     def esc2(extra, logfile, blind_for=True):
         """D2 只测钟差、D3 只测 for：反证开关只该影响被反证的那条判据（143 的教训）。"""
         args = [sys.executable, os.path.join(SCRIPTS, "alert-escalate.py"),
-                "--port", str(ARGS.esc2_port), "--am", ARGS.am,
+                "--port", str(ARGS.esc2_port), "--am", ARGS.am, "--prom", ARGS.prom,
                 "--to", "http://127.0.0.1:{}/alert?channel=dingtalk".format(ARGS.fwd_port),
                 "--after", "30", "--interval", "3", "--dry-run",
                 "--calibrate-interval", "5", "--calibrate-stale", "600"]
