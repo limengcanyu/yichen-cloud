@@ -1,5 +1,35 @@
 # 变更记录
 
+## 2026-12-26（第一百四十九轮）：升级进程自己挂了，谁去喊人
+
+### 现象：链条最后一跳没人看
+
+135~148 把 `alert-escalate.py` 做成了"没人管就再喊一声"的角色，可它自己一死，
+`Prometheus → AM → escalate → 群` 就断在最后一跳。`E1` 只验了规则
+`YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。
+规则写了不等于测过（131），这一轮验它**真响**。
+
+### 落地
+
+- 新脚本 `scripts/verify-alert-escalator-liveness.py`（六项，约 6 分钟）
+- CI 新增一步「升级进程自己挂了谁去喊人（真 kill 一次 · 起来就不响）」，`timeout-minutes: 14`
+- 设计文档 `docs/design/escalator-watched-by-prometheus.md`
+
+### 这一轮踩的三个坑（都是"判据不干净"）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 9103 平时没人跑，规则**此刻已在响** | 本机开工实测 `up=0`、ALERTS 1 条、AM 1 条 active | 补 **A2**：起进程 → 等 for 过去 → 等它自己 resolved，后面的"响"才是这次 kill 造成的 |
+| `ALERTS{alertname}` 在 **pending** 也算一条 | kill 后 10 秒就数到 1，判成"响了"；实际 60 秒才 firing、**70 秒**才进 AM | 判据带 `alertstate="firing"`，等待窗口按 70 秒给 |
+| A2 的 **resolved 通知会排队** | 基线立刻取，群里晚到的"恢复"消息（文案同样带「没人升级了」）把 B1 判红 | 取基线前先等群里静默 30 秒 |
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路 | **6/6**：`up` 变 0 → ALERTS firing → AM 1 条 → 群里真收到 2 条 |
+| `--blind-kill` | **5/6，只 B2 红** |
+
 ## 2026-12-26（第一百四十八轮）：升级记账要跨重启
 
 ### 现象：进程一重启，喊过的又被喊一遍

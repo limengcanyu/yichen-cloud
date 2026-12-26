@@ -6108,6 +6108,49 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 升级进程自己挂了，谁去喊人
+
+`E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。
+`verify-alert-escalator-liveness.py` 验它**真响**：kill 掉自己起的 escalate，
+`up{job="alert-escalate"} == 0` 持续 1 分钟 → AM → 群。
+
+| 项 | 做什么 | 判据 |
+| --- | --- | --- |
+| A0 | 起 escalate | `/metrics` 读得出、`polls_total >= 1` |
+| A1 | Prometheus 抓到了 | `up == 1` |
+| A2 | 旧账先消掉 | `firing` 消失且 AM 空（130 秒） |
+| B1 | 反证：不杀就不响 | 75 秒内 `firing` 空、AM 空、群里增量 0 |
+| B2 | 杀掉它 | `up=0` → `firing` → AM 1 条 → 群里增量 ≥1 |
+| C1 | 拉回来 | `up=1` 且 `firing` 消失（110 秒） |
+
+### 三个必须知道的时序（实测对表）
+
+`9103` 平时没人跑，所以开工时这条规则**已经在响**（`up=0`、ALERTS 1 条、AM 1 条 active）。
+A2 就是为这个补的——不先等它自己 resolved，"杀了之后响了"证明不了任何事。
+
+kill 之后：
+
+| t+ | `up` | `ALERTS{alertname}` | `ALERTS{...,alertstate="firing"}` | AM |
+| --- | --- | --- | --- | --- |
+| 10s | 0 | 1 | 0（pending） | 0 |
+| 60s | 0 | 1 | 1 | 0 |
+| **70s** | 0 | 1 | 1 | **1（active）** |
+
+所以判据必须带 `alertstate="firing"`，AM 的等待窗口要按 70 秒给——`ALERTS` 在 pending
+时就有一条，只数条数会把 pending 当"响了"。
+
+还有一处：A2 里旧告警 resolved 时适配器会发"恢复"消息（`send_resolved: true`），文案
+同样带「没人升级了」，而且会在 AM 的 `group_interval` 里排队，A2 判完之后才到群里。
+取群消息基线前要先等**静默 30 秒**，否则 B1 会红在"恢复消息来得晚"上。
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-alert-escalator-liveness.py` | **6/6**，B2 打"up 变 0 → ALERTS 进 firing → AM 里 1 条 → 群里真收到 2 条" |
+| 加 `--blind-kill` | **5/6，只 B2 红**（不杀就什么都没发生） |
+
+脚本**只 kill 自己 `Popen` 出来的那个 pid**，绝不 pkill、绝不按端口杀别人的进程
+（137 的规矩）。端口被占时直接红并提示"自己看清楚是谁占的"。
+
 ## 升级记账要跨重启
 
 147 的"每级各喊一次"只在内存里。进程一重启，AM 里还 active 的告警从第 0 级重新爬，
