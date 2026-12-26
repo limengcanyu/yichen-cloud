@@ -76,6 +76,19 @@ YichenWatchdogGuardDown ──── 保护 ────> guard ──── 需
 `deploy/prometheus/metric-coverage.yml`：两条新指标进 `declared_extra` + 白名单（含理由）。
 `docs/design/guard-owns-its-ruler.md`。
 
+### CI 验收（run `51903578850` 全绿 52:38）
+
+| job | 结论 | 耗时 |
+| --- | --- | --- |
+| 格式 + 静态检查 + 单测 | success | 1:06 |
+| 集成验证 A · 业务链路 | success | 18:07 |
+| 集成验证 B · 调度 · 告警 · 故障注入 | success | 51:16 |
+
+B 的第 47 步（guard-liveness，11 项含 D3）**149 秒**，比 143 的 116 秒多 33 秒——
+D3 要等校准过期 15 秒再等 Prometheus 恢复，这段是新的固定成本。
+第 45 步 209 秒、第 46 步 108 秒与基线持平。**D3 在 CI 里第一次真跑就绿了**，
+不是只在夜里本机手工验过。
+
 ## 2026-12-26（第一百四十三轮）：判据在减两台机器的钟，先把钟差量出来
 
 ### 现象：每个秒级判据都自带一个没写出来的偏置
