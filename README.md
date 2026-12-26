@@ -125,7 +125,7 @@ yichen-cloud
 │   ├── verify-alert-eval-cost.py # 规则评估耗时：每组 ≤50ms、单条均 ≤15ms、合计 ≤100ms，顺带查「改完没 reload」（5 项，0.2 秒，只读）
 │   ├── verify-alert-storm.py # 一次故障风暴：三十条告警 → 三十条消息，或二十条挤一条（9 项，约 40 秒）
 │   ├── verify-alert-blind.py # 监控自己瞎了两分钟，群里一个字都没有（7 项，约 4 分钟，会停 Prometheus）
-│   ├── verify-alert-watchdog.py # 监控自己瞎了谁来喊：自抓自评是循环依赖，AM 会把心跳念旧，只有注解里的评估时刻会冻住（12 项，约 7 分钟，会 pause Prometheus；心跳按"无 instance、无 probe 标"认领，C1 还判间隔在 8~60 秒，`--blind-identity` / `--inject-cadence N` 是反证开关）
+│   ├── verify-alert-watchdog.py # 监控自己瞎了谁来喊：自抓自评是循环依赖，AM 会把心跳念旧，只有注解里的评估时刻会冻住（12 项，约 7 分钟，会 pause Prometheus；心跳按"无 instance、无 probe 标"认领，C1 判间隔 8~60 秒，C2 判"120 秒内等到过一条 ≤40 秒的"，`--blind-identity` / `--inject-cadence N` / `--inject-stale S` 是反证开关）
 │   ├── verify-alert-guard-liveness.py # guard 自己挂了谁去喊人：Prometheus 抓它的 /metrics，kill 掉 up=0 → 规则进群（9 项，约 5 分钟，会真 kill 一次；B3 只认不带 probe 标的同名告警，`--inject-presence` 是反证开关）
 │   ├── verify-alert-channel-dead.py # 投递成功≠被看见：按渠道记 last_success，哑了就让另一条渠道喊（10 项，约 90 秒，自起假机器人）
 │   ├── verify-alert-escalation.py # 消息到了群里但没人管：按时间升级、只升一次、恢复后清账；两条反证（2 分钟的不升、心跳不升）（9 项，约 90 秒，自起三件）
