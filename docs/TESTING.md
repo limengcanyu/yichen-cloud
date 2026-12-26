@@ -6108,6 +6108,49 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 喊了一次还是没人管，就再喊一声
+
+135 的升级只喊一声：同一个 fingerprint 只升级一次（B2）。那一声如果也没被看见，
+后面就再没有任何动作。147 加了第二级 `--after2`，第二级是**另一句话**
+（`【二次升级】`），不是把第一页再发一遍——同一页被淹的地方，第二页会照样被淹。
+
+| 参数 | 默认 | 作用 |
+| --- | --- | --- |
+| `--after` | 600 秒 | 第一级门槛 |
+| `--after2` | 0（不设） | 第二级门槛；`0` 或 `<= --after` 当没配，行为与 135 完全一致 |
+| `--blind-level2` | 关 | 反证：回到"升一次就完" |
+
+判据：`next_level(age)` 每轮算一次 `want`，`want <= level` 就跳过——**每级各喊一次**，
+不是每级每轮喊。`level` 只升不降；恢复清账整条删掉，再响从第 0 级重来。
+新指标 `yichen_alert_escalation_level2_total`（二次升级次数）、
+`yichen_alert_escalation_max_level`（当前最高级）；`/status` 每项多 `level` /
+`level2At` / `escalatedAgeSeconds`。
+
+### D4（`verify-alert-escalation.py` 第 12 项）
+
+同一份「刚开始」的告警，门槛压到 5 秒 / 20 秒，两个 `--dry-run` 实例成对反证：
+
+| 实例 | 起法 | 期望 |
+| --- | --- | --- |
+| P | `--after 5 --after2 20` | 约 20 秒后 `level == 2`、`level2At` 有值、日志有「二次升级」 |
+| Q | 同参数 + `--blind-level2` | 30 秒后 `level == 1`、`level2At == 0`、日志一次「二次升级」都没有 |
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-alert-escalation.py` | **12/12**，D4 打"配了两级时 20.3 秒喊到第 2 级；关掉到 29.5 秒还停在第 1 级" |
+| 加 `--blind-level2` | **11/12，只 D4 红**（P 也退化成一级） |
+
+### 这条反证自己假绿过一次
+
+第一次跑 `--blind-level2` 出来的是 **12/12 全绿**，两个原因叠在一起：
+
+1. 判据只写了 `lp_item and ...`——`lp_item` 是"跟踪到了"就为真，P 停在一级也照样过；
+2. 两个实例日志用 `append` 打开，上一轮残留的「二次升级」还在文件里，`in lp_text` 为真。
+
+改成 `lp_level == 2 and lp_at`（必须真到第 2 级）并在起实例前删掉日志文件，才红成 11/12。
+**反证的第一条要求是它自己会红**：只看"日志里有这行"和"跟踪到"，等于把 143/145
+反复讲的"假绿"再犯一次。
+
 ## 起算点是「故障开始」，不是「for 满足」
 
 `startsAt` 是 Prometheus 在**规则 `for` 满足那一刻**打的，不是故障发生的时刻。

@@ -1,5 +1,45 @@
 # 变更记录
 
+## 2026-12-26（第一百四十七轮）：喊了一次还是没人管，就再喊一声
+
+### 现象：一条告警这一生只会被喊一声
+
+135 把"没人管"变成动作，B2 又要求"同一个 fingerprint 只升级一次"。两条合起来：
+一条告警被升级过一次之后，`alert-escalate.py` 就不再管它。那一声如果也落在没人看的
+地方（半夜、群消息几十条、他正在开车），后面再没有任何动作——告警还 active，
+`ageSeconds` 一直涨，群里再没有新东西。
+
+AM 的 `repeat_interval: 1h` 兜不住这件事：它重复的是**同一页**，同一批人、同一个标题。
+第一页被淹的地方，第二页会以同样的方式被淹。
+
+### 落地
+
+- `next_level(age)` → 0/1/2：`--after` 第一级、`--after2` 第二级；
+  `want <= level` 跳过，**每级各喊一次**，不是每级每轮喊
+- 第二级是另一句话：summary 前缀 `【二次升级】`、标签 `escalated="2"`、
+  日志动词「二次升级」（第一级仍是 `【升级】` / `true` / 「已升级」，下游不用改）
+- 记账多 `level`（只升不降）、`level2`、`escalatedAge`；恢复清账整条删，再响从第 0 级重来
+- 新指标 `yichen_alert_escalation_level2_total`、`yichen_alert_escalation_max_level`；
+  `/status` 每项 +`level`/`level2At`/`escalatedAgeSeconds`，顶层 +`after2Seconds`/`blindLevel2`/`sent2`
+- 参数 `--after2`（默认 0 = 不设，行为与 135 完全一致）、`--blind-level2`（反证）
+- 设计文档 `docs/design/escalate-has-a-second-level.md`
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 门槛 5 秒 / 20 秒，配两级 | 5.2 秒喊「该升级」、20.0 秒喊「该二次升级」，`level=2` |
+| 同参数 + `--blind-level2` | 30 秒时 `level=1`、`level2At` 空、日志 0 条「二次升级」 |
+| 主路 `verify-alert-escalation.py` | **12/12**，D4 打"配了两级时 20.3 秒喊到第 2 级" |
+| 反证 `--blind-level2` | **11/12，只 D4 红** |
+
+### 这一轮自己踩的坑
+
+`--blind-level2` 第一次跑出来是 **12/12 全绿**——反证没红，等于这轮新加的那一项
+根本没被验证。两处叠在一起：判据只写了 `lp_item`（"跟踪到了"就为真，P 停在一级也过），
+日志用 `append` 打开所以上一轮的「二次升级」还躺在文件里。改成必须 `level == 2`
+且 `level2At` 有值、并在起实例前删日志，才红成 11/12。写进 TESTING 章节了。
+
 ## 2026-12-26（第一百四十六轮）：起算点是"故障开始"，不是"for 满足"
 
 ### 现象：`startsAt` 不是故障发生的时刻
