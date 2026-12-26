@@ -20,12 +20,15 @@
   E1 规则 YichenAlertEscalatorDown 在且 bot="true"
   F1 反证：心跳类告警不升级（探针不是故障；故意用 severity=critical，
      这样唯一能挡住它的就是"按名字排除"，不会被严重度顺手挡住）
+  D2 升级的 10 分钟是两台机器的 10 分钟（钟差进判据）
+  D3 起算点是「故障开始」，不是「for 满足」（规则的 for 加回去）
+  D4 喊了一次还是没人管 → 第二级换一套话再喊（`--after2`；反证只喊一级）
 
 用法：
     python3 scripts/verify-alert-escalation.py
 
 需要：Alertmanager 9093、Prometheus 9090（已加载 job_name: alert-escalate）、
-宿主机 9100 / 9103 / 9113 空闲。只起停自己拉起的进程，不动任何别人的容器。
+宿主机 9100 / 9103 / 9105 / 9113 空闲。只起停自己拉起的进程，不动任何别人的容器。
 """
 
 import argparse
@@ -314,6 +317,8 @@ def main():
                         help="反证：D2 不给第二个实例注入钟差，看 D2 会不会红")
     parser.add_argument("--blind-for", action="store_true",
                         help="反证：D3 的第一个实例也不加规则的 for，看 D3 会不会红")
+    parser.add_argument("--blind-level2", action="store_true",
+                        help="反证：D4 的第一个实例也只喊一级，看 D4 会不会红")
     ARGS = parser.parse_args()
 
     # 每轮实例名都不同：AM 不会因为同 fingerprint 的新告警去改写 startsAt，
@@ -519,13 +524,16 @@ def main():
     skew_p_log = "/tmp/yichen-escalation-skew-p.log"
     skew_q_log = "/tmp/yichen-escalation-skew-q.log"
 
-    def esc2(extra, logfile, blind_for=True):
-        """D2 只测钟差、D3 只测 for：反证开关只该影响被反证的那条判据（143 的教训）。"""
+    def esc2(extra, logfile, blind_for=True, after="30", after2=None):
+        """D2 只测钟差、D3 只测 for、D4 只测阶梯：反证开关只该影响被反证的那条判据
+        （143 的教训）。after/after2 可覆盖，D4 要用很小的门槛否则一等就是几分钟。"""
         args = [sys.executable, os.path.join(SCRIPTS, "alert-escalate.py"),
                 "--port", str(ARGS.esc2_port), "--am", ARGS.am, "--prom", ARGS.prom,
                 "--to", "http://127.0.0.1:{}/alert?channel=dingtalk".format(ARGS.fwd_port),
-                "--after", "30", "--interval", "3", "--dry-run",
+                "--after", after, "--interval", "3", "--dry-run",
                 "--calibrate-interval", "5", "--calibrate-stale", "600"]
+        if after2 is not None:
+            args.extend(["--after2", after2])
         if blind_for:
             args.append("--blind-for")
         args.extend(extra)
@@ -642,6 +650,74 @@ def main():
             "（日志 {} / {}）".format(
                 fp_item is not None, fp_rules, fp_basis, fq_item is not None,
                 fq_age, fq_esc, for_p_log, for_q_log))
+
+    # ---------- D4 喊了一次还是没人管：第二级换一套话 ----------
+    # 135 的升级只喊一声；喊完还在，就再没有下一声了。`--after2` 是第二级：门槛过了
+    # 再喊一次，但话不一样（【二次升级】）——第二级如果只是把第一页再发一遍，
+    # 那第二次也照样被淹，这一层就白做了。门槛压到 5 秒 / 20 秒，不等真的 10 分钟。
+    ladder_p_log = "/tmp/yichen-escalation-ladder-p.log"
+    ladder_q_log = "/tmp/yichen-escalation-ladder-q.log"
+
+    def read_text(path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                return handle.read()
+        except FileNotFoundError:
+            return ""
+
+    def ladder_reached(instance):
+        item = esc2_item(instance)
+        return item if item and item.get("level", 0) >= 2 and item.get("level2At") else None
+
+    # 这两个日志是 append 打开的：不先删，上一轮残留的「二次升级」会让判据假绿
+    # （判据必须看 level，不能只看"日志里有没有这一行"）。
+    for path in (ladder_p_log, ladder_q_log):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+    proc_lp = esc2(["--blind-level2"] if ARGS.blind_level2 else [], ladder_p_log,
+                   after="5", after2="20")
+    esc2_up()
+    am_fire("ladder-p", 0)
+    lp_item = wait_for(lambda: ladder_reached(inst("ladder-p")), 50) \
+        or esc2_item(inst("ladder-p"))
+    stop_proc(proc_lp)
+    esc2_gone()
+
+    proc_lq = esc2(["--blind-level2"], ladder_q_log, after="5", after2="20")
+    esc2_up()
+    am_fire("ladder-q", 0)
+    time.sleep(30)
+    lq_item = esc2_item(inst("ladder-q"))
+    stop_proc(proc_lq)
+    esc2_gone()
+
+    lp_age = None if not lp_item else lp_item.get("ageSeconds")
+    lp_level = None if not lp_item else lp_item.get("level")
+    lp_at = None if not lp_item else lp_item.get("level2At")
+    lq_age = None if not lq_item else lq_item.get("ageSeconds")
+    lq_level = None if not lq_item else lq_item.get("level")
+    lq_at = None if not lq_item else lq_item.get("level2At")
+    lp_text = read_text(ladder_p_log)
+    lq_text = read_text(ladder_q_log)
+    # P 必须真到第 2 级（level==2 且 level2At 有值）——只判"跟踪到"或"日志里有字样"
+    # 会把"P 也只喊了一级"判成绿（本条反证的第一次跑就是这么假绿的）。
+    if lp_item and lp_level == 2 and lp_at and lq_item and lq_level == 1 and not lq_at \
+            and "二次升级" in lp_text and "二次升级" not in lq_text:
+        ok("D4 喊了一次还是没人管，第二级换一套话再喊",
+           "同一份「刚开始」的告警（门槛 5 秒 / 20 秒）：配了两级时 {} 秒就喊到第 2 级、"
+           "文案是「二次升级」；关掉第二级（--blind-level2）到 {} 秒还停在第 1 级、"
+           "日志里一次「二次升级」都没有".format(lp_age, lq_age))
+    else:
+        bad("D4 喊了一次还是没人管，第二级换一套话再喊",
+            "P：跟踪到={}、级数={}、第二级时刻={}；Q：跟踪到={}、算成={} 秒、"
+            "级数={}、第二级时刻={}、日志里有「二次升级」={}——喊完一声就没有下一声，"
+            "第二次没人管照样没人知道（日志 {} / {}）".format(
+                lp_item is not None, lp_level, lp_at, lq_item is not None,
+                lq_age, lq_level, lq_at, "二次升级" in lq_text,
+                ladder_p_log, ladder_q_log))
 
     return finish()
 

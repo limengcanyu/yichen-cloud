@@ -22,9 +22,14 @@
     scripts/alert-escalate.py                       # 监听 :9103，/metrics + /status
     scripts/alert-escalate.py --after 600 --to http://127.0.0.1:9100/alert?channel=dingtalk
 
+147：升级一次就真有人管了吗？没有。这一层是把"一次"改成"一层一层往上加"：
+`--after` 是第一级的门槛，`--after2` 是第二级；每一级各喊**一次**，第二级的文案
+是另一句话（"第二次升级"），不是把第一页再发一遍——不然第二次也照样淹掉。
+阶梯必须递增，`--after2 <= --after` 直接当没配第二级：不猜它想干嘛。
+
 运维端点：
     GET /metrics   Prometheus 文本格式（tracked / sent_total / oldest_seconds / polls_total
-                   / skew_seconds / calibrated_age_seconds）
+                   / skew_seconds / calibrated_age_seconds / level2_total / max_level）
     GET /status    JSON：正在跟踪哪些、各自多久（含判据依据）、升级过几次、钟差与 for 表的状态
     GET /health    最近一轮轮询成功即 200，连续失败则 503
 
@@ -52,8 +57,8 @@ PROBE_SEVERITY = {"none"}
 ARGS = None
 LOCK = threading.Lock()
 TRACKED = {}
-STATS = {"sent": 0, "polls": 0, "lastPollOk": 0, "lastPollAt": 0.0, "oldest": 0.0,
-         "forUnknown": 0}
+STATS = {"sent": 0, "sent2": 0, "polls": 0, "lastPollOk": 0, "lastPollAt": 0.0,
+         "oldest": 0.0, "forUnknown": 0}
 STOP = threading.Event()
 
 # 判据在减两台机器的钟：SKEW 给判据用（--inject-skew 会盖它），SKEW_REAL 是实测值
@@ -236,6 +241,20 @@ def judge_age(now, started, alertname=""):
     return age + extra, why
 
 
+def next_level(age):
+    """这条现在该喊到第几级：0 = 还不够格，1 = --after，2 = --after2。
+
+    `--after2 <= --after` 当没配第二级（递增是它唯一说得通的样子），
+    `--blind-level2` 是反证开关：回到"升一次就完"。
+    """
+    first = age > ARGS.after
+    if ARGS.blind_level2 or ARGS.after2 <= ARGS.after:
+        return 1 if first else 0
+    if age > ARGS.after2:
+        return 2
+    return 1 if first else 0
+
+
 def fetch_firing():
     """从 AM 拿 active 的告警，返回 [(fp, labels, annotations, age, startsAt)]。"""
     data = http_json("{}/api/v2/alerts".format(ARGS.am))
@@ -262,20 +281,25 @@ def fetch_firing():
     return out
 
 
-def escalation_payload(labels, annotations, age, starts_at):
+def escalation_payload(labels, annotations, age, starts_at, level=1):
     """升级文案不是"再发一遍同一页"，而是另一句话：它已经多久没人管了。
 
     alertname 保持原值——人一眼要能对上这是哪条；区分靠 summary 前缀。
     endsAt 给零值：这是"正在发生"，不是恢复。
+    level 2 是另一句话（"第二次升级"）：第二级如果只是把第一级再发一遍，
+    那第二次照样会被淹——这一层要的正是"换个说法再喊一个人"。
     """
     minutes = int(age // 60)
     merged = dict(labels)
-    merged["escalated"] = "true"
+    merged["escalated"] = "true" if level <= 1 else "2"
+    head = "【升级】" if level <= 1 else "【二次升级】"
+    tail = ("同一页不再重复推给同一批人，换成另一条出口说一遍。" if level <= 1 else
+            "上一次升级也已经过去很久，这次换成「二次升级」的说法再喊一遍。")
     note = {
-        "summary": "【升级】{}".format(annotations.get("summary") or labels.get("alertname", "告警")),
-        "description": "{}　这条已经持续 {} 分钟没有恢复，也没有人处理。"
-                       "同一页不再重复推给同一批人，换成另一条出口说一遍。".format(
-                           annotations.get("description") or "", minutes),
+        "summary": "{}{}".format(head, annotations.get("summary")
+                                 or labels.get("alertname", "告警")),
+        "description": "{}　这条已经持续 {} 分钟没有恢复，也没有人处理。{}".format(
+            annotations.get("description") or "", minutes, tail),
     }
     return {
         "version": "4",
@@ -312,7 +336,8 @@ def poll_once():
         with LOCK:
             entry = TRACKED.get(fp)
             if entry is None:
-                TRACKED[fp] = {"first": now, "escalated": 0.0, "absent": 0,
+                TRACKED[fp] = {"first": now, "escalated": 0.0, "level": 0, "level2": 0.0,
+                               "escalatedAge": 0.0, "absent": 0,
                                "alertname": labels.get("alertname", "?"),
                                "instance": labels.get("instance", ""),
                                "age": age, "why": why}
@@ -321,28 +346,49 @@ def poll_once():
             entry["absent"] = 0
             entry["age"] = age
             entry["why"] = why
-            already = entry["escalated"] > 0
-        if already or age <= ARGS.after:
+            level_now = entry["level"]
+        # 每级只喊一次：已经喊到这一级（或更高）就不再喊
+        want = next_level(age)
+        if want <= level_now:
             continue
-        payload = escalation_payload(labels, annotations, age, starts_at)
+        payload = escalation_payload(labels, annotations, age, starts_at, want)
         if ARGS.dry_run:
-            log("[dry-run] 该升级 {}（{:.0f} 秒；{}）：{} {}".format(
+            log("[dry-run] 该{} {}（{:.0f} 秒；{}）：{} {}".format(
+                "升级" if want <= 1 else "二次升级",
                 labels.get("alertname", "?"), age, why, labels.get("instance", "-"),
                 annotations.get("summary", "")))
             with LOCK:
-                TRACKED[fp]["escalated"] = now
-                STATS["sent"] += 1
+                TRACKED[fp]["level"] = want
+                if want <= 1:
+                    TRACKED[fp]["escalated"] = now
+                    TRACKED[fp]["escalatedAge"] = age
+                    STATS["sent"] += 1
+                else:
+                    TRACKED[fp]["level2"] = now
+                    STATS["sent2"] += 1
             continue
         code, body = http_post(ARGS.to, payload)
         if code in (200, 202, 204):
             with LOCK:
-                TRACKED[fp]["escalated"] = now
-                STATS["sent"] += 1
+                TRACKED[fp]["level"] = want
+                if want <= 1:
+                    TRACKED[fp]["escalated"] = now
+                    TRACKED[fp]["escalatedAge"] = age
+                    STATS["sent"] += 1
+                else:
+                    TRACKED[fp]["level2"] = now
+                    STATS["sent2"] += 1
             # 日志带 instance：同一条告警名可能落在很多台上，光看名字分不清
             # 升级的到底是哪一台，验证脚本也没法按它数「只升级了一次」。
-            log("已升级 {}（{:.0f} 分钟没人管；{}）：{} HTTP {}".format(
-                labels.get("alertname", "?"), age / 60.0, why,
-                labels.get("instance", "-"), code))
+            # 第二级用「二次升级」起头：它和第一级是两件事，日志里也要能分开数。
+            if want <= 1:
+                log("已升级 {}（{:.0f} 分钟没人管；{}）：{} HTTP {}".format(
+                    labels.get("alertname", "?"), age / 60.0, why,
+                    labels.get("instance", "-"), code))
+            else:
+                log("二次升级 {}（{:.0f} 分钟没人管；{}）：{} HTTP {}".format(
+                    labels.get("alertname", "?"), age / 60.0, why,
+                    labels.get("instance", "-"), code))
         else:
             # 不记账：没发出去就不是"升级过了"，下一轮还要再试
             log("升级失败 {}：HTTP {} {}".format(labels.get("alertname", "?"), code,
@@ -356,8 +402,9 @@ def poll_once():
             TRACKED[fp]["absent"] += 1
             if TRACKED[fp]["absent"] >= ARGS.idle_clear:
                 gone = TRACKED.pop(fp)
-                if gone["escalated"] > 0:
-                    log("清账（已恢复，升级过）：{}".format(gone["alertname"]))
+                if gone["level"] > 0:
+                    log("清账（已恢复，升到第 {} 级）：{}".format(gone["level"],
+                                                            gone["alertname"]))
         STATS["polls"] += 1
         STATS["lastPollOk"] = 1
         STATS["lastPollAt"] = now
@@ -380,6 +427,15 @@ def render_metrics():
         "# HELP yichen_alert_escalation_sent_total 升级过几次",
         "# TYPE yichen_alert_escalation_sent_total counter",
         "yichen_alert_escalation_sent_total {}".format(stats["sent"]),
+        "# HELP yichen_alert_escalation_level2_total 二次升级过几次"
+        "（第二次也喊了还没人管的那条）",
+        "# TYPE yichen_alert_escalation_level2_total counter",
+        "yichen_alert_escalation_level2_total {}".format(stats["sent2"]),
+        "# HELP yichen_alert_escalation_max_level 当前跟踪的告警里最高喊到了第几级"
+        "（0 = 都还没到 --after）",
+        "# TYPE yichen_alert_escalation_max_level gauge",
+        "yichen_alert_escalation_max_level {}".format(
+            max([v["level"] for v in rows.values()] or [0])),
         "# HELP yichen_alert_escalation_oldest_seconds 最老的那条 active 已经多久（没有则 0）",
         "# TYPE yichen_alert_escalation_oldest_seconds gauge",
         "yichen_alert_escalation_oldest_seconds {:.3f}".format(stats["oldest"]),
@@ -410,7 +466,10 @@ def render_status():
         "instance": v["instance"],
         "ageSeconds": round(v["age"], 1),
         "ageBasis": v.get("why", ""),
+        "level": v["level"],
         "escalatedAt": v["escalated"],
+        "escalatedAgeSeconds": round(v.get("escalatedAge", 0.0), 1),
+        "level2At": v.get("level2", 0.0),
         "absentPolls": v["absent"],
     } for v in rows.values()]
     items.sort(key=lambda x: -x["ageSeconds"])
@@ -420,6 +479,8 @@ def render_status():
         "am": ARGS.am,
         "to": ARGS.to,
         "afterSeconds": ARGS.after,
+        "after2Seconds": ARGS.after2,
+        "blindLevel2": bool(ARGS.blind_level2),
         "prom": ARGS.prom,
         "skew": None if SKEW_REAL is None else round(SKEW_REAL, 3),
         "skewUsed": None if judge_skew()[0] is None else round(judge_skew()[0], 3),
@@ -438,6 +499,7 @@ def render_status():
         "oldestSeconds": round(stats["oldest"], 1),
         "tracked": len(rows),
         "sent": stats["sent"],
+        "sent2": stats["sent2"],
         "items": items,
     }, ensure_ascii=False)
 
@@ -481,6 +543,13 @@ def loop():
         "规则表每 {:.0f} 秒刷新一次{}".format(
             ARGS.rules_interval,
             "；--blind-for 生效，本轮不加" if ARGS.blind_for else ""))
+    if ARGS.after2 > ARGS.after and not ARGS.blind_level2:
+        log("阶梯：{:.0f} 秒喊第一级，{:.0f} 秒喊第二级（二次升级，另一句话）".format(
+            ARGS.after, ARGS.after2))
+    else:
+        log("阶梯：只喊一级（{}）".format(
+            "--blind-level2 生效" if ARGS.blind_level2
+            else "--after2 没配或不递增，{:.0f} 秒以上只喊一次".format(ARGS.after)))
     while not STOP.is_set():
         poll_once()
         STOP.wait(ARGS.interval)
@@ -494,6 +563,9 @@ def main():
     parser.add_argument("--to", default="http://127.0.0.1:9100/alert?channel=dingtalk")
     parser.add_argument("--after", type=float, default=600.0,
                         help="持续多少秒还没恢复就升级（默认 600）")
+    parser.add_argument("--after2", type=float, default=0.0,
+                        help="第二级的门槛（秒）：过了它再喊一次，文案是「二次升级」；"
+                             "0 或 <= --after 当没配")
     parser.add_argument("--interval", type=float, default=15.0)
     parser.add_argument("--idle-clear", type=int, default=3,
                         help="连续几轮没见到就当它恢复了（默认 3）")
@@ -510,6 +582,8 @@ def main():
                         help="多久刷新一次规则表（for 时长，默认 60 秒）")
     parser.add_argument("--blind-for", action="store_true",
                         help="反证：不加规则的 for，回到把 startsAt 当故障开始的行为")
+    parser.add_argument("--blind-level2", action="store_true",
+                        help="反证：不设第二级，回到「升一次就完」")
     parser.add_argument("--blind-calibrate", action="store_true",
                         help="反证：不校准，看它会不会照旧自信地判")
     parser.add_argument("--inject-skew", type=float, default=None,
