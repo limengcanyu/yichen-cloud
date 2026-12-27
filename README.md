@@ -131,6 +131,7 @@ yichen-cloud
 │   ├── verify-alert-escalation.py # 消息到了群里但没人管：按时间升级、只升一次、恢复后清账、喊完还在就升第二级、记账跨重启；六条反证（2 分钟的不升、心跳不升、钟差改了就不升、for 不加就不升、第二级关掉就只喊一次、不读账就重喊）（13 项，约 6 分钟，自起三件 + 9105 上六对实例，`--blind-skew` / `--blind-for` / `--blind-level2` / `--blind-state` 是反证开关）
 │   ├── verify-alert-escalator-liveness.py # 升级进程自己挂了谁去喊人：起 escalate → 等旧账自己 resolved → 证明"人活着就不响" → 真 kill 一次 → up=0 → for 1m → AM → 群 → 拉回来就不响（6 项，约 6 分钟，只 kill 自己起的 pid；`--blind-kill` 是反证开关）
 │   ├── verify-alert-sink-liveness.py # 告警原文的账本自己哑了：起 sink 真落盘 → 先验 Prometheus 自己写得进 WAL → 等旧账 resolved → 证明「活着就不响」→ 真停一次进群 → 拉回来 → 文件改只读造「能收不能写」（8 项，约 9 分钟；`--blind-write` 是反证开关）
+│   ├── verify-am-blind.py # Alertmanager 自己哑了谁去喊人：真 pause 一次 AM 容器（进程还在、端口还在、就是不答话）→ guard 在 51~84 秒内绕开 AM 喊一声 → 恢复说一声 → Prometheus 的投递账记下了失败（6 项，约 7 分钟；`--blind-hold` 是反证开关）
 │   ├── verify-chain-coverage.py # 链路上每一跳都要有人看：5 个 job 逐个对 up 规则，缺口必须登记；再真 kill 一次适配器看它会不会喊（6 项，约 1 分 50 秒，自起 sink+适配器，零第三方依赖；端口被占就红，不杀进程）
 │   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群；A0 从非 loopback 地址灌心跳、A2 从 AM 容器里探（9 项，约 4 分钟，pause Prometheus 190s；B3 排除带 probe 标的同名探针，`--inject-presence` / `--blind-probe` 是反证开关）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
@@ -390,6 +391,7 @@ python3 scripts/verify-alert-channel-dead.py                   # 投递成功≠
 python3 scripts/verify-alert-escalation.py                     # 消息到了群里但没人管：11 分钟前的升级、2 分钟的不升、心跳不升、恢复后能再升、钟差与规则的 for 都进了判据、喊完还在就升第二级、记账跨重启不重喊（13 项，用 9100/9103/9113/9105）
 python3 scripts/verify-alert-escalator-liveness.py             # 升级进程自己挂了谁喊人：真 kill 一次 → up=0 → 规则 firing → AM → 群 → 拉回来就不响（6 项，用 9100/9103/9113，只 kill 自己起的 pid）
 python3 scripts/verify-alert-sink-liveness.py             # 账本自己哑了谁喊人：真停一次 → up=0 → 规则 firing → AM → 群；再把文件改只读造「能收不能写」（8 项，用 9099/9100/9113）
+python3 scripts/verify-am-blind.py                         # AM 自己哑了谁喊人：真 pause 一次 → guard 51~84 秒内喊一声（不经过 AM）→ 恢复说一声 → Prometheus 记下了失败（6 项，用 9101/9100/9113 + AM 容器）
 python3 scripts/verify-chain-coverage.py --static-only         # 链路存活覆盖静态账：5 个 job 是否有 up 规则、缺口是否登记（不真起进程，几秒）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
