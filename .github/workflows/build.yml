@@ -836,15 +836,17 @@ jobs:
       #
       # 两处不能省：① 不写 `| tee`，改成先存日志再 exit rc——136 第一次推送时脚本崩在
       # import yaml，退出码被管道吞掉，步骤 4 秒绿（"跑过了"其实没跑）。② 断言自证串，
-      # 脚本正常跑完才会打 CHECKS=6 PASS=6；日志里没有这行就当没跑，直接红。
+      # 脚本正常跑完才会打 CHECKS=7 PASS=7；日志里没有这行就当没跑，直接红。
+      # 151 给这一项加了 B3（豁免要有证据），项数 6 → 7——这行也必须跟着改，
+      # 否则脚本明明 7/7 全过，这里却按 6 判它没跑完（run 52084116098 就这么红的）。
       - name: 链路上每一跳都要有人看（up 覆盖审计 · 真 kill 一次）
         timeout-minutes: 8
         run: |
           mkdir -p /tmp/logs
           python3 scripts/verify-chain-coverage.py > /tmp/logs/chain-coverage.log 2>&1; rc=$?
           cat /tmp/logs/chain-coverage.log
-          grep -qE "^CHECKS=6 PASS=6$" /tmp/logs/chain-coverage.log \
-            || { echo "::error title=chain-coverage::日志里没有 CHECKS=6 PASS=6，脚本没跑完"; exit 1; }
+          grep -qE "^CHECKS=7 PASS=7$" /tmp/logs/chain-coverage.log \
+            || { echo "::error title=chain-coverage::日志里没有 CHECKS=7 PASS=7，脚本没跑完"; exit 1; }
           exit $rc
 
       # job 日志匿名 403 拿不到（这仓库只有 SSH 推送，没有 API token）。判据红了就把脚本自己的
