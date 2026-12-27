@@ -153,3 +153,43 @@ D1 换实例时只 `terminate()` + `wait(5)`，超时异常被 `except` 吞掉�
   一起没了，那种情况只能靠外部心跳（132 的 guard），本条不管。
 - `EXPECT_JOBS` 从 5 改成 6：新增 job 不给 up 规则，`verify-chain-coverage.py` 的 A2 立刻红。
   这是故意的——审计脚本必须跟着账本一起长，否则它会继续"全绿"地漏掉新的一跳。
+
+## 补遗：写失败的第一分钟（CI 首跑红之后补的）
+
+CI 首跑在第 25 步「指标覆盖审计」就红了，没走到这一步：
+
+```
+✗ D 规则引用了不存在的指标名：yichen_alert_sink_records_total, yichen_alert_sink_requests_total
+```
+
+`verify-metric-coverage.py` 只看 Java 源码里的指标声明；脚本现写 `/metrics` 的必须登记在
+`metric-coverage.yml` 的 `declared_extra`，否则静态扫描看不见，规则一引用就被判成"编造的指标"。
+这条红很值得：它证明审计确实会拦下"新指标没人认领"，而不是一句摆设。
+
+修的时候顺手补了一层判据——`Stale` 有个空档：
+
+| 形态 | `Stale`（10 分钟窗口 + for 2 分钟） | `WriteFailing`（`increase[10m] > 0`、for 1 分钟） |
+| --- | --- | --- |
+| 写全失败、一直失败 | 会响（但慢 12 分钟） | 第一次失败后约 1 分钟响 |
+| 写坏了、偶尔又写成功 | **不响**（记录在涨） | 响 |
+| 进程不在 | 不响（`Down` 管） | 不响 |
+
+所以补了 `YichenAlertSinkWriteFailing`：写失败本身就是信号，不必等"一条都没记下"。
+`file_bytes` 不设规则——它只是排查时看账本多大，空账本由 `Stale` 抓、写失败由这条抓。
+
+D1 因此多了一层：写失败造出来之后，顺带等 `firing` → AM → 群。这也是这一项第一次
+**规则账端到端**，不再只验指标账：
+
+| t+（约） | 现象 |
+| --- | --- |
+| 立刻 | `write_errors_total` 从 0 涨到 3，`Δrecords=0` |
+| 15~30s | 规则进 pending |
+| 90s 内 | `firing` → AM 1 条 → 群里 2 条（飞书 + 钉钉各一条） |
+
+**恢复不给端到端**：`increase[10m]` 要等窗口滚过去才回 0，端到端等 10 分钟不值当。
+这一半交 promtool 第 37 组：写坏过、之后不再涨 → 2 分钟时在响、15 分钟时窗口滚过不再响。
+
+### 一个标签坑
+
+`increase()` 不聚合，`job` / `instance` / `env` 会原样带上来；`Stale` 用 `sum()` 聚合掉了，
+照它的 `exp_labels` 抄会漏三个标签，promtool 直接判 E1 失败。用例里三个标签都写了。

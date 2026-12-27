@@ -6120,10 +6120,10 @@ prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与�
 | A1 | Prometheus 抓到了 | `up{job="alert-sink"} == 1` |
 | A1.5 | **先证明 Prometheus 自己写得进盘** | `/api/v1/rules` 所有 `lastError` 为空 |
 | A2 | 旧账先消掉 | `YichenAlertSinkDown` 自己 resolved 且 AM 空 |
-| B1 | 反证：活着、正常收发时不响 | 150 秒里两条规则都不响、群里 0 条 |
+| B1 | 反证：活着、正常收发时不响 | 150 秒里三条规则都不响、群里 0 条 |
 | B2 | 真停 sink | `up=0` → for 1m → `firing` → AM → 群里增量 |
 | C1 | 起回来 | `up=1` 且 `firing` 消失 |
-| D1 | **能收不能写** | 文件 400 + 目录 500 → 3 条全 500、Δrequests≥3 而 Δrecords=0、ΔwriteErrors≥3；权限还回去后又记账 |
+| D1 | **能收不能写** | 文件 400 + 目录 500 → 3 条全 500、Δrequests≥3 而 Δrecords=0、ΔwriteErrors≥3；权限还回去后又记账；`YichenAlertSinkWriteFailing` 进 firing、AM 1 条、群里有消息 |
 
 `A1.5` 是本轮踩出来的：本机 Docker 虚拟盘写满时，Prometheus 所有规则都是
 `health=err` / `write to WAL: no space left on device`。规则**照样 firing**，但 `ALERTS`
@@ -6132,12 +6132,20 @@ prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与�
 
 | 命令 | 期望 |
 | --- | --- |
-| `python3 scripts/verify-alert-sink-liveness.py` | **8/8**，D1 打"3 条全 500、Δrequests=3 而 Δrecords=0、ΔwriteErrors=3" |
-| 加 `--blind-write` | **7/8，只 D1 红**（3 条全 200、Δrecords=3） |
+| `python3 scripts/verify-alert-sink-liveness.py` | **8/8**，D1 打"3 条全 500、Δrequests=3 而 Δrecords=0、ΔwriteErrors=3；…WriteFailing 进 firing、AM 1 条、群里 2 条" |
+| 加 `--blind-write` | **7/8，只 D1 红**（3 条全 200、Δrecords=3、firing=False） |
 
-D1 只验指标账，不端到端等规则：`YichenAlertSinkStale` 判的是 10 分钟窗口，前面 A0/B1 的
-成功记录还在窗口里（counter reset 会被 `increase` 并入），等它自然到期要 10 分钟。
-规则本身由 promtool 第 35 组用例证：请求涨/记录不动 → firing；静默期、正常期两个反例都不响。
+D1 只端到端验 `YichenAlertSinkWriteFailing`（`increase[10m] > 0`、`for 1m`），不验 `Stale`：
+后者判的是"10 分钟窗口内有请求、零记录"，前面 A0/B1 的成功记录还在窗口里（counter reset
+会被 `increase` 并入），等它自然到期要 10 分钟。`Stale` 与两条规则的**恢复**都交 promtool：
+第 35 组（请求涨/记录不动 → firing；静默期、正常期两个反例不响）、第 36 组（写失败 →
+firing；恒 0 → 不响）、第 37 组（写坏过、之后不再涨 → 2 分钟时在响，15 分钟时窗口滚过不再响）。
+
+这两条规则从 150 的 CI 首跑里长出来：结算审计脚本 `verify-metric-coverage.py` 第 25 步把
+新指标判成"规则引用了不存在的指标名"——脚本自己现写的 `/metrics` 必须在
+`deploy/prometheus/metric-coverage.yml` 的 `declared_extra` 里登记，否则静态扫描看不见它。
+`write_errors` 顺手做成规则（不等 10 分钟窗口、写坏的第一分钟就响），`file_bytes` 进白名单
+（没有可判的绝对阈值：空账本由 `Stale` 抓、写失败由 `WriteFailing` 抓）。
 
 跑之前确认 Prometheus 的规则健康：`curl -s localhost:9090/api/v1/rules?type=alert` 里
 任何 `lastError` 非空都先修环境（本机是 `docker builder prune -f` 腾地方再重启 Prometheus）。

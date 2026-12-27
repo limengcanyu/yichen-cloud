@@ -18,7 +18,8 @@
   `fileBytes` 四个数），写盘失败改成回 **500**（原来是 200，AM 会认为投递成功、连重试都不做）
 - `deploy/prometheus/prometheus.yml`：新增 `alert-sink` job（第 6 个抓取目标）
 - `deploy/prometheus/rules.yml`：新增组 `yichen-alert-sink`，两条规则
-  `YichenAlertSinkDown`（`up==0`）与 `YichenAlertSinkStale`（收到请求但零记录）
+  `YichenAlertSinkDown`（`up==0`）与 `YichenAlertSinkStale`（收到请求但零记录）；
+  第三条 `YichenAlertSinkWriteFailing` 是 CI 首跑红了之后补的（见下）
 - `deploy/prometheus/rules_test.yml`：3 组新用例（第 34/35 组 + 静默期、正常期两个反例）
 - `deploy/prometheus/chain-coverage.yml`：把 sink 从 `unscraped` 摘掉（豁免理由被推翻）
 - `scripts/verify-chain-coverage.py`：`EXPECT_JOBS` 5 → 6
@@ -55,6 +56,43 @@ increase(yichen_alert_sink_requests_total[10m]) > 0
 | --- | --- |
 | 主路 | **8/8**：A0/A1/A1.5/A2/B1/B2/C1/D1 全绿；D1 打"3 条全 500、Δrequests=3 而 Δrecords=0、ΔwriteErrors=3；权限还回去后又记账" |
 | `--blind-write` | **7/8，只 D1 红**（不改只读 → 3 条全 200、Δrecords=3） |
+
+### CI 首跑红了：新指标在审计脚本眼里不存在（第 25 步）
+
+推送后 `integration-ops` 在第 25 步「指标覆盖审计」失败，第 51 步因此 skipped。
+本地复跑同一条命令，红在 D 项：
+
+```
+✗ D 规则引用了不存在的指标名：yichen_alert_sink_records_total, yichen_alert_sink_requests_total
+```
+
+`verify-metric-coverage.py` 只扫 Java 源码里的指标声明；脚本自己现写 `/metrics` 的
+（`alert-forward.py`、`watchdog-guard.py`、`alert-escalate.py`）必须登记在
+`deploy/prometheus/metric-coverage.yml` 的 `declared_extra`。150 给 sink 加了 4 个指标
+却漏了这一步——**这正是这条审计存在的意义**：新指标一出现，要么有规则、要么有理由。
+
+补法分两层：
+
+- `declared_extra` 登记 sink 的 4 个指标（静态扫描才看得见它们）
+- 规则层补一条 `YichenAlertSinkWriteFailing`：`increase(yichen_alert_sink_write_errors_total[10m]) > 0`、
+  `for: 1m`。它比 `Stale` 早一步——`Stale` 要等"有请求却一条没记下"（窗口 10 分钟 + for 2 分钟），
+  这条在**第一次写失败**就响；写坏但偶尔又写成功时，只有它会响
+- `file_bytes` 进白名单：它是排查用的旁证，没有可判的绝对阈值（空账本由 `Stale` 抓、
+  写失败由 `WriteFailing` 抓）
+- `rules_test.yml` 补第 36 组（写失败 → firing；counter 恒 0 → 不响）与第 37 组
+  （写坏过、之后不再涨 → 2 分钟在响，15 分钟窗口滚过不再响），用例块 38 → **41**；
+  规则 27 → **28** 条
+- `verify-alert-sink-liveness.py` 的 D1 顺带端到端验新规则：写失败后等 `firing` → AM →
+  群（`--blind-write` 时跳过等待，写成功了本来就不该响，D1 因此也红在这一点上）
+
+一个坑：`increase()` 不聚合，series 标签（`job`/`instance`/`env`）会原样带上来。
+promtool 用例的 `exp_labels` 少了这三个标签，第一次跑 E1 直接失败——`Stale` 用 `sum()`
+聚合掉了标签，照它的写法抄会错。
+
+补完之后本地复跑：主路 **8/8**（D1 打"…；`YichenAlertSinkWriteFailing` 进 firing、
+AM 1 条、群里 2 条"）、`--blind-write` **7/8 只 D1 红**、`verify-metric-coverage.py`
+全部通过（声明 42 个 / 规则引用 17 个 / 白名单 26 个）、`verify-alert-rule-test-coverage.py`
+5 项全过（41 组用例 promtool SUCCESS）。
 
 ## 2026-12-26（第一百四十九轮）：升级进程自己挂了，谁去喊人
 
