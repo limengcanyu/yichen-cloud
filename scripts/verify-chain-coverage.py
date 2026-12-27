@@ -276,8 +276,10 @@ def parse_coverage():
     """白名单与"没被抓的进程"。理由写空话，B2 会红。"""
     reasons = {}
     unscraped = []
+    evidence = {}
     section = None
     job = None
+    cur = None
     buf = []
 
     def flush():
@@ -296,7 +298,7 @@ def parse_coverage():
             continue
         if indent == 0 and line.startswith("unscraped:"):
             flush()
-            job, buf, section = None, [], "unscraped"
+            job, buf, section, cur = None, [], "unscraped", None
             continue
         if section == "exempt":
             if line.startswith("- job:") or line.startswith("- name:"):
@@ -307,10 +309,14 @@ def parse_coverage():
                 buf = [line.split(":", 1)[1]]
             elif job is not None:
                 buf.append(line)
-        elif section == "unscraped" and line.startswith("- process:"):
-            unscraped.append(line.split(":", 1)[1].strip())
+        elif section == "unscraped":
+            if line.startswith("- process:"):
+                cur = line.split(":", 1)[1].strip()
+                unscraped.append(cur)
+            elif line.startswith("evidence:") and cur is not None:
+                evidence[cur] = line.split(":", 1)[1].strip().strip('"')
     flush()
-    return reasons, unscraped
+    return reasons, unscraped, evidence
 
 
 def start_sink(port):
@@ -398,7 +404,7 @@ def main():
                forward_rule[0]["alert"], forward_rule[0]["group"]))
 
     # ---------- B2 覆盖 ∪ 白名单 == 全部 job ----------
-    exempt, unscraped = parse_coverage()
+    exempt, unscraped, evidence = parse_coverage()
     thin = [name for name, reason in exempt.items() if len(reason) < 20]
     union = covered | set(exempt)
     missing = [j for j in jobs if j not in union]
@@ -411,6 +417,33 @@ def main():
         bad("B2 每个 job 都有说法",
             "没有说法的={}、白名单里指向不存在的 job={}、理由太短={}".format(
                 missing, extra, thin))
+
+    # ---------- B3 豁免要有证据，不是"能讲通" ----------
+    # 151：AM 写在 unscraped 里三年了，理由一直很顺；可 132 只验过 guard 自己被杀，
+    # 从没 pause 过 AM。"讲得通"和"验过"是两件事，而前者可以一直骗自己。
+    # 判据三条：脚本在、脚本里真有那一项、证据里带数字（测过就要能报出量）。
+    missing_ev = [p for p in unscraped if not evidence.get(p)]
+    broken = []
+    for proc in unscraped:
+        ev = evidence.get(proc)
+        if not ev:
+            continue
+        path, _, item = ev.partition("#")
+        script = os.path.join(ROOT, path.strip())
+        if not os.path.isfile(script):
+            broken.append("{}：{} 不存在".format(proc, path.strip()))
+            continue
+        if item and item.split()[0] not in read_text(script):
+            broken.append("{}：{} 里找不到项「{}」".format(proc, path.strip(), item.split()[0]))
+        if not re.search(r"\d", ev):
+            broken.append("{}：证据里没有数字（测过就要能报出量）".format(proc))
+    if not missing_ev and not broken:
+        ok("B3 豁免都有证据",
+           "{} 个没被抓的进程，每个都带 evidence（脚本 + 项 + 实测数字）".format(len(unscraped)))
+    else:
+        bad("B3 豁免都有证据",
+            "没有 evidence 的={}、证据对不上的={}——豁免不是免检，是把检查挪到别处并留下凭据".format(
+                missing_ev, broken))
 
     # ---------- C1 规则引用的 job 都存在 ----------
     ghost = sorted({r["job"] for r in up_rules} - set(jobs))

@@ -345,7 +345,10 @@ jobs:
     # 风暴 23 秒、盲区 259 秒、心跳 252 秒、死人开关约 300 秒。46 分钟在第一百三十二轮
     # 第一次被撑破——job 超时的表现是 **cancelled**，不是 failure：没有红叉、失败步骤为空，
     # 只在最底下写一句 cancelled，很容易被当成"被人手动取消"。
-    timeout-minutes: 80
+    # 第一百四十九到一百五十一轮又加了三步（升级进程自己挂了 3 分钟、账本自己哑了 6 分钟、
+    # AM 自己哑了 5 分钟），实测 B 到 62.3 分钟，80 分钟的余量只剩 17。151 把上限提到 92：
+    # 不是"反正 GitHub 给 6 小时"，是要让超时仍能当作"有人在上面加东西加狠了"的信号。
+    timeout-minutes: 92
     needs: verify
     # 与 A 完全同一套环境变量。用锚点而不是复制：两边一旦漂移，同一个脚本在 A 绿在 B 红，
     # 排障时最容易被误判成"脚本有问题"
@@ -780,6 +783,29 @@ jobs:
           python3 scripts/verify-alert-sink-liveness.py \
             > /tmp/logs/alert-sink-liveness.log 2>&1; rc=$?
           cat /tmp/logs/alert-sink-liveness.log
+          exit $rc
+
+      # 151：`chain-coverage.yml` 一直把 AM 写在 unscraped 里，理由是"由 132 的 guard
+      # 覆盖"。可 132 只验过 guard 自己被杀、以及 pause Prometheus（走"校准源过期"那条
+      # 分支），**从没 pause 过 AM**（走"心跳不来、gap 涨过 120"这条）。豁免只有理由、
+      # 没有证据，就等于没验。这一步真 pause 一次 AM 容器：进程还在、端口还在、就是不
+      # 答话，看 guard 多快喊出声、恢复后说不说恢复、Prometheus 那本投递账有没有记住失败。
+      # 实测本机：pause 后 51~84 秒群里一声（阈值 120 秒减去心跳已有滞后），恢复各一声。
+      # 只动 am_container 这一个容器，pause 一定在 finally / SIGTERM 里还原。
+      - name: AM 自己哑了谁去喊人（真 pause 一次 · 豁免要有证据）
+        timeout-minutes: 12
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-am-blind.py \
+            > /tmp/logs/alert-am-blind.log 2>&1; rc=$?
+          cat /tmp/logs/alert-am-blind.log
+          # 自证串：脚本正常跑完才有这一行。没有它就当没跑（136 第一次推送踩过这个坑：
+          # 退出码被管道吞掉，步骤 4 秒绿，"跑过了"其实没跑）。
+          if ! grep -qE '^[0-9]+ / 6 通过$' /tmp/logs/alert-am-blind.log; then
+            echo "::error title=verify-am-blind::日志里没有 'n / 6 通过'，这一项没跑完"
+            rc=1
+          fi
           exit $rc
 
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时

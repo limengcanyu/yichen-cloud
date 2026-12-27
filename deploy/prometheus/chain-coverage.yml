@@ -25,3 +25,6 @@ unscraped:
       AM 自己挂了没有 up 规则可写：规则由 Prometheus 评估，而 Prometheus 通过
       webhook 把告警推给 AM——AM 不在时 Prometheus 只会在自己的日志里打投递失败。
       这一层由 132 的 guard 覆盖（它绕开 AM 直接推群），不重复设规则。
+    # 豁免不是免检：这条理由由 151 的 verify-am-blind.py 真 pause 一次 AM 验过。
+    # 没有这行 evidence 的豁免，verify-chain-coverage.py 的 B3 会直接红。
+    evidence: scripts/verify-am-blind.py#B1 pause 后 51~84 秒群里出现一声（阈值 120 秒减去心跳已有滞后）
