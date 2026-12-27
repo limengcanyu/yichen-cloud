@@ -6150,6 +6150,26 @@ firing；恒 0 → 不响）、第 37 组（写坏过、之后不再涨 → 2 �
 跑之前确认 Prometheus 的规则健康：`curl -s localhost:9090/api/v1/rules?type=alert` 里
 任何 `lastError` 非空都先修环境（本机是 `docker builder prune -f` 腾地方再重启 Prometheus）。
 
+### 适配器那一步的 A0：先清场，再看文案
+
+`verify-alert-forward.py`（CI 第 29 步）在 150 的回写轮里 3 秒红了，而本地同一条命令 15/15 绿。
+拿不到 CI 的 step 日志，所以不猜根因，只修"红了说不清为什么"这件事：
+
+| 项 | 判据 |
+| --- | --- |
+| A0 | 7 个端口（9100~9104、9200、9202）都 bind 得上；被占就红并打出 `lsof`/`ss` 的 pid 与命令行 |
+| A | 不只看进程活着，还要 `GET :9100/` 真答话；失败打退出码 + `/tmp/verify-forward-9100.log` 尾部 |
+| H | 只认"dry-run 探针有没有被投出去"，不数"这一秒机器人一共多了几条"（在途投递会误伤） |
+
+另外挂了 `atexit` 与 `SIGTERM`/`SIGINT` 兜底：CI 超时被就地打断时也要把自己起的适配器收干净，
+否则 9100 上留一个孤儿，下一轮起不来报的却是"端口被占？"。
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-alert-forward.py` | **16/16**；首行 `[PASS] A0 端口预检 — … 都空闲` |
+| 先 `python3 -m http.server 9100` 再跑 | **0/1**，A0 红并点名占用者 |
+| 跑到一半 `kill -TERM` | `9100`/`9102` 都空，不留孤儿 |
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。

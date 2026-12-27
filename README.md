@@ -104,7 +104,7 @@ yichen-cloud
 │   ├── verify-reconcile-schedule.py # 库存对账真的在跑：线程 / 窗口内计数再涨 / 每轮日志 / 水位推到探针（6 项）
 │   ├── verify-scheduler-alerts.py # 调度停摆告警：规则已加载 / 计数器在涨 / 窗口与节拍匹配（5 项）
 │   ├── verify-alert-grouping.py  # 告警分组：同服务同规则合页 / 两服务两页 / 两规则两页（6 项）
-│   ├── verify-alert-forward.py   # 群机器人适配器：飞书/钉钉文案 · 两种加签 · 截断提示 · 缺字段兜底 · 注入压平 · 5000 字符预算 · 失败 502 · dry-run · 标题带分组 · 恢复页持续时长（带口径）（15 项）
+│   ├── verify-alert-forward.py   # 群机器人适配器：端口预检 · 飞书/钉钉文案 · 两种加签 · 截断提示 · 缺字段兜底 · 注入压平 · 5000 字符预算 · 失败 502 · dry-run · 标题带分组 · 恢复页持续时长（带口径）（16 项）
 │   ├── verify-metric-coverage.py # 指标覆盖审计：每个 yichen_ 指标都有规则或白名单理由（6 项）
 │   ├── verify-container-health.py # 容器体检：退出 / OOM / 自动重启 / 堆参数写反（5 项）
 │   ├── verify-alert-delivery.py   # 告警链路：触发 → AM 分组 → webhook 收到 → 恢复后解除（5 项）
@@ -364,7 +364,7 @@ python3 scripts/verify-scheduler-alerts.py                    # 停摆告警不�
 python3 scripts/verify-metric-coverage.py                     # 指标覆盖审计：源码声明 / 线上有样本 / 规则引用 / 白名单四者对得上（6 项，秒级）
 python3 scripts/verify-container-health.py                    # 容器体检：退出 / OOM / 自动重启 / 堆参数 + 内存水位（10 秒）
 python3 scripts/verify-alert-grouping.py                     # 告警分组：一次故障一页、两个服务两页（约 1 分钟，走 AM API 塞探针）
-python3 scripts/verify-alert-forward.py                      # 群机器人适配器：飞书/钉钉文案、加签、截断提示、注入压平、5000 字符预算、失败 502、dry-run、标题带分组、恢复页持续时长（带口径）（10 秒，15 项）
+python3 scripts/verify-alert-forward.py                      # 群机器人适配器：端口预检（谁占着就点名）、飞书/钉钉文案、加签、截断提示、注入压平、5000 字符预算、失败 502、dry-run、标题带分组、恢复页持续时长（带口径）（10 秒，16 项）
 python3 scripts/verify-alert-delivery.py                     # 告警链路真推送到接收端：触发 ~90 秒 + 解除 ~35 秒（5 项，会停 inventory）
 python3 scripts/verify-alert-span.py                         # 恢复页的「持续」是算出来的还是写死的：真停 user-service 等真规则响、真恢复（6 项，约 2.5 分钟，会停 user-service 并临时改 AM 路由）
 python3 scripts/verify-alert-grouping-resolved.py            # 两个服务一起宕 4 分钟：解除页各装各的、部分恢复不算全恢复（9 项，会停 order + payment；--negative 30 秒，会临时改 AM group_by 并还原）
