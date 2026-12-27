@@ -29,6 +29,12 @@ declared_extra:
   - yichen_alert_escalation_last_poll_success
   - yichen_alert_escalation_skew_seconds
   - yichen_alert_escalation_calibrated_age_seconds
+  # alert-sink.py（告警原文的落盘点）第一百五十轮起也有 /metrics。
+  # 前三个是"收了多少 / 记了多少 / 写失败多少"，file_bytes 是账本多大。
+  - yichen_alert_sink_requests_total
+  - yichen_alert_sink_records_total
+  - yichen_alert_sink_write_errors_total
+  - yichen_alert_sink_file_bytes
 
 whitelist:
   - metric: yichen_alert_escalation_skew_seconds
@@ -158,3 +164,9 @@ whitelist:
     reason: >-
       最近一轮读 AM 是否成功（0/1）。它是 /health 的判据，给 Prometheus 的
       规则用不上：读不到 AM 时升级进程自己的 up 也会被 Prometheus 判成不可用。
+
+  - metric: yichen_alert_sink_file_bytes
+    reason: >-
+      账本当前多大，纯排查用的旁证。它没有可判的绝对阈值：空账本（文件在、一行
+      没有）由 YichenAlertSinkStale 抓，写失败由 YichenAlertSinkWriteFailing 抓，
+      按大小设规则只会变成"账本涨到某个数就报警"这种与故障无关的噪音。

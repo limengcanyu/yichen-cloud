@@ -405,6 +405,19 @@ groups:
           summary: "账本在收，但一行都没记下：它写不进盘了"
           description: "10 分钟内有告警推送进账本，落盘 0 条。进程还活着（up=1）、群里照常有消息，但 /tmp 被清、磁盘满或目录权限变了——告警原文从此刻起丢失。（不带次数：increase 是外推值，写进文案只会随采样点漂。）"
 
+      # 比 Stale 早一步：Stale 要等「有请求却一条没记下」成立（窗口 10 分钟 + for 2 分钟），
+      # 这条在第一次写失败就响（for 1 分钟）。写失败与写成功交替出现时，只有它会响。
+      - alert: YichenAlertSinkWriteFailing
+        expr: increase(yichen_alert_sink_write_errors_total[10m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          bot: "true"
+          application: yichen-monitoring
+        annotations:
+          summary: "账本还在收，但已经写不进盘了"
+          description: "10 分钟内有写盘失败（回 500，AM 会重试）。进程活着、群里照常有消息，丢的是原文：磁盘满、目录权限被改、文件删除后重建成只读，都是这个样子。"
+
   # 进程没了 ≠ 渠道哑了。上一组判的是两个时钟的差；适配器整个死掉时两个时钟一起
   # 冻住，差值恒等于死那一瞬，`YichenAlertChannelDead` 数学上不可能响（promtool 已证）。
   # 这一条补另一半：抓不到就是 up=0，不看差值。

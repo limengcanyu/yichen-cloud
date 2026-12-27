@@ -18,12 +18,15 @@
   C1 起回来就不响了
   D1 能收不能写：重启一个新的 sink，把文件改 400、目录改 500 → 灌 3 条全是 500、
      requests 涨而 records 不动、write_errors 上走 → 权限还回去后又恢复记账
+     → YichenAlertSinkWriteFailing 进 firing、AM 收到、群里收到
 
 D1 是本轮的核心：它是唯一能证明"进程活着、端口通、账本却是空的"这件事有信号的一项。
-规则层（`YichenAlertSinkStale`）由 promtool 第 35 组用例证：请求在涨、记录不动 → firing，
-静默期与正常期两个反例都不响。端到端不等窗口：那个规则是 10 分钟窗口，前面 A0/B1 的
-成功记录还在窗口里（counter reset 会被 increase 并入），等它自然到期要 10 分钟。
-`--blind-write` 是 D1 的反证：跳过只读改造，D1 必须红。
+D1 里只有写失败、随后 records 又恢复增长，所以 `YichenAlertSinkStale`（要 10 分钟窗口内
+有请求零记录）在那几秒里根本不成立——能在这个时间尺度上响的只有 `YichenAlertSinkWriteFailing`
+（increase[10m] > 0、for 1m），D1 顺带把它端到端验了：firing → AM → 群。
+Stale 与 WriteFailing 的**恢复**都交 promtool（第 35 / 36 组）：前者的窗口内成功记录还在
+（counter reset 会被 increase 并入），后者要等 10 分钟窗口滚过去，端到端等到期不值得。
+`--blind-write` 是 D1 的反证：跳过只读改造，写成功了，D1 必须红。
 
 用法：
     python3 scripts/verify-alert-sink-liveness.py
@@ -53,8 +56,10 @@ SCRIPTS = os.path.join(ROOT, "scripts")
 
 DOWN = "YichenAlertSinkDown"
 STALE = "YichenAlertSinkStale"
+WRITE_FAIL = "YichenAlertSinkWriteFailing"
 JOB = "alert-sink"
 MARK = "告警账本没了"
+MARK_WRITE = "写不进盘"
 OUT = "/tmp/yichen-sink-liveness.jsonl"
 OUT_D1 = "/tmp/yichen-sink-liveness-d1/yichen-alerts.jsonl"
 DIR_D1 = os.path.dirname(OUT_D1)
@@ -435,16 +440,19 @@ def main():
     time.sleep(ARGS.quiet_wait / 2)
     quiet_down = firing(DOWN)
     quiet_stale = firing(STALE)
+    quiet_write = firing(WRITE_FAIL)
     quiet_bot = BOT.hits(MARK) - base_bot
-    if not quiet_down and not quiet_stale and quiet_bot == 0:
-        ok("B1 反证：活着且正常收发时两条规则都不响",
-           "{:.0f} 秒里 Down={}、Stale={}、群里 0 条——Stale 判的是「在收但没记下」，"
-           "不是「最近没记录」（静默期的反例见 promtool 用例）".format(
-               ARGS.quiet_wait, quiet_down, quiet_stale))
+    if not quiet_down and not quiet_stale and not quiet_write and quiet_bot == 0:
+        ok("B1 反证：活着且正常收发时三条规则都不响",
+           "{:.0f} 秒里 Down={}、Stale={}、WriteFailing={}、群里 0 条——Stale 判的是"
+           "「在收但没记下」、WriteFailing 判的是「写失败过」，都不是「最近没记录」"
+           "（静默期的反例见 promtool 用例）".format(
+               ARGS.quiet_wait, quiet_down, quiet_stale, quiet_write))
     else:
-        bad("B1 反证：活着且正常收发时两条规则都不响",
-            "Down={}、Stale={}、群里 {} 条——进程明明好好在记，规则却响了（日志 {}）".format(
-                quiet_down, quiet_stale, quiet_bot, sink_log))
+        bad("B1 反证：活着且正常收发时三条规则都不响",
+            "Down={}、Stale={}、WriteFailing={}、群里 {} 条——进程明明好好在记，"
+            "规则却响了（日志 {}）".format(
+                quiet_down, quiet_stale, quiet_write, quiet_bot, sink_log))
 
     # ---------- B2 杀掉它，看谁喊 ----------
     info("B2 杀掉自己起的 sink（pid {}）".format(sink.pid))
@@ -536,22 +544,42 @@ def main():
     healed_rec = wait_for(
         lambda: (metrics() or {}).get("yichen_alert_sink_records_total", 0) - rec0 > d_rec, 15)
 
+    # 规则层：账本写不进去这件事，得有人喊。Stale 要等「10 分钟窗口内有请求、零记录」，
+    # 而 D1 造的失败只持续几秒、之后 records 又恢复增长，Stale 判据根本不成立——
+    # 只有 WriteFailing（increase[10m] > 0、for 1m）能在这个时间尺度上响。
+    # 反证时（--blind-write）写成功了，没有 increase，这一步本来就不该响，跳过等待。
+    wf_base = BOT.hits(MARK_WRITE)
+    wf_firing = wf_am = wf_bot = None
+    if not ARGS.blind_write:
+        wf_firing = wait_for(lambda: firing(WRITE_FAIL), 150, step=5)
+        wf_am = wait_for(lambda: (am_count(WRITE_FAIL) or None), 60)
+        wf_bot = wait_for(lambda: (BOT.hits(MARK_WRITE) - wf_base) or None, 60)
+    info("D1 规则层：firing={}、AM={}、群里={}".format(
+        bool(wf_firing), wf_am or 0, wf_bot or 0))
+
     all_500 = all(c == 500 for c in codes)
-    if all_500 and d_req >= 3 and d_rec == 0 and d_err >= 3 and healed == 200 and healed_rec:
+    if (all_500 and d_req >= 3 and d_rec == 0 and d_err >= 3 and healed == 200 and healed_rec
+            and wf_firing and wf_am and wf_bot):
         ok("D1 能收不能写：账本在收，一行都没记下",
            "3 条全 500、Δrequests={:.0f} 而 Δrecords=0、ΔwriteErrors={:.0f}；"
-           "权限还回去后一条 200 且记账恢复——判据看的是「收」与「记」两个数的关系，"
-           "不是「进程在不在」".format(d_req, d_err))
+           "权限还回去后一条 200 且记账恢复；{} 进 firing、AM {} 条、群里 {} 条——"
+           "判据看的是「收」与「记」两个数的关系，不是「进程在不在」".format(
+               d_req, d_err, WRITE_FAIL, wf_am, wf_bot))
     else:
         bad("D1 能收不能写：账本在收，一行都没记下",
             "全 500={}（{}）、Δrequests={:.0f}、Δrecords={:.0f}、ΔwriteErrors={:.0f}、"
-            "修好后 200={} 且恢复记账={}——写不进去却没人知道，账本会静静地空掉（日志 {}）".format(
-                all_500, codes, d_req, d_rec, d_err, healed, healed_rec, sink_log))
+            "修好后 200={} 且恢复记账={}；规则 firing={}、AM={}、群里={}——"
+            "写不进去却没人知道，账本会静静地空掉（日志 {}）".format(
+                all_500, codes, d_req, d_rec, d_err, healed, healed_rec,
+                bool(wf_firing), wf_am or 0, wf_bot or 0, sink_log))
 
-    # 规则层不在这一项里验：`YichenAlertSinkStale` 判的是"10 分钟窗口内有请求零记录"，
-    # 前面 A0/B1 的成功记录还在窗口内（counter 的 reset 会被 increase 并入），
-    # 端到端等窗口自然到期要 10 分钟，CI 上不划算。规则本身由 promtool 第 35 组用例证：
-    # 请求在涨、记录不动 → firing；静默期与正常期两个反例都不响。
+    # Stale 不在这一项里验：它判的是"10 分钟窗口内有请求零记录"，前面 A0/B1 的成功记录
+    # 还在窗口内（counter 的 reset 会被 increase 并入），端到端等窗口自然到期要 10 分钟，
+    # CI 上不划算。它由 promtool 第 35 组用例证：请求在涨、记录不动 → firing；
+    # 静默期与正常期两个反例都不响。
+    # WriteFailing 的**恢复**同样不在这里等：它的判据带 10 分钟窗口，写失败之后
+    # increase 要等窗口滚过去才回到 0。这条由 promtool 第 36 组的第三块证（失败过、
+    # 之后不再涨 → 15 分钟时不再响）。D1 只证「响了、进 AM 了、群里收到了」。
 
     return finish()
 

@@ -802,3 +802,67 @@ tests:
       - eval_time: 13m
         alertname: YichenAlertSinkStale
         exp_alerts: []
+
+  # ---------- 36. 账本还在收，但已经写不进盘了 ----------
+  # Stale 判「有请求却一条没记下」（窗口 10 分钟 + for 2 分钟）；这一条判「写失败过」，
+  # for 1 分钟就响，补的是「写坏了但偶尔又写成功」那种 Stale 看不见的样子。
+  - interval: 30s
+    input_series:
+      - series: 'yichen_alert_sink_write_errors_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '0+1x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YichenAlertSinkWriteFailing
+        # 表达式从第一个采样点就成立（increase > 0），但 for: 1m 还没满
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: YichenAlertSinkWriteFailing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bot: "true"
+              application: yichen-monitoring
+              # increase() 不聚合，series 标签会原样带上来（Stale 用 sum() 所以没有）
+              job: alert-sink
+              instance: host.docker.internal:9099
+              env: local
+            exp_annotations:
+              summary: "账本还在收，但已经写不进盘了"
+              description: "10 分钟内有写盘失败（回 500，AM 会重试）。进程活着、群里照常有消息，丢的是原文：磁盘满、目录权限被改、文件删除后重建成只读，都是这个样子。"
+
+  # 反例：一次都没写失败过（counter 恒 0），不许响——「没坏」不能靠「没样本」蒙对
+  - interval: 30s
+    input_series:
+      - series: 'yichen_alert_sink_write_errors_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '0x26'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: YichenAlertSinkWriteFailing
+        exp_alerts: []
+
+  # ---------- 37. 写坏过之后又好了：窗口滚过去就不许再响 ----------
+  # 这一块证的是**恢复**：D1 端到端不等它（判据带 10 分钟窗口，写失败一次之后
+  # increase 要等窗口滚过去才回 0，端到端等 10 分钟不值得）。
+  - interval: 30s
+    input_series:
+      - series: 'yichen_alert_sink_write_errors_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '0 1 2 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3 3'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: YichenAlertSinkWriteFailing
+        # 2 分钟时窗口内还有增量，for: 1m 已满 → 正在响
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bot: "true"
+              application: yichen-monitoring
+              job: alert-sink
+              instance: host.docker.internal:9099
+              env: local
+            exp_annotations:
+              summary: "账本还在收，但已经写不进盘了"
+              description: "10 分钟内有写盘失败（回 500，AM 会重试）。进程活着、群里照常有消息，丢的是原文：磁盘满、目录权限被改、文件删除后重建成只读，都是这个样子。"
+      - eval_time: 15m
+        alertname: YichenAlertSinkWriteFailing
+        # 窗口 [5m,15m] 里一个增量都没有：修好了就该自己下去，不用人手动关
+        exp_alerts: []
