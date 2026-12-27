@@ -373,6 +373,38 @@ groups:
           summary: "没人升级了：告警升级进程不在"
           description: "up{job=\"alert-escalate\"} 连续 1 分钟为 0：故障持续多久都不会有人换一条路再说一遍，群里只会重复同一页。"
 
+  # 150：告警原文的账本（:9099）自己哑了。这条链路有两个不同的坏法，不能用一条规则糊住：
+  #
+  # ① 进程不在了：up=0，和别的进程一样。
+  # ② 进程在、端口通、却写不进盘（/tmp 被清、磁盘满、目录权限变）。此时 up 一直是 1，
+  #    POST 回 500，AM 重试几次后丢弃——账本从某一刻起是空的，而群里一切正常。
+  #    判据必须是"收到过请求，却一行都没记下"，不能是"最后一条记录太旧"：
+  #    没有告警的夜里账本本来就该是空的，那样会天天误报。
+  - name: yichen-alert-sink
+    rules:
+      - alert: YichenAlertSinkDown
+        expr: up{job="alert-sink"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          bot: "true"
+          application: yichen-monitoring
+        annotations:
+          summary: "告警账本没了：以后告警原文一条都不留"
+          description: "up{job=\"alert-sink\"} 连续 1 分钟为 0：群里照常有消息（群走 :9100），但事后追溯的唯一出处已经停了，没人会注意到。"
+
+      - alert: YichenAlertSinkStale
+        expr: sum(increase(yichen_alert_sink_requests_total[10m])) > 0
+              and sum(increase(yichen_alert_sink_records_total[10m])) == 0
+        for: 2m
+        labels:
+          severity: critical
+          bot: "true"
+          application: yichen-monitoring
+        annotations:
+          summary: "账本在收，但一行都没记下：它写不进盘了"
+          description: "10 分钟内有告警推送进账本，落盘 0 条。进程还活着（up=1）、群里照常有消息，但 /tmp 被清、磁盘满或目录权限变了——告警原文从此刻起丢失。（不带次数：increase 是外推值，写进文案只会随采样点漂。）"
+
   # 进程没了 ≠ 渠道哑了。上一组判的是两个时钟的差；适配器整个死掉时两个时钟一起
   # 冻住，差值恒等于死那一瞬，`YichenAlertChannelDead` 数学上不可能响（promtool 已证）。
   # 这一条补另一半：抓不到就是 up=0，不看差值。

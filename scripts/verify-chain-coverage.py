@@ -15,8 +15,8 @@
 catch-all → `local-sink`（`:9099`，独立的 alert-sink 进程）。
 
 六项：
-  A1 `prometheus.yml` 解析出 5 个 job（一个不少）
-  A2 所有 `up{job="X"} == 0` 覆盖到 5 个 job
+  A1 `prometheus.yml` 解析出 6 个 job（一个不少）
+  A2 所有 `up{job="X"} == 0` 覆盖到 6 个 job
   B1 `alert-forward` 被 up 规则覆盖，且那条规则**不带 bot**
   B2 覆盖集合 ∪ exempt == 全部 job（不多不少，白名单不许写空话）
   C1 规则里引用的 job 都真实存在（改名即红）
@@ -55,7 +55,7 @@ SINK_LOG = "/tmp/yichen-chain-coverage-sink.log"
 
 # 这条链上"必须有 up 规则"的 job。写死是故意的：prometheus.yml 少写一个 job 时，
 # A1 会因为数量不对而红，而不是"少一个也无所谓"地绿过去。
-EXPECT_JOBS = 5
+EXPECT_JOBS = 6
 
 RESULTS = []
 PROCS = []

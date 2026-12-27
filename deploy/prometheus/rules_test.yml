@@ -727,3 +727,78 @@ tests:
             exp_annotations:
               summary: "群适配器没了：以后一条消息都发不进群"
               description: "up{job=\"alert-forward\"} 连续 1 分钟为 0：进程不在了，飞书与钉钉两个渠道一起哑。这条走 local-sink 落盘——指着它的两个 receiver 都已经发不出去。"
+
+  # ---------- 34. 告警账本进程没了 ----------
+  # 150：:9099 是 catch-all 路由的落点，它挂了群里照样有消息，所以没有任何"用户能
+  # 感觉到的症状"——只能靠 up。这里验 for 满之前不响、满了才响。
+  - interval: 30s
+    input_series:
+      - series: 'up{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '1 1 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YichenAlertSinkDown
+        # 刚变 0，还没满 for: 1m
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: YichenAlertSinkDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bot: "true"
+              application: yichen-monitoring
+              job: alert-sink
+              instance: host.docker.internal:9099
+              env: local
+            exp_annotations:
+              summary: "告警账本没了：以后告警原文一条都不留"
+              description: "up{job=\"alert-sink\"} 连续 1 分钟为 0：群里照常有消息（群走 :9100），但事后追溯的唯一出处已经停了，没人会注意到。"
+
+  # ---------- 35. 账本在收，却一行没记下 ----------
+  # 这一条判的是两件事的关系：请求在涨、记录不动。两个反例都要在用例里站住：
+  # 静默期（两边都不涨）不许响、正常期（两边一起涨）不许响。
+  - interval: 30s
+    input_series:
+      - series: 'yichen_alert_sink_requests_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '0+1x20'
+      - series: 'yichen_alert_sink_records_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '0+0x20'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: YichenAlertSinkStale
+        # 表达式从第一个采样点就成立（有请求、记录 0），但 for: 2m 还没满
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: YichenAlertSinkStale
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bot: "true"
+              application: yichen-monitoring
+            exp_annotations:
+              summary: "账本在收，但一行都没记下：它写不进盘了"
+              description: "10 分钟内有告警推送进账本，落盘 0 条。进程还活着（up=1）、群里照常有消息，但 /tmp 被清、磁盘满或目录权限变了——告警原文从此刻起丢失。（不带次数：increase 是外推值，写进文案只会随采样点漂。）"
+
+  # 反例 A：静默期——请求与记录都不涨，不许响（no data 不算 firing）
+  - interval: 30s
+    input_series:
+      - series: 'yichen_alert_sink_requests_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5'
+      - series: 'yichen_alert_sink_records_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: YichenAlertSinkStale
+        exp_alerts: []
+
+  # 反例 B：正常期——两边一起涨，更不许响
+  - interval: 30s
+    input_series:
+      - series: 'yichen_alert_sink_requests_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '0+1x26'
+      - series: 'yichen_alert_sink_records_total{job="alert-sink",instance="host.docker.internal:9099",env="local"}'
+        values: '0+2x26'
+    alert_rule_test:
+      - eval_time: 13m
+        alertname: YichenAlertSinkStale
+        exp_alerts: []

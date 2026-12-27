@@ -62,6 +62,18 @@ scrape_configs:
         labels:
           env: local
 
+  # 150：告警原文的账本（scripts/alert-sink.py）坐在宿主 :9099，是 catch-all 路由
+  # local-sink 的落点。它挂了群里照常有消息——所以它没有"用户能感觉到的症状"，
+  # 必须专门抓。抓它也不只是为了 up：`yichen_alert_sink_requests_total` 与
+  # `_records_total` 两个数一起走，"收到请求却一行没记下"才是它真正会坏的方式
+  # （/tmp 被清、磁盘满、目录权限变——进程还在、端口还通）。
+  - job_name: alert-sink
+    static_configs:
+      - targets:
+          - host.docker.internal:9099
+        labels:
+          env: local
+
   # 135：告警升级进程（scripts/alert-escalate.py）坐在宿主 :9103。它读 AM 的 active
   # alerts，把"超过 10 分钟没人管"的那条换一个出口再说一遍。抓它只为一件事：
   # 它死了，故障持续多久都不会有人被升级，群里只会重复同一页——所以它自己也要被看。

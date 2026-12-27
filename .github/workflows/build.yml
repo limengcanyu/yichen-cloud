@@ -764,9 +764,28 @@ jobs:
           cat /tmp/logs/alert-escalator-liveness.log
           exit $rc
 
+      # 150：告警原文的账本（:9099，catch-all 路由的落点）原来不在任何人的账上——
+      # prometheus.yml 不抓它、没有规则看它，136 的 chain-coverage.yml 把它列在
+      # unscraped 里，理由是"它死了还能靠群消息看见故障本身"。它死了群里确实照常有消息，
+      # 但"账本死了"没人看得见；更隐蔽的是它在、端口通、却写不进盘。
+      # 这一步真停一次，再把文件改只读造一次"能收不能写"。
+      # A1.5 是环境自检：Prometheus 自己写不进 WAL 时 ALERTS 序列是空的，
+      # 所有"等到 firing"的判据都会静默假绿（150 第一次跑就是这么假绿的：
+      # Docker 虚拟盘满了 → write to WAL: no space left on device）。
+      - name: 账本自己哑了谁去喊人（真停一次 · 能收不能写）
+        timeout-minutes: 14
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-sink-liveness.py \
+            > /tmp/logs/alert-sink-liveness.log 2>&1; rc=$?
+          cat /tmp/logs/alert-sink-liveness.log
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
-      # （promtool 用例已证）。这一步先对静态账：5 个 job 每个都要有 up 规则；
+      # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
+      # （150 把 alert-sink 加进抓取后从 5 变 6）；
       # 再真起一个适配器、kill 掉，等 1 分钟 for 过去，看 local-sink 有没有落盘。
       # 补的规则刻意不带 bot：指着它的两个 receiver 都是 :9100 自己。
       #
@@ -797,6 +816,8 @@ jobs:
                    /tmp/logs/alert-channel-dead.log /tmp/yichen-channel-dead-fwd.log \
                    /tmp/logs/alert-escalation.log /tmp/yichen-escalation-esc.log \
                    /tmp/yichen-escalation-fwd.log \
+                   /tmp/logs/alert-sink-liveness.log \
+                   /tmp/yichen-sink-liveness.log /tmp/yichen-sink-liveness-fwd.log \
                    /tmp/logs/alert-escalator-liveness.log \
                    /tmp/yichen-escalator-liveness.log /tmp/yichen-escalator-liveness-fwd.log \
                    /tmp/logs/chain-coverage.log \
