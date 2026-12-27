@@ -37,11 +37,14 @@ M 一页 100 条不顶穿长度上限：唯一不设条数只留字符预算时�
 需要：9100~9104、9200、9202 七个端口空闲。
 """
 
+import atexit
 import base64
 import hashlib
 import hmac
 import json
 import os
+import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -110,6 +113,51 @@ def start_bot(port):
     return server
 
 
+def port_free(port):
+    """能不能绑上。用 bind 而不是 connect：没人监听的端口 connect 也会立刻失败，
+    和"被占"分不开。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def who_holds(port):
+    """谁占着这个端口。两个平台的工具都试一遍，取到就返回，取不到说取不到——
+    绝不猜。上一版失败只写一句"端口被占？"，问号最后落在人身上。"""
+    for cmd in (["lsof", "-nP", "-iTCP:{}".format(port), "-sTCP:LISTEN"],
+                ["ss", "-lptn", "sport = :{}".format(port)]):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        lines = [ln for ln in out.splitlines()[1:] if ln.strip()]
+        if lines:
+            return " / ".join(lines[:2])
+    return "（问不到占用者：lsof 与 ss 都没给出结果）"
+
+
+def require_free(ports):
+    """开工先把要用的端口清一遍。第 29 步在 CI 上 3 秒就红了（564944d 那次）：
+    只有一句"9100 上的适配器起不来（端口被占？）"，占的是哪个端口、谁占的、
+    适配器自己为什么退出，全要人去猜。端口不清场时后面每一条断言都在看别的东西。"""
+    held = [p for p in ports if not port_free(p)]
+    if not held:
+        ok("A0 端口预检", "{} 都空闲——这一轮的断言看的是自己的进程".format(
+            ", ".join(str(p) for p in ports)))
+        return True
+    bad("A0 端口预检", "这些端口已被占用：{}".format(", ".join(str(p) for p in held)))
+    for p in held:
+        print("       :{} 被 {} 占着".format(p, who_holds(p)))
+    print("       先清掉它们再跑；否则这一轮的断言看的都是别人的进程。")
+    return False
+
+
 def http(method, url, body=None, timeout=10):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -119,10 +167,21 @@ def http(method, url, body=None, timeout=10):
         return resp.status, resp.read().decode(errors="replace")
 
 
+def tail_of(path, lines=8):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fp:
+            return " | ".join([ln.rstrip() for ln in fp.read().splitlines()[-lines:]]) or "(空)"
+    except OSError:
+        return "(读不到 {})".format(path)
+
+
 def start_forward(port, *channel_args):
+    # stdout/stderr 不再丢进 DEVNULL：适配器起不来时要能看到它自己说了什么。
+    # 150 的 CI 首跑（第 29 步 3 秒红）就是"进程退了，原因没人看见"，只剩一句猜测。
+    logpath = "/tmp/verify-forward-{}.log".format(port)
     proc = subprocess.Popen(
         [sys.executable, FORWARD, "--port", str(port)] + list(channel_args),
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        stdout=open(logpath, "w"), stderr=subprocess.STDOUT)
     children.append(proc)
     for _ in range(20):
         try:
@@ -170,11 +229,18 @@ def last_text():
 
 
 def main():
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: (cleanup_children(), sys.exit(0)))
+    # 先清场：端口被占时下面每一条断言都在看别人的进程（第 29 步在 CI 上 3 秒红过一次）
+    if not require_free([GOOD_PORT, DEAD_PORT, DING_PORT, DRY_PORT, BUDGET_PORT,
+                         BOT_PORT, DING_BOT_PORT]):
+        return finish()
     start_bot(BOT_PORT)
     forward = start_forward(GOOD_PORT, "--feishu", "http://127.0.0.1:{}/hook".format(BOT_PORT),
                             "--feishu-secret", SECRET)
     if forward.poll() is not None:
-        bad("A 适配器就绪", "9100 上的适配器起不来（端口被占？）")
+        bad("A 适配器就绪", "9100 上的适配器起不来（退出码 {}，日志 /tmp/verify-forward-{}.log 尾部：{}）".format(
+            forward.returncode, GOOD_PORT, tail_of("/tmp/verify-forward-{}.log".format(GOOD_PORT))))
         return finish()
     ok("A 适配器就绪", "GET :{} 认得飞书渠道".format(GOOD_PORT))
 
@@ -470,11 +536,15 @@ def main():
     probe = payload("firing", [alert("YichenProbeDryRun", "yichen-user-service", "dry-run 探针")])
     status, body = http("POST", "http://127.0.0.1:{}/alert".format(DRY_PORT), probe)
     hit_dry = any("YichenProbeDryRun" in json.dumps(b, ensure_ascii=False) for _, b in bot_hits)
-    if status == 200 and '"feishu"' in body and len(bot_hits) == before and not hit_dry:
-        ok("H dry-run 真的不发", "回 200/delivered=feishu，机器人侧新增 0 条")
+    # 判据只认"这条探针有没有被投出去"，不数"这段时间机器人一共多了几条"：
+    # 前面某一项的投递可能在 H 的窗口里才到（本地实测踩到过一次，新增 1 条却不含探针），
+    # 干跑的承诺是"这次请求不投递"，不是"这一秒整台机器人都安静"。
+    if status == 200 and '"feishu"' in body and not hit_dry:
+        ok("H dry-run 真的不发", "回 200/delivered=feishu，探针一条都没投出去"
+           "（窗口内其它投递 {} 条，与本项无关）".format(len(bot_hits) - before))
     else:
-        bad("H dry-run 真的不发", "HTTP {}，机器人新增 {} 条，命中={}".format(
-            status, len(bot_hits) - before, hit_dry))
+        bad("H dry-run 真的不发", "HTTP {}，探针被投出={}，窗口内新增 {} 条".format(
+            status, hit_dry, len(bot_hits) - before))
 
     # N 一页属于谁：groupLabels 就是 AM 的分组键，标题里得能看出是哪一页
     tagged = payload("firing", [alert("YichenProbeGrouped", "yichen-order-service",
@@ -532,7 +602,10 @@ def main():
     return finish()
 
 
-def finish():
+def cleanup_children():
+    """自己起的适配器自己收。CI 里 step 超时会给 SIGTERM：不挂个兜底的话，
+    脚本被就地打断，9100 上留一个孤儿适配器，下一轮（或下一步）起不来，
+    报出来的却是"端口被占？"——把上一轮的尸体算成这一轮的故障。"""
     for proc in children:
         if proc.poll() is None:
             proc.kill()
@@ -541,6 +614,13 @@ def finish():
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+
+
+atexit.register(cleanup_children)
+
+
+def finish():
+    cleanup_children()
     print()
     failed = [r for r in results if not r[0]]
     print("结果: {}/{} 通过".format(len(results) - len(failed), len(results)))
