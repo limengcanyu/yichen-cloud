@@ -797,6 +797,18 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p /tmp/logs
+          # 9101 上坐着「guard 自己挂了谁去喊人」那一步故意留守的 guard（它跑完不关，
+          # 为的是不让 up 变 0 多出一条假告警）。这一步要用同一个端口起自己的 guard，
+          # 先按它写下的 pid 收掉——与「心跳断了谁去喊人」那一步同一套约定，
+          # 不 pkill、不按端口猜（137 的规矩）。151 首跑就是红在这里：
+          # [FAIL] Z 端口 9101 被占用。
+          if [ -f /tmp/yichen-guard-liveness.pid ]; then
+            pid=$(cat /tmp/yichen-guard-liveness.pid)
+            kill -9 "$pid" 2>/dev/null || true
+            rm -f /tmp/yichen-guard-liveness.pid
+            echo "清掉上一步故意留守的 :9101（pid $pid）"
+            sleep 3
+          fi
           python3 scripts/verify-am-blind.py \
             > /tmp/logs/alert-am-blind.log 2>&1; rc=$?
           cat /tmp/logs/alert-am-blind.log
@@ -806,6 +818,13 @@ jobs:
             echo "::error title=verify-am-blind::日志里没有 'n / 6 通过'，这一项没跑完"
             rc=1
           fi
+          # 自己起的 guard 也收干净，然后**重新留守一个**：不清的话 up 变 0，
+          # 1 分钟后 YichenWatchdogGuardDown 会响，后面每一步都要在一条假告警上做基线。
+          nohup python3 scripts/watchdog-guard.py --port 9101 \
+            --forward http://127.0.0.1:9100/alert \
+            > /tmp/yichen-guard-keepalive.log 2>&1 &
+          echo $! > /tmp/yichen-guard-liveness.pid
+          echo "守卫已重新留守 :9101（pid $(cat /tmp/yichen-guard-liveness.pid)），与上一步同一套约定"
           exit $rc
 
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
