@@ -884,6 +884,21 @@ jobs:
           cat /tmp/logs/alert-latency-budget.log
           exit $rc
 
+      # 第 53 步那张清单是手工维护的：新加的步骤常常先红在清单外的文件上。
+      # 150 的第 58 步（停服务到群里看到要多久）就是这么红的——脚本自己的输出在
+      # /tmp/logs/alert-latency-budget.log 里，匿名拿不到 job 日志，只能看见 alertmanager 的现场。
+      # 这里在 job 末尾补一刀：把最后写过的那份日志贴出来，不管它在不在清单里。
+      - name: 红了就把最后写的那份日志贴出来
+        if: failure()
+        run: |
+          newest=$(ls -t /tmp/logs/*.log 2>/dev/null | head -1)
+          if [ -z "$newest" ]; then
+            echo "::warning::/tmp/logs 下一份日志都没有，贴不出现场"
+            exit 0
+          fi
+          msg=$(tail -40 "$newest" | tr '\n' '~' | cut -c1-6000)
+          echo "::error title=最后写过的日志: $(basename "$newest")::${msg}"
+
       - name: 失败时导出容器日志
         if: failure()
         run: |

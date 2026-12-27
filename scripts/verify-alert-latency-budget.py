@@ -32,6 +32,7 @@ import argparse
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -160,6 +161,40 @@ def sink_status(out, instance, status=None):
     return None
 
 
+def port_free(port):
+    """bind 一下就知道。connect 分不开"没人监听"和"被占"。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def who_holds(port):
+    for cmd in (["lsof", "-nP", "-iTCP:{}".format(port), "-sTCP:LISTEN"],
+                ["ss", "-lptn", "sport = :{}".format(port)]):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        lines = [ln for ln in out.splitlines()[1:] if ln.strip()]
+        if lines:
+            return " / ".join(lines[:2])
+    return "（问不到占用者：lsof 与 ss 都没给出结果）"
+
+
+def tail_of(path, lines=8):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fp:
+            return " | ".join([ln.rstrip() for ln in fp.read().splitlines()[-lines:]]) or "(空)"
+    except OSError:
+        return "(读不到 {})".format(path)
+
+
 def wait_until(fn, timeout, step=0.5):
     """返回 (是否命中, 相对开始的秒数)。"""
     t = time.time()
@@ -212,6 +247,16 @@ def main():
     ]:
         say("A", value is not None and lo <= value <= hi, f"{name} = {value}s（预期 {lo}~{hi}）")
 
+    # 先清场：同一条链上好几步都往 9099 起接收端（sink-liveness、chain-coverage）。
+    # 上一环没清干净时，这里 bind 失败，报出来却是"接收端没起来"——把别人的尸体算成本项的故障。
+    # 放在 up 之前：端口是常量条件，up 是运行条件，先清场再验目标。
+    if not port_free(args.sink_port):
+        print(f"\n  [FAIL] A0 接收端端口 :{args.sink_port} 已被占用")
+        print(f"      占着的是：{who_holds(args.sink_port)}")
+        print("      上一环没清场，不是这一项被测组件的问题；清掉它再跑。")
+        print("结果：前置不满足")
+        return 1
+
     # 前置：up 必须是 1，否则"停服务"这件事没有起点
     rows = prom(instance_query(args.instance), args.prom)
     if not rows or float(rows[0]["value"][1]) != 1:
@@ -222,7 +267,6 @@ def main():
     if not args.yes:
         print(f"\n即将 pause {args.container} 约 {int(for_s + evaluate + group_wait + 30)} 秒，"
               f"结束自动 unpause。")
-    Path(args.out).unlink(missing_ok=True)
     proc = subprocess.Popen([sys.executable, "-u", str(SINK), "--port", str(args.sink_port),
                              "--out", args.out],
                             stdout=open("/tmp/latency-sink.log", "w"), stderr=subprocess.STDOUT)
@@ -235,7 +279,7 @@ def main():
             except (urllib.error.URLError, ConnectionError):
                 time.sleep(0.1)
         else:
-            print(f"\n  [FAIL] A0 接收端没起来（:{args.sink_port}），见 /tmp/latency-sink.log")
+            print(f"\n  [FAIL] A0 接收端没起来（:{args.sink_port}），日志尾部：{tail_of('/tmp/latency-sink.log')}")
             print("结果：前置不满足")
             return 1
 
