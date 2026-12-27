@@ -1,5 +1,61 @@
 # 变更记录
 
+## 2026-12-27（第一百五十轮）：账本自己哑了，谁去喊人
+
+### 现象：告警原文的账本不在任何人的账上
+
+`alert-sink.py`（`:9099`）是 catch-all 路由 `local-sink` 的落点，群里消息会被刷掉、
+账本不会——它是事后追溯的唯一出处。可它一直没人看：`prometheus.yml` 不抓它、
+`rules.yml` 没有一条规则看它，136 的 `chain-coverage.yml` 把它写在 `unscraped` 里，
+理由是"它死了还能靠群消息看见故障本身"。
+
+这条理由把两件事混了：群里看得见的是**故障**，看不见的是**账本死了**。
+恰恰因为它一死群里一切正常，所以才没人会注意。
+
+### 落地
+
+- `scripts/alert-sink.py`：暴露 `/metrics`（`requests` / `records` / `writeErrors` /
+  `fileBytes` 四个数），写盘失败改成回 **500**（原来是 200，AM 会认为投递成功、连重试都不做）
+- `deploy/prometheus/prometheus.yml`：新增 `alert-sink` job（第 6 个抓取目标）
+- `deploy/prometheus/rules.yml`：新增组 `yichen-alert-sink`，两条规则
+  `YichenAlertSinkDown`（`up==0`）与 `YichenAlertSinkStale`（收到请求但零记录）
+- `deploy/prometheus/rules_test.yml`：3 组新用例（第 34/35 组 + 静默期、正常期两个反例）
+- `deploy/prometheus/chain-coverage.yml`：把 sink 从 `unscraped` 摘掉（豁免理由被推翻）
+- `scripts/verify-chain-coverage.py`：`EXPECT_JOBS` 5 → 6
+- `scripts/verify-alert-sink-liveness.py`（新，八项，约 9 分钟）
+- 设计文档 `docs/design/sink-watched-by-numbers.md`
+- CI 新增一步「账本自己哑了谁去喊人（真停一次 · 能收不能写）」
+
+### 关键判断：`up == 0` 不够
+
+sink 只在启动时试写一次盘，之后就假设路径一直可写。`/tmp` 被清、磁盘满、目录权限变
+之后：进程还在、端口还在回 200（现在改 500 了）、`up` 一直是 1，账本却从某一刻起是空的。
+所以第二条规则的判据是"**收到过请求，却一行没记下**"：
+
+```
+increase(yichen_alert_sink_requests_total[10m]) > 0
+  and increase(yichen_alert_sink_records_total[10m]) == 0
+```
+
+不能用"最后一条记录太旧"：没有告警的夜里账本本来就该是空的，那样会天天误报。
+
+### 实测踩的五个坑（都是"判据看得见假象"）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| **Prometheus 自己写不进 WAL** | Docker 虚拟盘满（`/dev/vda1 100%`），所有规则 `health=err`、`write to WAL: no space left on device`。规则照常 firing，但 `ALERTS` 序列空 → 所有"等 firing"的判据读成"没响"，`not firing` 反向写法恒真 → **整套静默假绿** | 加 **A1.5**：先验所有规则 `lastError` 为空；环境侧 `docker builder prune -f` 腾 11.1G 后重启 Prometheus |
+| AM 的排队通知污染"计数从零" | D1 起全新 sink 后断言 `records==0`，实测 `1/1`——C1 的 resolved 通知正好落在新 sink 上 | 改取基线比增量（Δrequests / Δrecords / ΔwriteErrors） |
+| Stale 是 10 分钟窗口 | A0/B1 的成功记录还在窗口里（counter reset 会被 `increase` 并入），端到端要等 10 分钟 | 分层：D1 验指标账，规则账交 promtool 用例 |
+| 只改目录权限不够 | sink 启动时已 `open(...,"a")` 建出文件，目录 500 不影响往已有文件里写 | 文件 400 + 目录 500 一起改 |
+| `terminate()` 不等于端口腾出来 | 旧 sink 仍占 9099，新 sink bind 失败退出，`/metrics` 读到旧进程计数 | `stop_sink()`：terminate → wait → kill → 轮询端口真空出来 |
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路 | **8/8**：A0/A1/A1.5/A2/B1/B2/C1/D1 全绿；D1 打"3 条全 500、Δrequests=3 而 Δrecords=0、ΔwriteErrors=3；权限还回去后又记账" |
+| `--blind-write` | **7/8，只 D1 红**（不改只读 → 3 条全 200、Δrecords=3） |
+
 ## 2026-12-26（第一百四十九轮）：升级进程自己挂了，谁去喊人
 
 ### 现象：链条最后一跳没人看

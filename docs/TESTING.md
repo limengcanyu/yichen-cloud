@@ -6108,6 +6108,40 @@ python3 scripts/verify-alert-escalation.py
 `--web.enable-lifecycle`，改 scrape 配置要 `docker compose up -d --force-recreate
 prometheus`）、9090/9093 可达、9100/9103/9113 空闲。跑完适配器与升级进程都会被脚本停掉。
 
+## 账本自己哑了，谁去喊人
+
+`alert-sink.py`（`:9099`）是 catch-all 路由的落点，群里消息会被刷掉、账本不会。
+136 把它写在 `chain-coverage.yml` 的 `unscraped` 里，理由是"它死了还能靠群消息看见故障本身"。
+150 推翻了这条理由：群里看得见的是故障，看不见的是账本死了——**恰恰因为它一死群里一切正常**。
+
+| 项 | 做什么 | 判据 |
+| --- | --- | --- |
+| A0 | 起 sink，灌一条 POST | `records_total` 增量 ≥1、账本真有行 |
+| A1 | Prometheus 抓到了 | `up{job="alert-sink"} == 1` |
+| A1.5 | **先证明 Prometheus 自己写得进盘** | `/api/v1/rules` 所有 `lastError` 为空 |
+| A2 | 旧账先消掉 | `YichenAlertSinkDown` 自己 resolved 且 AM 空 |
+| B1 | 反证：活着、正常收发时不响 | 150 秒里两条规则都不响、群里 0 条 |
+| B2 | 真停 sink | `up=0` → for 1m → `firing` → AM → 群里增量 |
+| C1 | 起回来 | `up=1` 且 `firing` 消失 |
+| D1 | **能收不能写** | 文件 400 + 目录 500 → 3 条全 500、Δrequests≥3 而 Δrecords=0、ΔwriteErrors≥3；权限还回去后又记账 |
+
+`A1.5` 是本轮踩出来的：本机 Docker 虚拟盘写满时，Prometheus 所有规则都是
+`health=err` / `write to WAL: no space left on device`。规则**照样 firing**，但 `ALERTS`
+序列是空的——所有"等到 firing"的判据都会读成"没响"，而 `not firing(...)` 那种反向写法
+**恒真**。没有这一项，脚本会用最大的绿字告诉你"一切正常"。
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-alert-sink-liveness.py` | **8/8**，D1 打"3 条全 500、Δrequests=3 而 Δrecords=0、ΔwriteErrors=3" |
+| 加 `--blind-write` | **7/8，只 D1 红**（3 条全 200、Δrecords=3） |
+
+D1 只验指标账，不端到端等规则：`YichenAlertSinkStale` 判的是 10 分钟窗口，前面 A0/B1 的
+成功记录还在窗口里（counter reset 会被 `increase` 并入），等它自然到期要 10 分钟。
+规则本身由 promtool 第 35 组用例证：请求涨/记录不动 → firing；静默期、正常期两个反例都不响。
+
+跑之前确认 Prometheus 的规则健康：`curl -s localhost:9090/api/v1/rules?type=alert` 里
+任何 `lastError` 非空都先修环境（本机是 `docker builder prune -f` 腾地方再重启 Prometheus）。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。
