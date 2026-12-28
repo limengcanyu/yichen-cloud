@@ -69,6 +69,14 @@ matcher 打错一个字符就完全没生效，而台账上写着"已静默"。
 `timeout-minutes: 8`；failure annotation 日志列表补 `alert-silence.log` 与
 `yichen-silence-sink.log`）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
 
+### CI 实测
+
+run `52265307739`（`5e421d3`）：verify **1 分 06 秒**、A **17 分 54 秒**、
+B **71 分 00 秒**（151 是 68 分 06 秒~68 分 19 秒，本轮新增一步约 2 分 31 秒：
+第 52 步 151 秒，`timeout-minutes: 8` 余量充足，B 的 92 分钟上限还差 21 分钟）。
+三个 job 全绿，第 52 步与第 53 步（chain-coverage，7 项自证串）均 success——
+151 的"改项数要连门禁一起改"这次一次到位。
+
 ## 2026-12-27（第一百五十一轮）：被豁免的那一跳，有没有证据
 
 ### 现象：AM 是唯一一个"有人解释、没人验过"的环节
