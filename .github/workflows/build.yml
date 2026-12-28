@@ -827,6 +827,36 @@ jobs:
           echo "守卫已重新留守 :9101（pid $(cat /tmp/yichen-guard-liveness.pid)），与上一步同一套约定"
           exit $rc
 
+      # 152：151 把"配置里写的豁免"（chain-coverage 的 unscraped）变成了"要有实测证据"。
+      # 静默是同一个东西的另一半，只是它不写在文件里、写在 AM 的运行时状态里：一条 matcher
+      # 命中的 silence 会让告警照样 firing、/api/v2/alerts 里照样查得到，只是不再往群里发。
+      # 所以这个流水线里反复用的判据「AM 里查得到」在这一层会读成"链路正常"——那一页永远不会出现。
+      #
+      # 这一步真建一次静默、真等它到期：静默期 0 条、到期补 1 条、再等 30 秒还是 1 条；
+      # 另一条探针配一条"值打错一个字符"的静默，它必须**没被罩住**（台账上有静默 ≠ 真静默住了）；
+      # 最后审一遍台账：剩余时长超过上限的静默要点名，到期 AM 自己标 expired。
+      #
+      # 只读 AM 的 /api/v2/*，自己起一个接收端（:9099），不改配置、不写仓库里的任何文件。
+      # 收尾会把注入的探针标成已结束——留着它们，后面每一步的接收端都在收别人的告警。
+      - name: 静默能不能把人一起静默掉（真建一次 · 台账上要有期限）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-alert-silence.py > /tmp/logs/alert-silence.log 2>&1; rc=$?
+          cat /tmp/logs/alert-silence.log
+          # 自证串：脚本正常跑完才会打这两行。151 的教训——项数改了门禁也要跟着改，
+          # 所以这里同时盯 n / 8 和 CHECKS=8。
+          if ! grep -qE '^8 / 8 通过$' /tmp/logs/alert-silence.log; then
+            echo "::error title=verify-alert-silence::日志里没有 '8 / 8 通过'，这一项没跑完"
+            rc=1
+          fi
+          if ! grep -qE '^CHECKS=8 PASS=8$' /tmp/logs/alert-silence.log; then
+            echo "::error title=verify-alert-silence::日志里没有 CHECKS=8 PASS=8"
+            rc=1
+          fi
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
@@ -867,6 +897,7 @@ jobs:
                    /tmp/yichen-sink-liveness.log /tmp/yichen-sink-liveness-fwd.log \
                    /tmp/logs/alert-escalator-liveness.log \
                    /tmp/yichen-escalator-liveness.log /tmp/yichen-escalator-liveness-fwd.log \
+                   /tmp/logs/alert-silence.log /tmp/yichen-silence-sink.log \
                    /tmp/logs/chain-coverage.log \
                    /tmp/yichen-chain-coverage-sink.jsonl /tmp/yichen-chain-coverage-fwd.log; do
             [ -f "$f" ] || continue
