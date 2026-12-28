@@ -1,5 +1,74 @@
 # 变更记录
 
+## 2026-12-28（第一百五十二轮）：静默是人的豁免，也得有期限
+
+### 现象：最后一个开关，从来没被看过
+
+151 把"配置里写的豁免"（`chain-coverage.yml` 的 `unscraped`）变成了"要有实测证据"。静默是
+同一个东西的另一半——它不写在文件里，写在 Alertmanager 的运行时状态里：一条 `matcher` 命中的
+silence，会让告警**照样 firing、`/api/v2/alerts` 里照样查得到**，只是不再往群里发。
+
+于是本仓库反复用的一条判据在这里给出相反的答案：
+
+> 「AM 里查得到这条告警」≠「群里收得到这条告警」
+
+132 的 B3、151 的 B1 都用前者证明"告警进了 AM"——那是对的；换成静默场景，同一个判据会读成
+"链路正常"，而那一页永远不会出现。
+
+`/tmp/exp152.log`（注入两条同构探针，给 A 建 90 秒静默，B 的 matcher 多打一个后缀）：
+
+| t+ | A（被静默） | B（matcher 打错） |
+| --- | --- | --- |
+| 0s | `state=suppressed`、`silencedBy=[f5347e09…]`、sink 0 条 | `state=active`、sink 0 条 |
+| 10s | 同上，sink 仍 0 条 | `active`、**sink 1 条**（已经进群） |
+| 90s | 静默到期 → `active`、`silencedBy=[]`、sink 仍 0 条 | 1 条 |
+| 100s | `active`、**sink 1 条**（补发） | 1 条 |
+| 210s | 1 条（没有狂补） | 1 条 |
+
+三件事：静默期间是真不出声（不是降级投递）；到期会补发一次（**静默不是 resolve**）；
+matcher 打错一个字符就完全没生效，而台账上写着"已静默"。
+
+### 八项门禁
+
+`scripts/verify-alert-silence.py`，约 3 分 20 秒，自己起一个接收端（`alert-sink.py` :9099），
+只读 AM 的 `/api/v2/*`，不改配置。
+
+| 项 | 判据 |
+| --- | --- |
+| Z | 9099 空闲，被占就红并点出 pid（137：脚本不替你杀进程） |
+| A0 | AM 就绪、sink 是我这个进程、注入前 0 条基线 |
+| A1 | 建 75 秒静默 → 那条 `state=suppressed` 且 `silencedBy` 指认得 |
+| A2 | 75 秒里 sink 收到该条 **0** 次 |
+| B1 | 到期 60 秒内补到 1 次，`state` 回 `active`、`silencedBy` 清空 |
+| B2 | 再等 30 秒仍是 1 次 |
+| C1 | matcher 打错一个后缀的静默 → 那条一直 `active`、静默期内就进了 sink |
+| D1 | 期限审计：真实台账无超限；造一条超限的能点名；到期 AM 自己标 `expired`、审计自动干净 |
+
+`--audit-only` 只跑 D1（秒级），可单独挂巡检。
+
+### 三个坑（这一轮真踩到的）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 假反证 | `--blind-hold` 第一版是"静默照建、把 `sid` 置 None"。跑出 4/8 看着挺好，但红的是 `sid is None` 那个记账分支。旁路观测（`/tmp/sildbg2.log`）显示反证模式下 A 条 `state` 一直是 `suppressed`，落盘到静默到期（+45 秒）才出现 | 反证**根本不调** `silence()`；A1/A2/B1 的失败理由改成打印真实观测（`state=active`、sink 1 条）。与 151 的"反证不许提前 return"同类：反证也要真的制造那个条件 |
+| instance 复用撞组 | 探针 instance 写死 `silence-a:8200`，上一轮探针 `endsAt` 还在 15 分钟内，新告警落进同一个组，首推要等 `group_interval` 30 秒，A2 的 0 条可能只是"还没到推的时候" | instance 编上本轮记号（`<tag>-a:8200`），永远是新组，首推走 `group_wait: 10s`。129 的 storm 脚本记过同一个坑 |
+| 端口通不等于我的进程 | `start_sink()` 只探 9099 通不通；上一轮 sink 还坐着时，本次进程绑定失败秒退，探测却成功——写盘写到别人的文件，后面所有"收到几条"都读成 0 | 探测后再确认 `proc.poll() is None`；自己那个退了就说明坐上去的是别人（140：先问这是谁的） |
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路（`/tmp/sil152g.log`） | **8/8**：A1 `suppressed`+`silencedBy`、A2 75 秒 0 条、C1 打错的没罩住、B1 到期补 1 条、B2 仍 1 条、D1 点名+自动过期 |
+| 反证 `--blind-hold`（`/tmp/sildbg3.log`） | **4/8**：A1/A2/B1/B2 红，且红在真观测（A 条 `active`、+15 秒落盘 1 条）；A0/C1/D1 绿，项数恒为 8 |
+| 收尾 | 跑完把注入的探针标成已结束，AM 里 0 条残留（不收的话它们会陪着后面每一步） |
+
+### 动到的文件
+
+`scripts/verify-alert-silence.py`（新增，8 项）、`docs/design/silence-is-an-exemption-too.md`
+（新增）、`.github/workflows/build.yml`（新增步骤「静默能不能把人一起静默掉」，第 52 位，
+`timeout-minutes: 8`；failure annotation 日志列表补 `alert-silence.log` 与
+`yichen-silence-sink.log`）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-27（第一百五十一轮）：被豁免的那一跳，有没有证据
 
 ### 现象：AM 是唯一一个"有人解释、没人验过"的环节

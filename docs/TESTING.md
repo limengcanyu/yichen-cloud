@@ -6260,6 +6260,60 @@ run `52084116098` 里脚本明明打出 `7 / 7 通过`、`CHECKS=7 PASS=7`，步
 整个 workflow 里只有这两处硬编码项数，加项时扫这两行即可。
 
 
+## 静默是人的豁免，也得有期限
+
+151 把"配置里写的豁免"变成"要有实测证据"，静默是同一个东西的另一半：它不在文件里，
+在 Alertmanager 的运行时状态里。一条 `matcher` 命中的 silence，会让告警照样 firing、
+`/api/v2/alerts` 里照样查得到，只是不再往群里发——所以「AM 里查得到」这条判据在这一层
+会读成"链路正常"，而那一页永远不会出现。
+
+`scripts/verify-alert-silence.py`（8 项，约 3 分 20 秒，自己起 `alert-sink.py` :9099，
+只读 AM 的 `/api/v2/*`）。
+
+| 项 | 做什么 | 判据 |
+| --- | --- | --- |
+| Z | 端口预检 | 9099 空闲；被占就红并打出 pid（不替你杀进程） |
+| A0 | 前置 | AM 就绪、sink 是我这个进程、注入前 0 条基线 |
+| A1 | 建 75 秒静默后注入 | `state=suppressed` 且 `silencedBy` 含刚建的那条 id |
+| A2 | 静默窗口 | 75 秒里该条落盘 **0** 次 |
+| B1 | 到期 | 60 秒内补 1 次，`state` 回 `active`、`silencedBy` 清空 |
+| B2 | 再等 30 秒 | 仍 1 次（到期是恢复投递，不是放开重发） |
+| C1 | 反证：matcher 打错一个后缀 | 那条一直 `active`、静默期内就落盘了——台账上的静默没罩住它 |
+| D1 | 期限审计 | 真实台账无超限；造一条超限的能点名；到期 AM 自己标 `expired`、审计自动干净 |
+
+### 实测对表（`/tmp/exp152.log`）
+
+注入两条同构探针（同 alertname、同 application、不同 instance），A 建 90 秒静默，
+B 的 matcher 多打一个后缀。
+
+| t+ | A（被静默） | B（matcher 打错） |
+| --- | --- | --- |
+| 0s | `suppressed`、`silencedBy=[f5347e09…]`、落盘 0 | `active`、落盘 0 |
+| 10s | 同上，仍 0 | `active`、**落盘 1**（已经进群） |
+| 90s | 到期 → `active`、`silencedBy=[]`、仍 0 | 1 |
+| 100s | `active`、**落盘 1**（补发） | 1 |
+| 210s | 1（没有狂补） | 1 |
+
+三件事：静默期间真不出声；到期补发一次——**静默不是 resolve**；matcher 打错就完全没生效。
+
+### 三个坑
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 假反证 | `--blind-hold` 第一版"静默照建、把 `sid` 置 None"。4/8 看着对，但红的是 `sid is None` 这个记账分支；旁路观测显示反证里 A 条一直是 `suppressed` | 反证**根本不调** `silence()`，失败理由改印真实观测（`state=active`、落盘 1 条） |
+| instance 复用撞组 | 写死 `silence-a:8200`，上一轮探针 `endsAt` 还在 15 分钟内 → 落进同一组，首推要等 `group_interval` 30 秒 | instance 编本轮记号（`<tag>-a:8200`），永远是全新组。129 的 storm 记过同一个坑 |
+| 端口通不等于我的进程 | 只探 9099 通不通；上一轮 sink 还坐着时本次进程秒退，探测却成功 → 写盘写到别人文件，"收到几条"全读成 0 | 探测后再确认 `proc.poll() is None`（140：先问这是谁的） |
+
+### 反证
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-alert-silence.py` | **8/8** |
+| `python3 scripts/verify-alert-silence.py --blind-hold` | **4/8**：A1/A2/B1/B2 红，且红在真观测；A0/C1/D1 绿，项数恒为 8 |
+| `python3 scripts/verify-alert-silence.py --audit-only` | 只跑 D1（秒级）；台账里没有超限静默时绿 |
+
+收尾会把注入的探针标成已结束（`endsAt` 改成现在）；不收的话它们会陪着后面每一步的接收端。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。
