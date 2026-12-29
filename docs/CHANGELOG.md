@@ -1,5 +1,78 @@
 # 变更记录
 
+## 2026-12-29（第一百五十六轮）：升级不能假装那段时间有人在看
+
+### 现象：文案说「11 分钟没人管」，其中 10 分钟群里一条消息都没有
+
+155 把机制量清楚了：静默期里升级引擎不跟踪、不喊；静默一到期，第一轮轮询就够 `--after`，
+立刻喊一次。但**喊出来的那句话是错的**——
+
+```
+这条已经持续 11 分钟没有恢复，也没有人处理。
+```
+
+11 分钟里有近 1 分钟（实验中 600 秒的 `startsAt` + 40 秒静默 + 规则 `for`）是静的，
+群里一条消息都没有。读的人会以为警报一直在响没人理，会去追值班；真实答案是
+"那段时间根本没人被告知"。**「没人管」和「没人被告知」是两件事、两个责任人**，
+文案混成一句，等于把静默这件事从记录里抹掉。
+
+### 改法：静默账跟着告警身份走，升级时单独说一句
+
+- `fetch_firing()` 改成同时收两路：`active` 进 `TRACKED` 照旧判龄升级；`suppressed` 且
+  `silencedBy` 非空进 `SILENCED[fp]`（`first` / `last` / `seconds = now - first` / `silenceIds`）。
+- 静默账寿命与升级账一致（连续 `--idle-clear` 轮没见到就清），**不落盘**——它只服务
+  "这一次升级的文案"，重启重观察（宁可少说，不能凭旧账编造）。
+- 升级时若静默账 ≥ 30 秒，`description` 追加：
+  「其中约 39 秒它在静默里（静默 93fdad10）：那段时间群里没有消息，不是没人管，是没人被告知。」
+  抬头那句「已经 N 分钟」不动——两个数各有各的意思。
+- `/status` 每条 item 加 `silencedSeconds` / `silencedBy`，顶层加 `silencedTracked`/`silencedSeen`/
+  `blindSilence` 与 `silencedItems`；`/metrics` 加三条（`silenced_tracked` / `silenced_seconds_max` /
+  `silenced_seen_total`）。
+- 反证开关 `--blind-silence`：不记静默账，文案回到改造前——用来证明这句话是新记账挣来的。
+
+### 九项门禁
+
+`scripts/verify-escalation-tells-silence.py`，本机约 3 分钟，自起引擎（:9103，
+`--after 20 --interval 3`）与假群接收器（:9116）；先跑主路，再重启一个 `--blind-silence`
+的引擎做 D1。
+
+| 项 | 判据 |
+| --- | --- |
+| Z | 9103 与 9116 空闲 |
+| A0 | AM 就绪、引擎 `/health` 200、本次探针都还没进跟踪表、静默账为空 |
+| C1 | 对照（尺子）：域外那条 `--after` 一到就升级 |
+| A1 | 静默期内记上了：`silencedItems` 有这条、`silencedBy` 指认静默、`seconds` 在涨 |
+| A2 | 静默期内仍不升级：收集器 0 条 |
+| B1 | 到期升级 1 条 |
+| B2 | 文案点名静默：含「在静默里」，抠出的秒数与静默账吻合（±20 秒） |
+| C2 | 不误伤：域外那条文案里没有这句话 |
+| D1 | 反证：`--blind-silence` 下升级照发、文案不说话 |
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路首跑（`/tmp/sc156a.log`） | **9/9**：文案「其中约 42 秒它在静默里（静默 5f3741f5）」 |
+| 主路重跑（`/tmp/sc156b.log`） | **9/9**：`silencedItems` 里 `seconds=9.0` 在涨；文案「约 39 秒」（轮询 3 秒粒度，比 45 秒少 3~6 秒） |
+| 反证 `--blind-hold`（`/tmp/sc156blind.log`） | **5/9**：Z、A0、C1、C2、D1 绿；A1/A2/B1/B2 红，红在真观测（`silencedItems=[]`、那条早就被喊了 1 条） |
+
+### 三个坑（本轮真踩到的）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 文案粒度不能写成「分钟」 | 静默只有 45 秒，若固定按分钟写就是「其中约 0 分钟」 | 规则改成 ≥60 秒按分钟、30~59 秒按秒；B2 的判据按秒抠，容差 ±20 秒 |
+| 反证里 `sid` 是 `None` | `--blind-hold` 下建静默被跳过，日志里 `sid[:8]` 当场 TypeError | 所有涉及 `sid` 的 info/判据都加 `if sid` 前置 |
+| 静默账的秒数永远比静默时长短 | 只能按轮询观察，`--interval 3` 时最后值 42/39 秒（而非 45） | B2 判据容差 ±20 秒；文档里写清"这是观察值，不是静默的权威时长" |
+
+### 动到的文件
+
+`scripts/alert-escalate.py`（改：`fetch_firing` 双路、`SILENCED`、`silence_note()`、
+`escalation_payload` 增 `silence` 参数、`/status` 与 `/metrics` 三处、`--blind-silence`）、
+`scripts/verify-escalation-tells-silence.py`（新增，9 项）、
+`docs/design/escalation-must-say-it-was-silenced.md`（新增）、`.github/workflows/build.yml`
+（新增步骤「升级不能假装那段时间有人在看」，`timeout-minutes: 8`；failure annotation
+日志列表补三条）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-29（第一百五十五轮）：静默只是把债攒着，到期那一刻一次喊出来
 
 ### 现象：静默期里升级引擎一声不响，到期第一轮轮询就喊「已经 11 分钟没人管」
