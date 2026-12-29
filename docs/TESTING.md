@@ -6314,6 +6314,51 @@ B 的 matcher 多打一个后缀。
 
 收尾会把注入的探针标成已结束（`endsAt` 改成现在）；不收的话它们会陪着后面每一步的接收端。
 
+## 静默会吞掉恢复，过期补发只补「还在 firing 的」
+
+152 量清了"静默期不出声、到期补 1 条 firing"——补发成立是因为故障还在。这一轮问另一面：
+故障在静默期内自己好了，群里会收到什么？实测**什么都收不到**，而且不是"慢半拍"。
+
+`scripts/verify-silence-swallows-recovery.py`（8 项，本机约 3 分钟，自起 `alert-sink.py`
+:9099，只读 AM 的 `/api/v2/*`，建一条 60 秒静默，自己会过期）。
+
+| 项 | 做什么 | 判据 |
+| --- | --- | --- |
+| Z | 端口预检 | 9099 空闲；被占就红并点出占用（不替你杀进程） |
+| A0 | 前置 | AM 就绪、sink 是我这个进程、注入前 0 条基线 |
+| A1 | 静默生效 | `state=suppressed` 且 `silencedBy` 指认得 |
+| A2 | 静默期自愈 | 标记已结束后，剩余窗口里 firing 0 条、resolved 0 条 |
+| A3 | AM 里已消失 | `absent`——补发没有对象，这就是"到期补不回来"的原因 |
+| B1 | 到期也不补 | 到期后 45 秒仍 0/0 |
+| B2 | 不延迟补 | 再等 30 秒还是 0/0 |
+| C1 | 对照组 | 同样的注入与自愈、不建静默 → firing 1 条 + resolved 1 条 |
+| D1 | 台账整洁 | AM 把那条静默标成 `expired`，本轮无 `active` 残留 |
+
+### 实测对表
+
+静默组（`/tmp/exp153.log`，75 秒静默，30 秒时自愈）与对照组（`/tmp/exp153b.log`，同样注入
+与自愈、不建静默）：
+
+| t+ | 静默组 sink | 对照组 sink |
+| --- | --- | --- |
+| 注入后 12 秒 | 0 | firing 1 |
+| 自愈后 10 秒 | 0（AM 里已 `absent`） | firing 1 + resolved 1 |
+| 静默到期后 45 秒 | 0 | 1 + 1 |
+| 再等 30 秒 | 0 | 1 + 1 |
+
+对照组是整套"0 条"的尺子：没有它，静默组那几行 0 分不清是静默生效，还是这种注入方式
+本来就不产生通知。151 与 152 各栽过一次同类跟头（反证只改记账、不真造条件）。
+
+### 反证
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-silence-swallows-recovery.py` | **8/8** |
+| `python3 scripts/verify-silence-swallows-recovery.py --blind-hold` | **3/8**：A0/C1/D1 绿；A1/A2/A3/B1/B2 红，红在真观测（A 条 `active`、窗口内先收到 firing） |
+| `python3 scripts/verify-silence-swallows-recovery.py --audit-only` | 只读台账看有没有活着的静默（秒级） |
+
+收尾会把自己注入的探针标成已结束；静默是 60 秒的，自己过期，不需要也不存在"删除"。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。

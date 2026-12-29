@@ -1,5 +1,75 @@
 # 变更记录
 
+## 2026-12-29（第一百五十三轮）：静默会吞掉恢复，过期补发只补「还在 firing 的」
+
+### 现象：静默期里故障自己好了，群里什么都没收到
+
+152 量清了"静默期不出声、到期补发一次 firing"。补发成立，是因为**故障还在**。这一轮问
+另一面：如果故障在静默还没到期时自己好了，群里会收到什么？
+
+`/tmp/exp153.log`（建 75 秒静默，30 秒时把那条标成已结束）：
+
+| t+ | AM 里的状态 | sink（该条） |
+| --- | --- | --- |
+| 0s | `suppressed`、`silencedBy` 有值 | 0 |
+| 30s | 仍 `suppressed` | 0 |
+| 40s（已标记结束） | `absent` | 0 |
+| 55s | `absent` | 0 |
+| 78s（静默到期） | `absent` | 0 |
+| 98s | `absent` | 0 |
+
+`/tmp/exp153b.log`（同样的注入与自愈，**不建静默**）：12 秒 firing 进群 1 条；标记结束后
+10 秒 resolved 进群 1 条；再等 60 秒仍是 1 + 1，没有重复。
+
+两张表放一起：
+
+> 一条被静默的故障如果在静默期内自愈，群里既没收到它出现、也永远收不到它恢复；
+> 静默到期后也不补——因为 AM 里那条已经不在了，没有「未投递的恢复」这种东西。
+
+### 为什么不对称
+
+152 的"到期补 1 条 firing"成立，是因为到期时那条仍是 firing，AM 只是解除抑制、把还在的
+状态推出去。这一轮里它已经 resolved 并从 `/api/v2/alerts` 摘掉了（A3 实测 `absent`），
+补发没有对象。
+
+所以"静默期间不出声"的代价比 152 写的更重：它不只是延后，它能把一段故障从群里的历史里
+整个抹掉——那段时间群里看起来"一切正常"，恢复页也没有任何提示。
+
+### 八项门禁
+
+`scripts/verify-silence-swallows-recovery.py`，本机约 3 分钟，自起接收端（`alert-sink.py`
+:9099），只读 AM 的 `/api/v2/*`，建一条 60 秒静默（自己会过期）。
+
+| 项 | 判据 |
+| --- | --- |
+| Z | 9099 空闲；被占就红并点出占用（不替你杀进程） |
+| A0 | AM 就绪、sink 是我这个进程、注入前 0 条基线 |
+| A1 | 静默生效：`state=suppressed` 且 `silencedBy` 指认得 |
+| A2 | 静默期自愈不出声：标记结束后在剩余窗口里 firing 0 条、resolved 0 条 |
+| A3 | 静默期内 AM 里就没了：`absent`——这就是"到期补不回来"的原因 |
+| B1 | 到期也不补：到期后 45 秒仍是 0/0 |
+| B2 | 不延迟补：再等 30 秒还是 0/0 |
+| C1 | 对照组：同样注入与自愈、不建静默 → firing 1 条 + resolved 1 条 |
+| D1 | 台账不留脏的：AM 把那条静默标成 `expired`，本轮没有还挂 `active` 的静默 |
+
+C1 是整套"0 条"的尺子：没有它，A2/B1 的 0 条分不清是静默生效，还是这种注入方式本来就
+不产生通知——151 与 152 各栽过一次同类跟头。
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路（`/tmp/rec153b.log`） | **8/8**：A2 48 秒窗口 0/0、A3 `absent`、B1 45 秒 0/0、B2 30 秒仍 0/0、C1 对照组 1/1、D1 `expired` 且台账干净、收尾探针标结束 |
+| 反证 `--blind-hold`（`/tmp/rec153blind.log`） | **3/8**：A0/C1/D1 绿；A1/A2/A3/B1/B2 红，且红在真观测（A 条 `active`、窗口内先收到 firing） |
+
+### 动到的文件
+
+`scripts/verify-silence-swallows-recovery.py`（新增，8 项）、
+`docs/design/silence-swallows-the-recovery.md`（新增）、`.github/workflows/build.yml`
+（新增步骤「静默期里故障自己好了，那条恢复会不会来」，第 53 位，`timeout-minutes: 8`；
+failure annotation 日志列表补 `alert-silence-recovery.log` 与
+`yichen-silence-recovery-sink.log`）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-28（第一百五十二轮）：静默是人的豁免，也得有期限
 
 ### 现象：最后一个开关，从来没被看过
