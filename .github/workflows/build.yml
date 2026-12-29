@@ -909,6 +909,33 @@ jobs:
           fi
           exit $rc
 
+      # 155：前三步量的都是 AM 自己怎么算静默（时间维度 / 边界 / 作用域）。这一步量下游：
+      # 静默对升级引擎意味着什么。`alert-escalate.py` 的 fetch_firing() 只认 active，
+      # 静默中的告警既不进跟踪表也不升级——看着像"静默把升级一起按住了"，其实只是延后：
+      # age 从 startsAt 算，静默一到期，第一轮轮询就够 --after，立刻喊一次
+      # 「已经 N 分钟没人管」，而那 N 分钟里群里什么动静都没有。静默不消灭"没人管"的时间。
+      # 脚本自起升级引擎（:9103，--after 25 --interval 3）与假群接收器（:9115），
+      # 一条探针在静默里、一条域外当尺子（153 的教训：0 条必须配不静默的对照组）。
+      # 反证 --blind-hold（不建静默）本机 3/8；主路 8/8。
+      - name: 静默把债攒着（到期立刻补喊一次 · 文案里那 N 分钟含静默期）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-silence-defers-escalation.py \
+            > /tmp/logs/alert-silence-defer.log 2>&1; rc=$?
+          cat /tmp/logs/alert-silence-defer.log
+          # 自证串（151 的教训：项数改了门禁也要跟着改）。
+          if ! grep -qE '^8 / 8 通过$' /tmp/logs/alert-silence-defer.log; then
+            echo "::error title=verify-silence-defers-escalation::日志里没有 '8 / 8 通过'，这一项没跑完"
+            rc=1
+          fi
+          if ! grep -qE '^CHECKS=8 PASS=8$' /tmp/logs/alert-silence-defer.log; then
+            echo "::error title=verify-silence-defers-escalation::日志里没有 CHECKS=8 PASS=8"
+            rc=1
+          fi
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
@@ -952,6 +979,9 @@ jobs:
                    /tmp/logs/alert-silence.log /tmp/yichen-silence-sink.log \
                    /tmp/logs/alert-silence-recovery.log /tmp/yichen-silence-recovery-sink.log \
                    /tmp/logs/alert-silence-scope.log /tmp/yichen-silence-scope-sink.log \
+                   /tmp/logs/alert-silence-defer.log \
+                   /tmp/yichen-silence-defer-messages.jsonl \
+                   /tmp/yichen-silence-defer-escalate.log \
                    /tmp/logs/chain-coverage.log \
                    /tmp/yichen-chain-coverage-sink.jsonl /tmp/yichen-chain-coverage-fwd.log; do
             [ -f "$f" ] || continue
