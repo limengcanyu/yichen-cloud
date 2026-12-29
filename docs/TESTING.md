@@ -6359,6 +6359,56 @@ B 的 matcher 多打一个后缀。
 
 收尾会把自己注入的探针标成已结束；静默是 60 秒的，自己过期，不需要也不存在"删除"。
 
+## 静默的作用域是标签，不是告警身份
+
+152 量时间维度、153 量边界，这一轮量作用域：一条静默到底盖住多少东西？答案在 `matchers` 里
+——只写 `application` 的静默会把该服务下所有 alertname 一起罩住，而台账上只看得到
+"一条静默、一个 matcher"。
+
+`scripts/verify-silence-scope.py`（8 项，约 3 分钟，自起 `alert-sink.py` :9099，只读 AM 的
+`/api/v2/*`，建三条短命静默：宽 60 秒 / 窄 20 秒 / 打错值 100 秒，全部自然过期）。
+
+| 项 | 做什么 | 判据 |
+| --- | --- | --- |
+| Z | 端口预检 | 9099 空闲；被占就红并点出占用（不替你杀进程） |
+| A0 | 前置 | AM 就绪、sink 是我这个进程、注入前 0 条基线 |
+| A1 | 宽度 | 同 application 下三个不同 alertname 全 `suppressed`，`silencedBy` 都指认同一条宽静默 |
+| A2 | 期内不出声 | 三条在窗口里 sink 0 条，而同一次注入的域外那条已进 1 条 |
+| B1 | 域外不受影响 | 另一个 application 的同名告警 `active`、sink ≥1 |
+| B2 | 到期各补一次 | 到期后三条各 1 条 |
+| B3 | 不重发 | 再等 30 秒仍是各 1 条 |
+| C1 | 反证 | 台账上还活着一条 `application` 打错后缀的静默，三条却全回 `active` |
+| D1 | 审计认宽度 | `--audit-only` 点名「不含 alertname 的宽静默」，含 alertname 的窄静默不点 |
+
+### 实测对表
+
+`/tmp/exp154.log`（一条只按 `application=yichen-gateway` 的 45 秒静默，注入 4 条探针）：
+
+| t+ | gateway 下三条 | payment 一条（对照） |
+| --- | --- | --- |
+| 15s | 全 `suppressed`，sink 0 | `active`，sink 1 |
+| 30s | 同上 | 同上 |
+| 48s（到期） | 全回 `active` | 仍 1 |
+| 78s | 到期后各补 1 | 仍 1 |
+
+### 三个坑
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 反证不能与宽静默同时做 | 宽静默把"准备用来证明打错值没罩住"的告警也按住了，C1 等不到 `active` | 打错值那条晚 40 秒到期，C1 移到宽静默过期后判 |
+| 审计与观察抢窗口 | 睡满 `silence-wait` 再审计，静默刚好过期，点名落空 | `--quiet-window` 默认 `silence-wait - 15`：观察 45 秒、审计留 15 秒 |
+| 自造窄静默压到后面的项 | D1 的窄静默盖住 a 且寿命太长，C1 判"三条全 active"时 a 仍 `suppressed` | 窄静默改 20 秒；C1 只看 b/c，a 交给 B2 |
+
+### 反证
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-silence-scope.py` | **8/8** |
+| `python3 scripts/verify-silence-scope.py --blind-hold` | **2/8**：A0、B1 绿；A1/A2/D1/C1/B2/B3 红，红在真观测 |
+| `python3 scripts/verify-silence-scope.py --audit-only` | 只审宽静默（秒级）；台账上 0 条宽静默时绿 |
+
+收尾会把自己注入的探针标成已结束；三条静默都短命，自己过期，不留脏状态。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。

@@ -1,5 +1,63 @@
 # 变更记录
 
+## 2026-12-29（第一百五十四轮）：静默的作用域是标签，不是告警身份
+
+### 现象：一条只写 application 的静默，把整条服务的告警都罩住了
+
+152 量时间维度、153 量边界，这一轮量**作用域**——一条静默到底盖住多少东西。答案不在文案里，
+在 `matchers` 里。
+
+`/tmp/exp154.log`（一条只按 `application=yichen-gateway` 匹配的 45 秒静默，注入 4 条探针）：
+
+| t+ | gateway 下三条（service down / channel dead / queryjob paused） | payment 一条（对照） |
+| --- | --- | --- |
+| 15s | 三条全 `suppressed`、`silencedBy` 有值，sink 0 条 | `active`，sink 1 条 |
+| 30s | 同上 | 同上 |
+| 48s（到期） | 三条全回 `active` | 仍 1 条 |
+| 78s | 到期后三条各补 1 条 | 仍 1 条 |
+
+一句话：静默匹配的是**标签**，同一张标签下的不同告警是一条命。人只想静默"网关重启一下"
+的噪声，顺手把"渠道死了"也静默了，而台账只看得到"一条静默、一个 matcher"。
+
+### 八项门禁
+
+`scripts/verify-silence-scope.py`，约 3 分钟，自起接收端（`alert-sink.py` :9099），只读 AM
+的 `/api/v2/*`，建三条短命静默（宽 60 秒 / 窄 20 秒 / 打错值 100 秒），全部自然过期。
+
+| 项 | 判据 |
+| --- | --- |
+| Z | 9099 空闲；被占就红并点出占用（不替你杀进程） |
+| A0 | AM 就绪、sink 是我这个进程、注入前 0 条基线 |
+| A1 | 宽度：同 application 下三个不同 alertname 全 `suppressed`，`silencedBy` 都指认同一条宽静默 |
+| A2 | 期内全不出声：三条在窗口里 sink 0 条，而同一次注入的域外那条已进 1 条 |
+| B1 | 域外不受影响：另一个 application 的同名告警 `active`、sink ≥1（尺子） |
+| B2 | 到期各补一次：到期后三条各 1 条 |
+| B3 | 不重发：再等 30 秒仍是各 1 条 |
+| C1 | 反证：台账上还活着一条 `application` 打错后缀的静默，三条却全回 `active` |
+| D1 | 审计认宽度：`--audit-only` 点名「不含 alertname 的宽静默」，含 alertname 的窄静默不点 |
+
+### 三个坑（本轮真踩到的）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 反证不能与宽静默同时做 | 宽静默连"准备用来证明打错值没罩住"的告警也按住了，C1 永远等不到 `active`（首跑就是这样红的） | 打错值那条建得比宽静默晚 40 秒到期，C1 移到宽静默过期后判 |
+| 审计与观察抢同一个窗口 | 期初睡满整个 `silence-wait` 再审计，静默刚好过期，`wide_silences()` 只认 `active` → 首跑 D1 点名落空 | `--quiet-window` 默认 `silence-wait - 15`：观察 45 秒、审计留 15 秒 |
+| 自己造的窄静默压到后面的项 | D1 的窄静默按 `alertname+instance` 盖住 a 那条、寿命与宽静默一样长，C1 判"三条全 active"时 a 仍 `suppressed` | 窄静默改 20 秒；C1 只看 b/c，a 的恢复交给 B2 的"各 1 条" |
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路（`/tmp/sc154b.log`） | **8/8**：A1 三条全 suppressed 且 `silencedBy` 同一条、A2 45 秒 0 条而域外 1 条、B1 域外 active、C1 打错值那条活着却没罩住、B2 到期各 1 条、B3 不重发、D1 宽点名窄不点 |
+| 反证 `--blind-hold`（`/tmp/sc154blind.log`） | **2/8**：A0、B1 绿；A1/A2/D1/C1/B2/B3 红，红在真观测（三条 `active`、窗口内各 1 条） |
+
+### 动到的文件
+
+`scripts/verify-silence-scope.py`（新增，8 项）、`docs/design/silence-scope-is-a-label.md`
+（新增）、`.github/workflows/build.yml`（新增步骤「静默的作用域是标签」，第 54 位，
+`timeout-minutes: 8`；failure annotation 日志列表补 `alert-silence-scope.log` 与
+`yichen-silence-scope-sink.log`）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-29（第一百五十三轮）：静默会吞掉恢复，过期补发只补「还在 firing 的」
 
 ### 现象：静默期里故障自己好了，群里什么都没收到
