@@ -1,5 +1,75 @@
 # 变更记录
 
+## 2026-12-29（第一百五十七轮）：静默账要跨得过重启
+
+### 现象：引擎在静默期内死一次，到期那句文案就退回到 156 之前的样子
+
+156 的静默账只在内存里，自己写明了"不落盘"。而引擎重启是常态（发布、OOM、机器重启），
+静默动辄几小时。最坏的窗口是——
+
+- 10:00 静默 gateway 到 12:00（两小时）；
+- 引擎在静默期内被停掉，12:00 之后才起来；
+- 这时那条已经 `active`，新进程**一次都没看见过 `suppressed`**，静默账是空的，
+  12:00 那句「已经 2 小时没人管」里一个字都不提静默。
+
+也就是说，**最先被 156 修好的人，恰好在重启后又收到一句误导的话**，而且没有任何提示。
+
+`/tmp/sc157blind.log`（反证：`--blind-state`，所有实例都不落盘）：状态文件 -1 字节（根本没写）、
+重启后 `silencedItems=[]`、文案退化成「这条已经持续 11 分钟没有恢复，也没有人处理。」——
+与 156 改造前逐字相同。
+
+### 改法：静默账进同一份状态文件，`seconds` 用 `now - first` 兜底
+
+- `save_state()` 在 `entries` 旁边多写 `silenced` 段（`first` / `last` / `seconds` /
+  `silenceIds` / `alertname` / `instance`），version 1 → 2。
+- `load_state()` 恢复 `SILENCED`，`seconds = max(存下来的, now - first)`——重启那段时间不能丢。
+- `--blind-state` 或 `--blind-silence` 任一在场就不写/不读静默账。
+- `/status` 顶层加 `silencedRestored`（启动时恢复了几条），日志打一行。
+- 一次 `os.replace` 写两份账：不会出现"升级记账写进去了、静默账没写"的半份文件。
+
+### 九项门禁
+
+`scripts/verify-silence-account-survives-restart.py`，本机约 3.5 分钟，自起引擎（:9103，
+`--after 20 --interval 3`）与假群接收器（:9117）；静默 45 秒，**引擎在期中被停掉、
+等 AM 把静默标 `expired` 才起来**——这才是账会丢的那个窗口。
+
+| 项 | 判据 |
+| --- | --- |
+| Z | 9103 与 9117 空闲 |
+| A0 | AM 就绪、引擎在位、本次探针不在跟踪表、静默账为空 |
+| C1 | 对照（尺子）：域外那条 `--after` 一到就升级 |
+| A1 | 重启前记上了：`silencedItems` 有这条、`seconds` 在涨 |
+| A2 | 重启后账还在：新进程（没看见过 `suppressed`）的 `silencedItems` 仍有它、`seconds > 0` |
+| A3 | 进程自己说读了账：`silencedRestored ≥ 1` |
+| B1 | 到期升级 1 条 |
+| B2 | 文案仍点名静默：含「在静默里」且秒数抠得出来（±20 秒） |
+| D1 | 反证：`--blind-state` 同一流程，重启后 `silencedItems` 为空、文案里没有这句话 |
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路（`/tmp/sc157b.log`） | **9/9**：A1 `seconds=9.0` → 停掉引擎 → 静默到期 → 重启 → A2 `seconds=45.7`（只能来自文件）、A3 `silencedRestored=2`、B2「其中约 46 秒它在静默里」 |
+| 首跑（`/tmp/sc157a.log`） | **8/9**：D1 红——原设计是"期中重启、静默还没到期"，新进程重启后又看见了 `suppressed`、自己重新记上了账，`seconds=6.0`，所以"账丢了"证明不了（见坑 1） |
+| 反证 `--blind-state`（`/tmp/sc157blind.log`） | **6/9**：Z、A0、C1、A1、B1、D1 绿；A2/A3/B2 红，红在真观测（`silencedItems=[]`、状态文件 -1 字节、文案与 156 之前逐字相同） |
+
+### 三个坑（本轮真踩到的）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 重启的时机决定了能不能证明"账丢" | 期中重启时静默还没到期，新进程照样能看见 `suppressed`、自己重新记账（首跑 D1 就是这样红的：`seconds=6.0`） | 必须让引擎**在静默期内死掉、到期后才起来**；重启后 `seconds` 远大于重启前（9 → 45.7）才说明只能来自文件 |
+| `--blind-state` 不写文件、但照样实时观察 | 反证里也会出现 `silencedItems` 有值，判据不能只看"有没有" | D1 的判据是「重启后为空 + 文案不说话」，且重启发生在静默到期之后 |
+| 秒数会跨过静默期 | A2 的 `seconds` 从 9 涨到 45.7（`now - first`），比静默时长还大 0.7 秒 | 判据只要求 `> 0` 且 `≥ 重启前`，不跟静默时长做等值比较 |
+
+### 动到的文件
+
+`scripts/alert-escalate.py`（改：`save_state` 写 `silenced` 段 version 2、`load_state` 恢复并
+`max(seconds, now-first)`、`SILENCED_RESTORED`、`/status.silencedRestored`）、
+`scripts/verify-silence-account-survives-restart.py`（新增，9 项）、
+`docs/design/silence-account-must-survive-restart.md`（新增）、`.github/workflows/build.yml`
+（新增步骤「静默账要跨得过重启」，`timeout-minutes: 8`；failure annotation 日志列表补三条）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-29（第一百五十六轮）：升级不能假装那段时间有人在看
 
 ### 现象：文案说「11 分钟没人管」，其中 10 分钟群里一条消息都没有

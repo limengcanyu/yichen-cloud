@@ -6513,6 +6513,57 @@ C1 排在 A1/A2 之前是刻意的：先证明门槛通，否则 A2/B1 的 0 条
 
 收尾会杀掉自己起的引擎、把注入的探针标成已结束、删状态文件；两条静默都短命，自然过期。
 
+## 静默账要跨得过重启
+
+156 的静默账只在内存里。引擎重启是常态，静默动辄几小时；最坏的窗口是「引擎在静默期内被停掉、
+静默期满后才起来」——新进程一次都没见过 `suppressed`，那句「已经 N 分钟没人管」就不提静默。
+
+这一轮把静默账写进 `--state-file`（`silenced` 段，version 2），`seconds` 用 `now - first` 兜底；
+`/status` 加 `silencedRestored`。`--blind-state` / `--blind-silence` 任一在场就不写不读。
+
+`scripts/verify-silence-account-survives-restart.py`（9 项，约 3.5 分钟，自起引擎 :9103
+（`--after 20 --interval 3`）与假群接收器 :9117；静默 45 秒，引擎在期中被停掉、到期后才起来）。
+
+| 项 | 做什么 | 判据 |
+| --- | --- | --- |
+| Z | 端口预检 | 9103 与 9117 空闲 |
+| A0 | 前置 | AM 就绪、引擎在位、本次探针不在跟踪表、静默账为空 |
+| C1 | 对照（尺子） | 域外那条 `--after` 一到就升级 |
+| A1 | 重启前记上了 | `silencedItems` 有这条、`seconds` 在涨 |
+| A2 | 重启后账还在 | 新进程没看见过 `suppressed`，`silencedItems` 仍有它、`seconds > 0` |
+| A3 | 进程自己说读了账 | `silencedRestored ≥ 1` |
+| B1 | 到期升级 1 条 | 重启后 20 秒内 1 条 |
+| B2 | 文案仍点名静默 | 含「在静默里」且秒数抠得出来（±20 秒） |
+| D1 | 反证 | `--blind-state` 同一流程，重启后账为空、文案没有这句话 |
+
+### 实测对表
+
+`/tmp/sc157b.log`（静默 `application=yichen-gateway` 45 秒）：
+
+| 时点 | 观测 |
+| --- | --- |
+| 重启前 | `silencedItems` 有 `rs-b-held:8088`、`seconds=9.0` |
+| 引擎停掉 → 静默到期 | AM 标 `expired`；状态文件 4105 字节 |
+| 重启后 | 那条已 `active`，但 `silencedItems` 仍有它、`seconds=45.7`（只能来自文件）；`silencedRestored=2` |
+| 升级 | 文案「其中约 46 秒它在静默里（静默 ca7d49d2）…」 |
+
+### 三个坑
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 重启时机 | 期中重启时静默未到期，新进程又看见 `suppressed` 自己记账（首跑 D1 红：`seconds=6.0`） | 引擎必须在静默期内死掉、到期后才起来；`seconds` 9→45.7 才说明来自文件 |
+| `--blind-state` 仍实时观察 | 反证里 `silencedItems` 也可能有值 | D1 判「重启后为空 + 文案不说话」，且重启在到期之后 |
+| 秒数跨过静默期 | A2 的 `seconds` 比静默时长还大 0.7 秒 | 只要求 `> 0` 且 `≥ 重启前`，不等值比较 |
+
+### 反证
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-silence-account-survives-restart.py` | **9/9** |
+| `python3 scripts/verify-silence-account-survives-restart.py --blind-state` | **6/9**：A2/A3/B2 红，红在真观测 |
+
+收尾会杀掉自己起的引擎、把探针标成已结束、删状态文件；两条静默都短命，自然过期。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。
