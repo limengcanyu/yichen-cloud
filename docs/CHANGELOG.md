@@ -1,5 +1,75 @@
 # 变更记录
 
+## 2026-12-29（第一百五十五轮）：静默只是把债攒着，到期那一刻一次喊出来
+
+### 现象：静默期里升级引擎一声不响，到期第一轮轮询就喊「已经 11 分钟没人管」
+
+152–154 量的都是 **AM 自己**怎么算静默（时间维度 / 边界 / 作用域）。这一轮量**下游**：
+静默对升级引擎意味着什么。
+
+`alert-escalate.py` 的 `fetch_firing()` 只认 `state == "active"`——被静默的告警是 `suppressed`，
+既不进跟踪表、也不升级。看起来"静默把升级一起按住了"，其实只是延后：`age` 从 `startsAt` 算，
+而 `startsAt` 不会因为被静默而移动。所以静默一到期，那条回 `active`、年龄照旧是从故障开始算的
+十分钟，第一轮轮询就够 `--after`，立刻喊一次。
+
+`/tmp/sc155b.log`（升级引擎 `--after 25 --interval 3`，静默 `application=yichen-gateway` 40 秒，
+两条探针 `startsAt` 都在 600 秒前）：
+
+| t+ | 域外那条（尺子） | 静默里那条 |
+| --- | --- | --- |
+| 4s | 进跟踪表、立刻升级 1 条 | `suppressed`，`/status` 的 items 里没有它 |
+| 20s | 1 条 | 0 条 |
+| 40s | 1 条 | 静默到期，AM 标 `expired` |
+| 46s | 1 条 | 回 `active`，第一轮轮询就升级：「已经 11 分钟没人管」 |
+| 66s | 1 条 | 仍 1 条（不是每轮都喊） |
+
+一句话：**静默不消灭"没人管"的时间，只把它往后挪；到期时一次还清。** 而那十分钟里群里
+其实一声没有——读的人看到「已经 11 分钟没人管」，无从知道它刚被静默过。
+
+### 八项门禁
+
+`scripts/verify-silence-defers-escalation.py`，本机约 100 秒，自起升级引擎（`alert-escalate.py`
+:9103，`--after 25 --interval 3`）与假群接收器（:9115），只读 AM 的 `/api/v2/*`，收尾杀掉自起的
+两个进程、把探针标 resolved、删状态文件。
+
+| 项 | 判据 |
+| --- | --- |
+| Z | 9103 与 9115 都空闲；被占就红并点出占用（不替你杀进程） |
+| A0 | AM 就绪、引擎 `/health` 200、本次两条探针都还没进跟踪表 |
+| A1 | 静默期内不跟踪：那条 `state=suppressed`、`silencedBy` 指认静默，`/status` 的 items 里没有它 |
+| A2 | 静默期内不升级：窗口里属于它的消息 0 条，而同一次注入的域外那条已到 |
+| B1 | 到期立刻补喊一次：静默过期后 15 秒内收到 1 条【升级】 |
+| B2 | 只喊一次：再等 20 秒仍是 1 条 |
+| C1 | 对照（尺子）：域外那条 `--after` 一到就升级，证明门槛本身是通的 |
+| D1 | 这段账是攒着的：文案「已经持续 N 分钟」≥ `startsAt` 之前的时长，不是从"开始跟踪"重新计时 |
+
+C1 刻意排在 A1/A2 之前：**先证明门槛通**——连不被静默的那条都不喊，A2/B1 的 0 条就分不清
+是静默生效还是引擎没工作（153 的教训）。
+
+### 三个坑（本轮真踩到的）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| "跟踪表为空"不是前置条件 | 首跑 A0 直接红：`tracked=11`，items 里是 `order-service:8204`、`gateway:8088` 这些现场真实 active 告警（服务容器停着，AM 一直在 firing） | 改成判「本次 tag 的两条探针还不在跟踪表里」；收集器收到的无关消息一律按 `run` 标签过滤 |
+| 真实告警被我的静默连带按住 | 静默按 `application=yichen-gateway` 匹配，现场那条真实的 gateway down 也被罩住 40 秒，到期同样补喊一条 | 只是实验副作用（不按 tag 计入判定）；静默要尽量窄、跑完自然过期——154 的审计也是这个理由 |
+| D1 的数字要留 `for` 的余量 | 实测 11 分钟而门槛 10 分钟：多出的 1 分钟是规则 `for`（146 把起算点还原成"故障开始"）加静默期本身 | 判据取下界「≥ startsAt 之前」；写成 `== 10` 会因 `for` 误红 |
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路（`/tmp/sc155b.log`） | **8/8**：A1 那条 suppressed 且不在 items、A2 0 条而域外已到、B1 过期后立刻 1 条、D1 文案「11 分钟」、B2 不重发 |
+| 首跑（`/tmp/sc155a.log`） | **6/7**：只有 A0 红（现场 11 条真实告警被当成"跟踪表不干净"），其余全绿 |
+| 反证 `--blind-hold`（`/tmp/sc155blind.log`） | **3/8**：Z、A0、C1 绿；A1/A2/B1/D1/B2 红，红在真观测（那条被跟踪、已收 1 条） |
+
+### 动到的文件
+
+`scripts/verify-silence-defers-escalation.py`（新增，8 项）、
+`docs/design/silence-merely-defers-escalation.md`（新增）、`.github/workflows/build.yml`
+（新增步骤「静默把债攒着」，第 55 位，`timeout-minutes: 8`；failure annotation 日志列表补
+`alert-silence-defer.log`、`yichen-silence-defer-messages.jsonl`、
+`yichen-silence-defer-escalate.log`）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-29（第一百五十四轮）：静默的作用域是标签，不是告警身份
 
 ### 现象：一条只写 application 的静默，把整条服务的告警都罩住了

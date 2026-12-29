@@ -135,6 +135,7 @@ yichen-cloud
 │   ├── verify-alert-silence.py # 静默是人的豁免：真建一次静默 → 静默期群里 0 条 → 到期补 1 条 → 再等 30 秒还是 1 条；另一条配"打错一个后缀"的静默必须没被罩住；最后审台账看有没有超期静默（8 项，约 3 分 20 秒，自起 sink，只读 AM 的 /api/v2/*；`--blind-hold` / `--audit-only` 是反证与巡检开关）
 │   ├── verify-silence-swallows-recovery.py # 静默会吞掉恢复：静默期内自愈 → firing 与 resolved 一条都不来、到期也不补；对照组（同样自愈但不静默）必须各到 1 条（8 项，约 3 分钟，自起 sink，只读 AM 的 /api/v2/*；`--blind-hold` / `--audit-only` 是反证与巡检开关）
 │   ├── verify-silence-scope.py # 静默的作用域是标签：一条只写 application 的宽静默会连带按住同服务的三个 alertname，域外必须照常进群；审计点名宽静默、不点窄的（8 项，约 3 分钟，自起 sink，只读 AM 的 /api/v2/*；`--blind-hold` / `--audit-only`）
+│   ├── verify-silence-defers-escalation.py # 静默只是把债攒着：期内 not tracked/0 条，到期第一轮轮询就够 age、立刻喊一次「已经 N 分钟没人管」，那 N 分钟含静默期；域外不静默的那条当尺子（8 项，约 100 秒，自起 escalate :9103 + 假群 :9115，只读 AM 的 /api/v2/*；`--blind-hold` 反证）
 │   ├── verify-chain-coverage.py # 链路上每一跳都要有人看：6 个 job 逐个对 up 规则，缺口必须带 evidence；再真 kill 一次适配器看它会不会喊（7 项，约 1 分 50 秒，自起 sink+适配器，零第三方依赖；端口被占就红，不杀进程）
 │   ├── verify-alert-deadman.py # 心跳断了谁去喊人：守护进程读评估时刻、超时绕过 AM 直接推群；A0 从非 loopback 地址灌心跳、A2 从 AM 容器里探（9 项，约 4 分钟，pause Prometheus 190s；B3 排除带 probe 标的同名探针，`--inject-presence` / `--blind-probe` 是反证开关）
 │   ├── verify-query-budget.py     # 主动查单的时间预算：渠道慢时一轮守 20 秒（6 项）
@@ -398,6 +399,7 @@ python3 scripts/verify-am-blind.py                         # AM 自己哑了谁�
 python3 scripts/verify-alert-silence.py                     # 静默是人的豁免：静默期 0 条、到期补 1 条、只补一次；matcher 打错就没静默住；台账上超期的静默要点名（8 项，用 9099 + AM 的 /api/v2/*）
 python3 scripts/verify-silence-swallows-recovery.py                # 静默会吞掉恢复：期内自愈则 firing/resolved 都不来、到期也不补；不静默的对照必须两条都到（8 项，用 9099 + AM 的 /api/v2/*）
 python3 scripts/verify-silence-scope.py                       # 静默的作用域是标签：宽静默（只写 application）会盖住三个 alertname，域外照常进群、到期各补一次；审计认宽度（8 项，用 9099 + AM 的 /api/v2/*）
+python3 scripts/verify-silence-defers-escalation.py                    # 静默把债攒着：静默期里升级引擎不跟踪也不喊，到期立刻补喊一次、文案里的分钟数含静默期；域外那条当尺子（8 项，用 9103 + 9115 + AM 的 /api/v2/*）
 python3 scripts/verify-chain-coverage.py --static-only         # 链路存活覆盖静态账：6 个 job 是否有 up 规则、缺口是否带 evidence（不真起进程，几秒）
 python3 scripts/verify-redis-down.py                         # Redis 停机：查询降级 + 下单 503（60 秒起，会停 redis）
 python3 scripts/verify-oversell.py                           # 并发抢购：120 请求抢 20 件不超卖（45 秒）
