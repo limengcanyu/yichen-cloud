@@ -882,6 +882,33 @@ jobs:
           fi
           exit $rc
 
+      # 154：152 量时间维度、153 量边界，这一步量**作用域**——一条静默到底盖住多少东西。
+      # 答案在 matchers 里：只写 application 的静默会把该服务下所有 alertname 一起罩住，
+      # 包括「渠道死了」这种 critical；而台账上只看得到"一条静默、一个 matcher"。
+      #
+      # 所以这一步真建一条宽静默，看它是不是连带按住三条不同 alertname（A1/A2），
+      # 域外那条必须照常进群（B1，这是尺子）；到期三条一起补回来（B2/B3）。
+      # 反证放在宽静默过期之后：那时台账上还活着一条 application 打错后缀的静默，
+      # 三条却必须已回 active——打错一个字符就一条也没罩住（C1）。
+      # 最后审计认宽度：不含 alertname 的宽静默点名，含 alertname 的窄静默不点（D1）。
+      - name: 静默的作用域是标签（宽静默盖住三个 alertname · 域外必须照常进群）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-silence-scope.py > /tmp/logs/alert-silence-scope.log 2>&1; rc=$?
+          cat /tmp/logs/alert-silence-scope.log
+          # 自证串（151 的教训：项数改了门禁也要跟着改）。
+          if ! grep -qE '^8 / 8 通过$' /tmp/logs/alert-silence-scope.log; then
+            echo "::error title=verify-silence-scope::日志里没有 '8 / 8 通过'，这一项没跑完"
+            rc=1
+          fi
+          if ! grep -qE '^CHECKS=8 PASS=8$' /tmp/logs/alert-silence-scope.log; then
+            echo "::error title=verify-silence-scope::日志里没有 CHECKS=8 PASS=8"
+            rc=1
+          fi
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
@@ -924,6 +951,7 @@ jobs:
                    /tmp/yichen-escalator-liveness.log /tmp/yichen-escalator-liveness-fwd.log \
                    /tmp/logs/alert-silence.log /tmp/yichen-silence-sink.log \
                    /tmp/logs/alert-silence-recovery.log /tmp/yichen-silence-recovery-sink.log \
+                   /tmp/logs/alert-silence-scope.log /tmp/yichen-silence-scope-sink.log \
                    /tmp/logs/chain-coverage.log \
                    /tmp/yichen-chain-coverage-sink.jsonl /tmp/yichen-chain-coverage-fwd.log; do
             [ -f "$f" ] || continue
