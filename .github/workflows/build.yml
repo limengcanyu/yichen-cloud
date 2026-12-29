@@ -857,6 +857,31 @@ jobs:
           fi
           exit $rc
 
+      # 153：152 已经量清「静默期不出声、到期补 1 条 firing」，补发成立是因为故障还在。
+      # 这一步问另一面：故障在静默期内自己好了会怎样？实测是群里既没收到它出现、
+      # 也永远收不到恢复，到期也不补——补发只补「还在 firing 的」，而那条已经不在 AM 里了。
+      #
+      # 一条被静默的故障能在群里的历史里留下一个洞，而那段群里看起来"一切正常"。
+      # 所以这一步同时跑一组**不静默**的对照：同样注入、同样自愈，它必须收到 firing
+      # 与 resolved 各一条——没有这条尺子，其余各项的 0 条说明不了任何事。
+      - name: 静默期里故障自己好了，那条恢复会不会来（真等一次到期 · 没静默就该两条都到）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-silence-swallows-recovery.py > /tmp/logs/alert-silence-recovery.log 2>&1; rc=$?
+          cat /tmp/logs/alert-silence-recovery.log
+          # 自证串：脚本正常跑完才会打这两行（152 的教训：项数改了门禁也要跟着改）。
+          if ! grep -qE '^8 / 8 通过$' /tmp/logs/alert-silence-recovery.log; then
+            echo "::error title=verify-silence-swallows-recovery::日志里没有 '8 / 8 通过'，这一项没跑完"
+            rc=1
+          fi
+          if ! grep -qE '^CHECKS=8 PASS=8$' /tmp/logs/alert-silence-recovery.log; then
+            echo "::error title=verify-silence-swallows-recovery::日志里没有 CHECKS=8 PASS=8"
+            rc=1
+          fi
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
@@ -898,6 +923,7 @@ jobs:
                    /tmp/logs/alert-escalator-liveness.log \
                    /tmp/yichen-escalator-liveness.log /tmp/yichen-escalator-liveness-fwd.log \
                    /tmp/logs/alert-silence.log /tmp/yichen-silence-sink.log \
+                   /tmp/logs/alert-silence-recovery.log /tmp/yichen-silence-recovery-sink.log \
                    /tmp/logs/chain-coverage.log \
                    /tmp/yichen-chain-coverage-sink.jsonl /tmp/yichen-chain-coverage-fwd.log; do
             [ -f "$f" ] || continue
