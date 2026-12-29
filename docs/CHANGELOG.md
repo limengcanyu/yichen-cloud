@@ -70,6 +70,12 @@ C1 是整套"0 条"的尺子：没有它，A2/B1 的 0 条分不清是静默生�
 failure annotation 日志列表补 `alert-silence-recovery.log` 与
 `yichen-silence-recovery-sink.log`）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
 
+### CI 实测
+
+run `52420498989`（`52ace28`）：verify **0 分 48 秒**、A **17 分 18 秒**、B **73 分 48 秒**
+（152 是 71 分 00 秒，本轮新增一步 175 秒）。三个 job 全绿，第 53 步与第 54 步
+（chain-coverage，7 项自证串）均 success；B 的 92 分钟上限还剩 18 分钟。
+
 ## 2026-12-28（第一百五十二轮）：静默是人的豁免，也得有期限
 
 ### 现象：最后一个开关，从来没被看过
