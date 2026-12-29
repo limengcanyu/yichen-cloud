@@ -936,6 +936,32 @@ jobs:
           fi
           exit $rc
 
+      # 156：155 证明了静默到期会立刻补喊一次「已经 N 分钟没人管」，但那 N 分钟里有一段
+      # 群里一条消息都没有——「没人管」和「没人被告知」是两件事、两个责任人，文案混成一句
+      # 等于把静默从记录里抹掉。这一步给引擎加静默账（suppressed + silencedBy → SILENCED[fp]），
+      # 升级时在 description 里点一句「其中约 X 在静默里（静默 <id>）」。
+      # 脚本先跑主路（C1 尺子 → A1 记上 → A2 不喊 → B1 到期升级 → B2 文案点名 → C2 不误伤），
+      # 再重启一个 --blind-silence 的引擎做 D1：升级照发、文案不说话。
+      # 反证 --blind-hold（不建静默）本机 5/9；主路 9/9。
+      - name: 升级不能假装那段时间有人在看（静默账 · 文案点名那一段）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-escalation-tells-silence.py \
+            > /tmp/logs/alert-tells-silence.log 2>&1; rc=$?
+          cat /tmp/logs/alert-tells-silence.log
+          # 自证串（151 的教训：项数改了门禁也要跟着改）。
+          if ! grep -qE '^9 / 9 通过$' /tmp/logs/alert-tells-silence.log; then
+            echo "::error title=verify-escalation-tells-silence::日志里没有 '9 / 9 通过'，这一项没跑完"
+            rc=1
+          fi
+          if ! grep -qE '^CHECKS=9 PASS=9$' /tmp/logs/alert-tells-silence.log; then
+            echo "::error title=verify-escalation-tells-silence::日志里没有 CHECKS=9 PASS=9"
+            rc=1
+          fi
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
@@ -982,6 +1008,9 @@ jobs:
                    /tmp/logs/alert-silence-defer.log \
                    /tmp/yichen-silence-defer-messages.jsonl \
                    /tmp/yichen-silence-defer-escalate.log \
+                   /tmp/logs/alert-tells-silence.log \
+                   /tmp/yichen-tells-silence-messages.jsonl \
+                   /tmp/yichen-tells-silence-escalate.log \
                    /tmp/logs/chain-coverage.log \
                    /tmp/yichen-chain-coverage-sink.jsonl /tmp/yichen-chain-coverage-fwd.log; do
             [ -f "$f" ] || continue

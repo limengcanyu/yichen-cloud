@@ -64,8 +64,12 @@ PROBE_SEVERITY = {"none"}
 ARGS = None
 LOCK = threading.Lock()
 TRACKED = {}
+# 静默账：这条在静默里被按住了多久。升级时要把这段时间单独说出来——
+# 155 量过，静默到期第一轮轮询就够门槛，文案写「已经 11 分钟没人管」，
+# 可那 11 分钟里群里一条消息都没有。"没人管"和"没人被告知"是两件事，两个责任人。
+SILENCED = {}
 STATS = {"sent": 0, "sent2": 0, "polls": 0, "lastPollOk": 0, "lastPollAt": 0.0,
-         "oldest": 0.0, "forUnknown": 0}
+         "oldest": 0.0, "forUnknown": 0, "silencedSeen": 0}
 STOP = threading.Event()
 
 # 判据在减两台机器的钟：SKEW 给判据用（--inject-skew 会盖它），SKEW_REAL 是实测值
@@ -346,16 +350,30 @@ def next_level(age):
 
 
 def fetch_firing():
-    """从 AM 拿 active 的告警，返回 [(fp, labels, annotations, age, startsAt)]。"""
+    """从 AM 拿告警，返回 (要升级的, 正在静默里的)。
+
+    要升级的：`state == "active"`、非探针、startsAt 解析得出来、年龄不为负。
+    正在静默里的：`state == "suppressed"` 且 `silencedBy` 非空——它不升级，
+    但"这条在静默里"本身要记账：静默到期时文案得说清楚哪段时间是静的（155 的债）。
+    `--blind-silence` 是反证开关：不记这笔账，回到"文案看不出静默过"的样子。
+    """
     data = http_json("{}/api/v2/alerts".format(ARGS.am))
     now = time.time()
     out = []
+    silenced = []
     for alert in data or []:
-        state = (alert.get("status") or {}).get("state")
-        if state != "active":
-            continue
         labels = alert.get("labels") or {}
         if is_probe(labels):
+            continue
+        status = alert.get("status") or {}
+        state = status.get("state")
+        ids = status.get("silencedBy") or []
+        if state == "suppressed" and ids:
+            if not ARGS.blind_silence:
+                silenced.append((fingerprint(labels), labels,
+                                 alert.get("annotations") or {}, list(ids)))
+            continue
+        if state != "active":
             continue
         started = parse_time(alert.get("startsAt"))
         if started is None:
@@ -368,10 +386,30 @@ def fetch_firing():
             continue
         out.append((fingerprint(labels), labels, alert.get("annotations") or {},
                     age, alert.get("startsAt"), why))
-    return out
+    return out, silenced
 
 
-def escalation_payload(labels, annotations, age, starts_at, level=1):
+def silence_note(silence):
+    """静默账 → 一句话：这段"没人管"里有多少其实是"没人被告知"。
+
+    短于 30 秒不写：一句「其中约 3 秒它在静默里」只会让人更糊涂。
+    """
+    if not silence:
+        return ""
+    seconds = silence.get("seconds", 0.0)
+    if seconds < 30:
+        return ""
+    if seconds >= 60:
+        span = "{:.0f} 分钟".format(seconds / 60.0)
+    else:
+        span = "{:.0f} 秒".format(seconds)
+    ids = list(silence.get("silenceIds") or [])
+    tag = "、".join("静默 " + item[:8] for item in ids) or "静默"
+    return ("　其中约 {}它在静默里（{}）：那段时间群里没有消息，不是没人管，"
+            "是没人被告知。".format(span, tag))
+
+
+def escalation_payload(labels, annotations, age, starts_at, level=1, silence=None):
     """升级文案不是"再发一遍同一页"，而是另一句话：它已经多久没人管了。
 
     alertname 保持原值——人一眼要能对上这是哪条；区分靠 summary 前缀。
@@ -388,8 +426,8 @@ def escalation_payload(labels, annotations, age, starts_at, level=1):
     note = {
         "summary": "{}{}".format(head, annotations.get("summary")
                                  or labels.get("alertname", "告警")),
-        "description": "{}　这条已经持续 {} 分钟没有恢复，也没有人处理。{}".format(
-            annotations.get("description") or "", minutes, tail),
+        "description": "{}　这条已经持续 {} 分钟没有恢复，也没有人处理。{}{}".format(
+            annotations.get("description") or "", minutes, tail, silence_note(silence)),
     }
     return {
         "version": "4",
@@ -408,7 +446,7 @@ def escalation_payload(labels, annotations, age, starts_at, level=1):
 def poll_once():
     """跑一轮：读 AM、升级该升级的、清掉已经恢复的账。"""
     try:
-        firing = fetch_firing()
+        firing, silenced = fetch_firing()
     except Exception as exc:  # noqa: BLE001
         with LOCK:
             STATS["polls"] += 1
@@ -443,7 +481,8 @@ def poll_once():
         want = next_level(age)
         if want <= level_now:
             continue
-        payload = escalation_payload(labels, annotations, age, starts_at, want)
+        payload = escalation_payload(labels, annotations, age, starts_at, want,
+                                     SILENCED.get(fp))
         if ARGS.dry_run:
             log("[dry-run] 该{} {}（{:.0f} 秒；{}）：{} {}".format(
                 "升级" if want <= 1 else "二次升级",
@@ -497,6 +536,36 @@ def poll_once():
                 if gone["level"] > 0:
                     log("清账（已恢复，升到第 {} 级）：{}".format(gone["level"],
                                                             gone["alertname"]))
+        # 静默账：这条在静默里被按住了多久。它自己不升级，但升级文案必须把这段时间
+        # 单独说出来——否则「已经 11 分钟没人管」会把静默的 10 分钟也算进"没人管"里。
+        if not ARGS.blind_silence:
+            silenced_fp = set()
+            for fp, labels, _ann, ids in silenced:
+                silenced_fp.add(fp)
+                entry = SILENCED.get(fp)
+                if entry is None:
+                    SILENCED[fp] = {"first": now, "last": now, "seconds": 0.0,
+                                    "absent": 0,
+                                    "alertname": labels.get("alertname", "?"),
+                                    "instance": labels.get("instance", ""),
+                                    "silenceIds": list(ids)}
+                    STATS["silencedSeen"] += 1
+                    log("记下静默账 {}（{}）：它不升级，但这段账要算进文案".format(
+                        labels.get("alertname", "?"),
+                        "、".join("静默 " + item[:8] for item in ids)))
+                else:
+                    entry["last"] = now
+                    entry["seconds"] = now - entry["first"]
+                    entry["absent"] = 0
+                    merged = list(dict.fromkeys(list(entry.get("silenceIds") or [])
+                                                + list(ids)))
+                    entry["silenceIds"] = merged
+            for fp in list(SILENCED):
+                if fp in silenced_fp:
+                    continue
+                SILENCED[fp]["absent"] += 1
+                if SILENCED[fp]["absent"] >= ARGS.idle_clear:
+                    SILENCED.pop(fp)
         STATS["polls"] += 1
         STATS["lastPollOk"] = 1
         STATS["lastPollAt"] = now
@@ -510,6 +579,11 @@ def snapshot():
         rows = {fp: dict(v) for fp, v in TRACKED.items()}
         stats = dict(STATS)
     return rows, stats
+
+
+def snapshot_silenced():
+    with LOCK:
+        return {fp: dict(v) for fp, v in SILENCED.items()}
 
 
 def render_metrics():
@@ -537,6 +611,17 @@ def render_metrics():
         "（0 = 没配 --state-file 或还没落过盘）",
         "# TYPE yichen_alert_escalation_state_entries gauge",
         "yichen_alert_escalation_state_entries {}".format(STATE_SAVED),
+        "# HELP yichen_alert_escalation_silenced_tracked 正在静默里、已经记上账的告警条数"
+        "（它们不升级，但到期升级时文案要说清哪段是静的）",
+        "# TYPE yichen_alert_escalation_silenced_tracked gauge",
+        "yichen_alert_escalation_silenced_tracked {}".format(len(SILENCED)),
+        "# HELP yichen_alert_escalation_silenced_seconds_max 静默账里最长的一段（秒）",
+        "# TYPE yichen_alert_escalation_silenced_seconds_max gauge",
+        "yichen_alert_escalation_silenced_seconds_max {:.3f}".format(
+            max([v.get("seconds", 0.0) for v in SILENCED.values()] or [0.0])),
+        "# HELP yichen_alert_escalation_silenced_seen_total 一共给多少条不同告警记过静默账",
+        "# TYPE yichen_alert_escalation_silenced_seen_total counter",
+        "yichen_alert_escalation_silenced_seen_total {}".format(stats["silencedSeen"]),
         "# HELP yichen_alert_escalation_oldest_seconds 最老的那条 active 已经多久（没有则 0）",
         "# TYPE yichen_alert_escalation_oldest_seconds gauge",
         "yichen_alert_escalation_oldest_seconds {:.3f}".format(stats["oldest"]),
@@ -574,9 +659,21 @@ def render_status():
         "absentPolls": v["absent"],
     } for v in rows.values()]
     items.sort(key=lambda x: -x["ageSeconds"])
+    silenced_items = [{
+        "alertname": v["alertname"],
+        "instance": v["instance"],
+        "seconds": round(v.get("seconds", 0.0), 1),
+        "silencedBy": list(v.get("silenceIds") or []),
+        "absentPolls": v.get("absent", 0),
+    } for v in snapshot_silenced().values()]
+    silenced_items.sort(key=lambda x: -x["seconds"])
     return json.dumps({
         "ok": True,
         "pid": os.getpid(),
+        "silencedTracked": len(silenced_items),
+        "silencedSeen": stats["silencedSeen"],
+        "blindSilence": bool(ARGS.blind_silence),
+        "silencedItems": silenced_items,
         "am": ARGS.am,
         "to": ARGS.to,
         "afterSeconds": ARGS.after,
@@ -704,6 +801,8 @@ def main():
                         help="状态文件超过多少秒算太老、整份不读（默认 86400）")
     parser.add_argument("--blind-state", action="store_true",
                         help="反证：不读不写状态文件，回到「重启就把喊过的再喊一遍」")
+    parser.add_argument("--blind-silence", action="store_true",
+                        help="反证：不记静默账，升级文案回到「看不出这条被静默过」的样子")
     parser.add_argument("--blind-calibrate", action="store_true",
                         help="反证：不校准，看它会不会照旧自信地判")
     parser.add_argument("--inject-skew", type=float, default=None,
