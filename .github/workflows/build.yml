@@ -962,6 +962,32 @@ jobs:
           fi
           exit $rc
 
+      # 157：156 的静默账只在内存里，重启就丢——而引擎重启是常态，静默动辄几小时。
+      # 最坏的窗口是「引擎在静默期内死掉、静默期满后才起来」：它起来时那条已经 active，
+      # 再也看不到 suppressed，那句「已经 N 分钟没人管」里就一个字都不提静默——
+      # 最先被 156 修好的人，恰好在重启后又收到一句误导的话。
+      # 这一步把静默账写进 --state-file，脚本就是这个窗口：静默 45 秒，引擎在期中被停掉，
+      # 等 AM 把静默标 expired 才起来；A2 的 seconds 只能来自文件（它没看见过 suppressed），
+      # B2 要这句话还在。反证 --blind-state（所有实例都不落盘）本机 6/9；主路 9/9。
+      - name: 静默账要跨得过重启（引擎在静默里死过一次，到期那句话还得说清）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-silence-account-survives-restart.py \
+            > /tmp/logs/alert-restart-account.log 2>&1; rc=$?
+          cat /tmp/logs/alert-restart-account.log
+          # 自证串（151 的教训：项数改了门禁也要跟着改）。
+          if ! grep -qE '^9 / 9 通过$' /tmp/logs/alert-restart-account.log; then
+            echo "::error title=verify-silence-account-survives-restart::日志里没有 '9 / 9 通过'"
+            rc=1
+          fi
+          if ! grep -qE '^CHECKS=9 PASS=9$' /tmp/logs/alert-restart-account.log; then
+            echo "::error title=verify-silence-account-survives-restart::日志里没有 CHECKS=9 PASS=9"
+            rc=1
+          fi
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
@@ -1011,6 +1037,9 @@ jobs:
                    /tmp/logs/alert-tells-silence.log \
                    /tmp/yichen-tells-silence-messages.jsonl \
                    /tmp/yichen-tells-silence-escalate.log \
+                   /tmp/logs/alert-restart-account.log \
+                   /tmp/yichen-restart-account-messages.jsonl \
+                   /tmp/yichen-restart-account-escalate.log \
                    /tmp/logs/chain-coverage.log \
                    /tmp/yichen-chain-coverage-sink.jsonl /tmp/yichen-chain-coverage-fwd.log; do
             [ -f "$f" ] || continue

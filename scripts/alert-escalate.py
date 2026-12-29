@@ -68,6 +68,7 @@ TRACKED = {}
 # 155 量过，静默到期第一轮轮询就够门槛，文案写「已经 11 分钟没人管」，
 # 可那 11 分钟里群里一条消息都没有。"没人管"和"没人被告知"是两件事，两个责任人。
 SILENCED = {}
+SILENCED_RESTORED = 0
 STATS = {"sent": 0, "sent2": 0, "polls": 0, "lastPollOk": 0, "lastPollAt": 0.0,
          "oldest": 0.0, "forUnknown": 0, "silencedSeen": 0}
 STOP = threading.Event()
@@ -150,7 +151,7 @@ def track_key(fp, starts_at):
 # ---------------------------------------------------------------- 升级记账落盘
 def load_state():
     """启动时读回记账。读不出来就当没有：这是"少喊"用的，不是判据。"""
-    global STATE_LOADED, STATE_ERR, STATE_AT
+    global STATE_LOADED, STATE_ERR, STATE_AT, SILENCED_RESTORED
     if not ARGS.state_file or ARGS.blind_state:
         return
     try:
@@ -182,8 +183,28 @@ def load_state():
                         "why": "从状态文件恢复（第 {} 级）".format(level)}
         restored += 1
     STATE_LOADED = restored
+    SILENCED_RESTORED = 0
+    # 静默账也在这份文件里：引擎重启后，静默到期那句文案才不至于把"没人被告知"抹掉。
+    restored_sil = 0
+    if not ARGS.blind_silence:
+        for fp, item in ((data or {}).get("silenced") or {}).items():
+            first = float(item.get("first") or 0)
+            if first <= 0:
+                continue
+            seconds = max(float(item.get("seconds") or 0.0), time.time() - first)
+            with LOCK:
+                SILENCED[fp] = {"first": first, "last": float(item.get("last") or first),
+                                "seconds": seconds, "absent": 0,
+                                "alertname": item.get("alertname", "?"),
+                                "instance": item.get("instance", ""),
+                                "silenceIds": list(item.get("silenceIds") or [])}
+            restored_sil += 1
+        with LOCK:
+            STATS["silencedSeen"] += restored_sil
+        SILENCED_RESTORED = restored_sil
     STATE_AT = time.time()
-    log("从状态文件恢复了 {} 条升级记账（{}）".format(restored, ARGS.state_file))
+    log("从状态文件恢复了 {} 条升级记账、{} 条静默账（{}）".format(
+        restored, restored_sil, ARGS.state_file))
 
 
 def save_state():
@@ -200,7 +221,16 @@ def save_state():
                         "escalatedAge": item.get("escalatedAge", 0.0),
                         "level2At": item.get("level2", 0.0),
                         "alertname": item["alertname"], "instance": item["instance"]}
-    payload = {"version": 1, "savedAt": time.time(), "entries": entries}
+    silenced = {}
+    if not ARGS.blind_silence:
+        for fp, item in snapshot_silenced().items():
+            silenced[fp] = {"first": item["first"], "last": item.get("last", item["first"]),
+                            "seconds": item.get("seconds", 0.0),
+                            "silenceIds": list(item.get("silenceIds") or []),
+                            "alertname": item.get("alertname", "?"),
+                            "instance": item.get("instance", "")}
+    payload = {"version": 2, "savedAt": time.time(), "entries": entries,
+               "silenced": silenced}
     tmp = "{}.tmp".format(ARGS.state_file)
     try:
         with open(tmp, "w", encoding="utf-8") as handle:
@@ -672,6 +702,7 @@ def render_status():
         "pid": os.getpid(),
         "silencedTracked": len(silenced_items),
         "silencedSeen": stats["silencedSeen"],
+        "silencedRestored": SILENCED_RESTORED,
         "blindSilence": bool(ARGS.blind_silence),
         "silencedItems": silenced_items,
         "am": ARGS.am,
