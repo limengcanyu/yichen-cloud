@@ -58,6 +58,12 @@
 `timeout-minutes: 8`；failure annotation 日志列表补 `alert-silence-scope.log` 与
 `yichen-silence-scope-sink.log`）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
 
+### CI 实测
+
+run `52443653052`（`be1977a`）：verify **1 分 12 秒**、A **18 分 06 秒**、B **73 分 00 秒**
+（153 是 73 分 48 秒；本轮新增一步 100 秒，替换掉的那段等待没有变）。三个 job 全绿，
+第 54 步与第 55 步（chain-coverage，7 项自证串）均 success；B 的 92 分钟上限还剩 19 分钟。
+
 ## 2026-12-29（第一百五十三轮）：静默会吞掉恢复，过期补发只补「还在 firing 的」
 
 ### 现象：静默期里故障自己好了，群里什么都没收到
