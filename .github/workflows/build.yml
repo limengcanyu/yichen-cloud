@@ -1012,6 +1012,31 @@ jobs:
           fi
           exit $rc
 
+      # 161：前面每一轮的判据都是「群里收到几条」，而这些数字全部来自 alert-sink.py 写下的
+      # jsonl。本轮本机撞上：探索脚本放 /tmp，用 __file__ 往上推两级把仓库根算成了 /，
+      # sink 路径变成 /scripts/alert-sink.py，进程一秒就退、一个字没写；而脚本读「jsonl 几行」
+      # 得到 0，于是「静默期没声 / 到期没补 / 新告警没带出来」三组结论漂亮地成立——全是假绿。
+      # 验证脚本自己也会静默失效：不报错、不超时，只是把「什么都没发生」读成「什么都没发生」。
+      # 这一步立尺子：推一条带记号的探针，等 jsonl 里真出现它，才允许后面的判据数条；
+      # 哑 sink（端口通、回 200、不写盘、自报 records=999）与冒名端口必须被识破。
+      # E1 只列出、不判红（现有 20 个起了 sink 的脚本里 19 个还没接线），--strict 留给下一轮。
+      - name: 接收端到底记没记账（推一条必须真落一行 · 哑 sink 与自报的数都要识破）
+        timeout-minutes: 3
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-sink-selfcheck.py > /tmp/logs/sink-selfcheck.log 2>&1; rc=$?
+          cat /tmp/logs/sink-selfcheck.log
+          if ! grep -qF '结果：8/8 通过' /tmp/logs/sink-selfcheck.log; then
+            echo "::error title=verify-sink-selfcheck::日志里没有 '结果：8/8 通过'"
+            rc=1
+          fi
+          if ! grep -qE '^CHECKS=8 PASS=8$' /tmp/logs/sink-selfcheck.log; then
+            echo "::error title=verify-sink-selfcheck::日志里没有 CHECKS=8 PASS=8"
+            rc=1
+          fi
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
@@ -1066,6 +1091,7 @@ jobs:
                    /tmp/logs/alert-restart-account.log \
                    /tmp/yichen-restart-account-messages.jsonl \
                    /tmp/yichen-restart-account-escalate.log \
+                   /tmp/logs/sink-selfcheck.log \
                    /tmp/logs/chain-coverage.log \
                    /tmp/yichen-chain-coverage-sink.jsonl /tmp/yichen-chain-coverage-fwd.log; do
             [ -f "$f" ] || continue
