@@ -1,5 +1,79 @@
 # 变更记录
 
+## 2026-12-30（第一百六十一轮）：群里的条数，是不是真的
+
+### 现象：验证脚本自己静默失效，三组结论全是假绿
+
+152~160 的判据是同一个形状：**群里收到几条**。这些数字全部来自 `alert-sink.py` 写下的 jsonl。
+这一轮问它的底座：如果接收端根本没在记账，那些 0 是从哪来的？
+
+本轮本机就撞上了。探索脚本放在 `/tmp`，用 `__file__` 往上推两级算仓库根：
+
+```
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # /tmp/exp161.py → "/"
+```
+
+于是 sink 路径变成 `/scripts/alert-sink.py`，进程一秒就退：
+
+```
+python3: can't open file '/scripts/alert-sink.py': [Errno 2] No such file or directory
+```
+
+端口没起、jsonl 一个字没写。而脚本读「jsonl 有几行」得到 0，于是三组结论漂亮地成立：
+
+| 时点 | 脚本看到 | 当时的「结论」 | 真相 |
+| --- | --- | --- | --- |
+| 静默期 | hits=0 | 静默期群里没声 ✓ | 对，但没被验证过 |
+| 静默到期 | hits=0 | 到期也没补喊 ✓ | 假：sink 根本没在记 |
+| 塞同组新告警 | hits=0 | 新告警也没带出来 ✓ | 假 |
+
+不报错、不超时、不异常——它只是把「什么都没发生」读成「什么都没发生」。这是「静默失效」
+这一族最深的一层：**尺子自己哑了，量出来的一切都是 0**。
+
+### 改法：先证明它在记账，再谈几条
+
+`scripts/verify-sink-selfcheck.py`（8 项）。核心是一个正面控制：推一条带本轮记号的探针，
+**等 jsonl 里真出现这一行**，才允许后面的判据开始数条。
+
+### 八项门禁
+
+| 项 | 判据 |
+| --- | --- |
+| A1 | `GET /` 自报的 pid 就是我起的进程，records=0 |
+| A2 | 推一条带记号的探针 → jsonl 真多一行（正面控制） |
+| A3 | 再推一条 → 账本继续涨（不是「同一页只记一次」） |
+| B1 | 哑 sink（端口通、回 200、不写盘）→ 控制必须失败 |
+| B2 | 哑 sink 自报 records=999、实际 0 行 → 不许信自报的数 |
+| C1 | 端口上的 pid 与自报 pid 对不上（冒名）→ 控制必须失败 |
+| D1 | `--out` 指到不存在的目录 → 进程起不来，控制必须失败 |
+| E1 | 静态审计：起了 sink 却没有正面控制的脚本，列出来（`--strict` 才判红） |
+
+### 实测
+
+| 跑法 | 结果 |
+| --- | --- |
+| 主路 | **8/8**（`/tmp/ss-main.log`），约 3 秒 |
+| 反证 `--blind-control`（控制退化成「端口回 200 就算记账」） | **6/8**，红在 B1/B2（`/tmp/ss-blind.log`） |
+| 反证 `--strict` | **7/8**，红在 E1（`/tmp/ss-strict.log`）：20 个起了 sink 的脚本里 19 个还没有正面控制 |
+
+**本轮不接 `--strict`**：19 个待接线一次全改会把这一轮 CI 变成一片红。先立尺子，
+下一轮再一个一个接上。
+
+### 三个坑
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 脚本放 /tmp 后 `__file__` 推根 | 根算成 `/`，sink 路径 `/scripts/alert-sink.py`，进程秒退 | 探索脚本把 ROOT 写死成仓库绝对路径，或放回 `scripts/` 下跑 |
+| 端口通就当起来了 | `port_busy()` 真但进程已退（上个实例残留） | 端口通 + `port_pid() == proc.pid` 双判 |
+| `global` 漏写 | `run()` 里给 `DUMB` 赋值后，`DUMB.shutdown()` 报 UnboundLocalError | `run()` 开头 `global DUMB` |
+
+### 动到的文件
+
+`scripts/verify-sink-selfcheck.py`（新增，8 项，`--strict` / `--blind-control` / `--port`）、
+`docs/design/sink-must-prove-it-records.md`（新增）、`.github/workflows/build.yml`
+（新增步骤「接收端到底记没记账」，`timeout-minutes: 3`，双自证串；failure annotation 日志 +1）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-30（第一百六十轮）：别人的恢复页混进了我的日志
 
 ### 现象：CI 红在一条跟我无关的告警上

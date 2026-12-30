@@ -6694,6 +6694,46 @@ E 恢复页不对 — 时间=2026-12-30 13:19:02（北京时间） 持续在不�
 
 不碰任何容器、不连 webhook：脚本自己起 `alert-forward.py --dry-run` 监听 9100，跑完自己关。
 
+## 群里的条数是不是真的（先证明接收端记账，再数几条）
+
+152~160 的判据全是「群里收到几条」，而这些数字来自 `alert-sink.py` 写下的 jsonl。
+本轮本机撞上：探索脚本在 `/tmp`，`__file__` 往上推两级把仓库根算成 `/`，sink 路径变成
+`/scripts/alert-sink.py`，进程秒退、一个字没写；脚本读「jsonl 几行」得 0，于是
+「静默期没声 / 到期没补 / 新告警没带出来」三组结论全是假绿。
+
+所以判「几条」之前先做正面控制：推一条带本轮记号的探针，**等 jsonl 里真出现它**。
+
+### 八项门禁
+
+| 项 | 判据 |
+| --- | --- |
+| A1 | `GET /` 自报 pid == 我起的进程，records=0 |
+| A2 | 正面控制：推一条 → jsonl 真多一行 |
+| A3 | 再推一条 → 账本继续涨 |
+| B1 | 哑 sink（端口通、回 200、不写盘）→ 控制必须失败 |
+| B2 | 哑 sink 自报 records=999、实际 0 行 → 不许信自报 |
+| C1 | 端口上的 pid 与自报 pid 对不上 → 控制必须失败 |
+| D1 | `--out` 指到不存在的目录 → 起不来，控制必须失败 |
+| E1 | 静态审计：起 sink 但没正面控制的脚本（`--strict` 才判红） |
+
+### 实测
+
+| 跑法 | 结果 |
+| --- | --- |
+| 主路 `python3 scripts/verify-sink-selfcheck.py` | 8/8（`/tmp/ss-main.log`） |
+| 反证 `--blind-control` | 6/8，红在 B1/B2（`/tmp/ss-blind.log`） |
+| 反证 `--strict` | 7/8，红在 E1（`/tmp/ss-strict.log`），列出 19 个待接线脚本 |
+
+### 三个坑
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 脚本放 /tmp 后 `__file__` 推根 | 根算成 `/`，sink 路径 `/scripts/alert-sink.py`，进程秒退 | ROOT 写死成仓库绝对路径，或放回 `scripts/` 下跑 |
+| 端口通就当起来了 | 端口通但进程已退（上个实例残留） | 端口通 + `port_pid() == proc.pid` 双判 |
+| `global` 漏写 | `DUMB.shutdown()` 报 UnboundLocalError | `run()` 开头 `global DUMB` |
+
+不碰容器、不连 AM、不连真群：只在本机起两个 HTTP 端点（真 sink 与哑 sink），端口默认 9098。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。
