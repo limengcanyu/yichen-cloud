@@ -6734,6 +6734,73 @@ E 恢复页不对 — 时间=2026-12-30 13:19:02（北京时间） 持续在不�
 
 不碰容器、不连 AM、不连真群：只在本机起两个 HTTP 端点（真 sink 与哑 sink），端口默认 9098。
 
+## 尺子得每个脚本自己带（`sink_guard` 接线与静默自清）
+
+161 把「先证明接收端在记账」立成了一项门禁，但那套动作只写在
+`verify-sink-selfcheck.py` 自己身上；真正靠条数下结论的 152~157 静默脚本仍在裸数。
+
+本轮把它抽成模块，接到四个静默主线脚本上，并在接线之后**串行跑**时才暴露的第二个问题：
+脚本自己建的静默没人删。
+
+### 一、`sink_guard.ensure()` 接在起完 sink 之后
+
+用法就一行（放在各脚本 `start_sink()` 的 `return proc` 之前）：
+
+```python
+sink_guard.ensure(ARGS.sink_port, ARGS.out, log_hint=ARGS.sink_log)
+```
+
+它推一条 `alertname=YichenSinkGuard`、`instance=sink-guard:<pid>-<n>` 的哨兵，
+**等 jsonl 里真出现这个记号**才放行；等不到就 `raise SystemExit`（整脚本判红，
+而不是带着假数往下跑）。哨兵的 `alertname` 是独立的，各脚本按自己的 tag 过滤计数，
+所以「群里几条」不受影响——实测 jsonl 里多出 1 行哨兵，8/8、10/10 照旧。
+
+`GET /` 自报的 pid / out 只用来对账，**不作为已记账的证据**（161 的 B2 就是照这个造的）。
+
+### 二、自己建的静默，收尾自己删
+
+这几个脚本建静默时 `endsAt` 给的是 900 秒，收尾只把探针标成已结束。于是：
+
+```
+[FAIL] A0 前置不干净 — 探针=None active 静默=1 pending 静默=0
+```
+
+红的是**后一个**脚本，脏的是前一个：那条静默会在 AM 里 active 一刻钟，这 15 分钟里
+任何人读基线都会看到「凭空多出一条静默」，而它会按住别人的告警。到期自然过期不算收尾，
+因为它盖住的那 15 分钟已经发生了。
+
+改法与 159 的 `not-yet` 一致：建的时候把 `silenceID` 记进 `SILENCES`，收尾
+`DELETE /api/v2/silence/{id}` 并打印 HTTP 码。
+
+### 反证与实测
+
+| 跑法 | 结果 |
+| --- | --- |
+| 四个脚本接入后各自单跑 | 8/8、8/8、10/10、8/8 |
+| `sink_guard` 正反（哑端点 vs 真 sink） | 2/2：哑端点 `SystemExit`「尺子自证失败」，真 sink 通过且 jsonl +1 行 |
+| 反证：静默不删，scope → not-yet 串行 | not-yet 9/10，红在 A0「active 静默=1」 |
+| 修好之后同样串行 | scope 8/8 且收尾删静默 → not-yet 10/10，`[FAIL]` 计数 0 |
+
+反证是真实撞上的：同一对脚本、同一顺序，只差「收尾删不删静默」。
+
+### 顺带收紧的两处
+
+- `verify-sink-selfcheck.py` 的 E1：只算命令行里真出现 `alert-sink.py` 且用 `Popen`
+  拉起的脚本；正面控制认 `sink_guard.ensure(` 或 `count_tag(`。现在 `--strict` 报
+  「19 个真起 sink 的脚本里 14 个没接线」。
+- `verify-silence-swallows-recovery.py` 的 `--control-wait` 默认 40 → 60 秒：C1 对照组
+  要等 AM 把 resolved 推出来，40 秒压在 `group_wait 10s` + `group_interval 30s` 边上，
+  本机偶发 C1 只收到 firing 一条。
+
+### 两个坑
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 串行跑互相污染 | 前一脚本的静默还没过期，后一脚本 A0 判「基线不干净」 | 收尾 DELETE 自己建的静默，别指望自然过期 |
+| 哑端点收了却不断言 | 端口通、回 200、不写盘 → 若尺子只看 HTTP 码就放行 | 只认「jsonl 里出现本轮记号」 |
+
+只动本机 AM 的 `/api/v2/*`（建/删静默、注入与收尾探针）与本机起的 sink，不改配置、不碰容器。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。

@@ -1,5 +1,78 @@
 # 变更记录
 
+## 2026-12-31（第一百六十二轮）：尺子得每个脚本自己带，自己建的静默自己收
+
+### 现象：尺子立起来了，但只有一处在用
+
+161 证明了「接收端没在记账时，读出来的 0 什么都不是」，做法是推一条哨兵、等它真落盘。
+可这套动作当时只写在 `verify-sink-selfcheck.py` 自己身上——152~157 那些**最依赖条数**
+的静默脚本，仍然是起个 sink 就开始数。E1 的静态审计把这件事直接列了出来。
+
+### 改法一：把自证抽成一个模块，接在「起完 sink」之后
+
+- 新增 `scripts/sink_guard.py`：`ensure(port, out=None, timeout=5.0, log_hint="")`。
+  它问一次 `GET /` 对账（pid / out），推一条 `alertname=YichenSinkGuard`、
+  `instance=sink-guard:<pid>-<n>` 的哨兵，**等 jsonl 里真出现这个记号**；等不到就
+  `raise SystemExit`，把端口、行数、sink 日志位置一起打出来。失败文案以「尺子自证失败：」开头。
+  可独立跑：`python3 scripts/sink_guard.py --port 9099`。
+- 四个静默主线脚本在 `start_sink()` 的 `return proc` 之前各加一行
+  `sink_guard.ensure(ARGS.sink_port, ARGS.out, log_hint=ARGS.sink_log)`：
+  `verify-alert-silence.py`、`verify-silence-not-yet.py`、`verify-silence-scope.py`、
+  `verify-silence-swallows-recovery.py`。
+- 哨兵用独立的 `alertname`，各脚本的 `sink_hits(tag)` 仍按自己的记号过滤，所以
+  「群里几条」的计数不受影响（实测：jsonl 里确实多出 1 行哨兵，各项计数照旧）。
+- E1 判据收紧：只算**命令行里真出现 `alert-sink.py` 且用 `Popen` 拉起来**的脚本，
+  正面控制认 `sink_guard.ensure(` 或 `count_tag(`。
+
+### 改法二：自己建的静默，收尾得自己删
+
+接线后串行跑就暴露了：`verify-silence-scope.py` 跑完，紧跟着跑的
+`verify-silence-not-yet.py` 在 A0 就红了——
+
+```
+[FAIL] A0 前置不干净 — 探针=None active 静默=1 pending 静默=0
+```
+
+原因不是它脏，是前一个脚本脏：这几个脚本建静默时 `endsAt` 给的是 **900 秒**，
+收尾只把探针标成已结束，**静默留着自然过期**——于是它在 AM 里 active 一刻钟，
+这 15 分钟里任何脚本（或手工验证）读基线都会看到「凭空多出一条静默」，而这条静默
+会把别人的告警按住。给三个脚本补了 `drop_silences()`：建的时候把 `silenceID` 记进
+`SILENCES`，收尾 `DELETE /api/v2/silence/{id}`，和 159 之前的 `not-yet` 一致。
+
+顺带把 `verify-silence-swallows-recovery.py` 的 `--control-wait` 从 40 秒提到 60 秒：
+C1 的对照组要等 AM 把 resolved 推出来，40 秒压在 `group_wait 10s` + `group_interval 30s`
+的边上，本机偶发红过一次（`/tmp/h-sw.log` 7/8，红在 C1 resolved 0 条）。
+
+### 实测
+
+| 跑法 | 结果 |
+| --- | --- |
+| `verify-silence-swallows-recovery.py`（接入后） | **8/8**（`/tmp/h-sw2.log`） |
+| `verify-silence-scope.py`（接入后） | **8/8**（`/tmp/h-scope.log`），收尾「删静默 4ed94543（HTTP 200）」 |
+| `verify-silence-not-yet.py`（接入后，单跑） | **10/10**（`/tmp/h-ny.log`） |
+| `verify-alert-silence.py`（接入后） | **8/8**（`/tmp/h-as.log`），收尾删掉 2 条静默 |
+| `sink_guard` 正反自证 | **2/2**（`/tmp/g-guard.log`）：哑端点（回 200 不写盘）→ `SystemExit`「9107 上问不到 sink」；真 sink → 通过，jsonl 多 1 行 |
+| 反证：静默不删，串行跑 | `verify-silence-not-yet.py` **9/10**，红在 A0「active 静默=1」（`/tmp/g-all.log`、`/tmp/g-verify-silence-not-yet.py.log`） |
+| 修好之后同样串行跑（scope → not-yet） | scope 8/8 且收尾删静默 → not-yet **10/10**，`[FAIL]` 计数 0（`/tmp/h-all.log`） |
+
+反证是真实发生的，不是造出来的：同一对脚本、同一顺序，只差「收尾删不删静默」，
+前一次 9/10、后一次 10/10。
+
+### 还没接的
+
+E1 `--strict` 现在报 **19 个真起 sink 的脚本里 14 个还没接线**（`/tmp/ss-strict3.log`）：
+`verify-alert-blind.py`、`verify-alert-delivery-retry.py`、`verify-alert-delivery.py`、
+`verify-alert-for-window.py`、`verify-alert-grouping(-resolved).py` 等。一次全改会把
+这一轮 CI 变成一片红，按惯例分批接，接完之后再打开 `--strict` 当门禁。
+
+### 动到的文件
+
+`scripts/sink_guard.py`（新增）、`scripts/verify-alert-silence.py`、
+`scripts/verify-silence-not-yet.py`、`scripts/verify-silence-scope.py`、
+`scripts/verify-silence-swallows-recovery.py`（各接一行自证 + 补 `drop_silences()`、
+`--control-wait` 60）、`scripts/verify-sink-selfcheck.py`（E1 判据收紧）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-30（第一百六十一轮）：群里的条数，是不是真的
 
 ### 现象：验证脚本自己静默失效，三组结论全是假绿
