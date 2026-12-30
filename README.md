@@ -112,7 +112,7 @@ yichen-cloud
 │   ├── verify-alert-grouping-resolved.py # 两个服务一起宕：两组各一页、只起一个时解除页不装还在响的那个、`application` 是规则补出来的真服务名（9 项，约 4 分钟）
 │   ├── verify-alert-for-window.py # 闪断到底报不报：停 35 秒（< for: 1m）进过 pending 但绝不 firing、接收端一条不收；对照组停 85 秒必须响（6 项，约 4.5 分钟）
 │   ├── verify-alert-delivery-retry.py # 接收端不在时告警去哪了：投递失败被判红前被记下、接收端回来 100 秒内补投、补的还是当初那条（7 项，约 51 秒）
-│   ├── verify-alert-time-format.py # 文案里的「开始于」是几点：07:06:23Z 必须写成 15:06:23（北京时间），进程时区换成 UTC 也不许漂（7 项，15 秒）
+│   ├── verify-alert-time-format.py # 文案里的「开始于」是几点：07:06:23Z 必须写成 15:06:23（北京时间），进程时区换成 UTC 也不许漂，别人的页混在日志里也不许抓错（9 项，15 秒）
 │   ├── verify-alert-message-budget.py # 一条消息到底多长：预算含头尾（长标签封顶 120）、单条超预算给截断版而不是空页（8 项，10 秒）
 │   ├── verify-alert-forward-delivery.py # 适配器怎么回 Alertmanager：配两个渠道就发两个、渠道回 200 但业务码非 0 判失败（回 502 让 AM 重试）、部分失败点名已成功的渠道（9 项，6 秒）
 │   ├── verify-alert-forward-dedupe.py # 同一页重推不会刷屏：按渠道记成功凭据、失败不记账（否则重试被自己挡住）、换 startsAt 才算新页（11 项，4 秒）
@@ -378,7 +378,7 @@ python3 scripts/verify-alert-span.py                         # 恢复页的「�
 python3 scripts/verify-alert-grouping-resolved.py            # 两个服务一起宕 4 分钟：解除页各装各的、部分恢复不算全恢复（9 项，会停 order + payment；--negative 30 秒，会临时改 AM group_by 并还原）
 python3 scripts/verify-alert-for-window.py                     # 闪断不报警、停够才报警：停 35 秒 vs 停 85 秒的对照（6 项，约 4.5 分钟，会 pause product-service；--negative 2 分钟，临时把 for 改成 1s 再还原）
 python3 scripts/verify-alert-delivery-retry.py                # 接收端不在的那几十秒：投递失败留痕、起回接收端 100 秒内补投、补投的是当初那条（7 项，约 51 秒，不动任何容器；--negative 1 分 41 秒，用只回 500 的假接收端证明判据会红）
-python3 scripts/verify-alert-time-format.py                  # 群文案的「开始于」时区：UTC 原串 → 北京时间 + 标注，TZ=UTC 下也不漂（7 项，15 秒，不动容器）
+python3 scripts/verify-alert-time-format.py                  # 群文案的「开始于」时区：UTC 原串 → 北京时间 + 标注，TZ=UTC 下也不漂，别人的恢复页不许被当成我的（9 项，15 秒，不动容器）
 python3 scripts/verify-alert-message-budget.py                 # 消息预算口径：头行/尾行也算进 --max-chars，长标签封顶，单条超预算给「已截断」（8 项，10 秒，不动容器）
 python3 scripts/verify-alert-forward-delivery.py              # 适配器怎么回 AM：双渠道都发、业务码非 0 回 502（AM 才会重试）、部分失败点名已成功者（9 项，6 秒，不动容器）
 python3 scripts/verify-alert-forward-dedupe.py                # 同一页重推：按渠道去重、只记成功、失败不挡重试（11 项，4 秒，不动容器）
