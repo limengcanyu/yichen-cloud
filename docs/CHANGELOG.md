@@ -1,5 +1,70 @@
 # 变更记录
 
+## 2026-12-30（第一百五十九轮）：静默的 startsAt 在未来，人以为按住了
+
+### 现象：pending 那 40 秒里，群里一直在喊
+
+152~158 量的都是「静默已经生效」之后。这一轮问它的开头：startsAt 在未来的静默，
+在生效前叫 pending。本机实测（`/tmp/exp159.log`，startsAt=+45 秒）：
+
+```
+t=5/15/40s   静默 state=pending、探针 active、群已收到 1 条
+t=55/80s     静默 state=active、探针 suppressed、群仍是 1 条（不补发）
+```
+
+AM 自己没错，它如实标 `pending`。错在读台账的人：只看「列表里有这条」就当按住了，
+或者只判 `state != expired` 把 pending 也算成生效。手工建静默时把「到什么时候结束」填对、
+却把 startsAt 写成未来（抄了别人的请求体、脚本用了 `now + 5m`），结果就是「按了个空气」。
+
+顺带量出第二件事：**到期松手不会再喊一遍**。pending 期那一声，就是这条告警在这轮里
+唯一的一声——AM 按 group 记账，已通知过的不因静默到期重发。
+
+### 改法：不加新机制，把口径写成门禁
+
+`scripts/verify-silence-not-yet.py`（10 项）：台账如实标 pending、pending 期什么都没变
+（探针 active、群 1 条、silencedBy 不含它）、到点才生效且不补发、到期松手也不重发；
+对照那一条 `startsAt=now` 的静默立刻按住（尺子，只差一个字段）；
+审计 `pending_silences()` 点名「10 分钟内要生效」的 pending，给值班拦填错。
+`--audit-only` 是秒级巡检模式。
+
+### 十项门禁
+
+| 项 | 判据 |
+| --- | --- |
+| Z | 9099 空闲、AM `/-/ready` 200 |
+| A0 | 本轮探针 0 条、active 静默 0 条、pending 静默 0 条 |
+| A1 | 刚建的那条 `state=pending`（不是 active） |
+| A2 | 尺子：pending 期间探针 active、群已收到 1 条 |
+| A3 | 探针 `silencedBy` 不含它 |
+| B1 | 到点生效：`state=active`、探针 suppressed |
+| B2 | 生效不补发：群里仍是 1 条 |
+| B3 | 到期收尾：`state=expired`、探针回 active、群仍是 1 条 |
+| C1 | 对照：`startsAt=now` 那条立刻 suppressed、群 0 条 |
+| D1 | 审计点名 60 秒后生效的靶子，active 的不在名单里 |
+
+### 实测
+
+| 场景 | 结果 |
+| --- | --- |
+| 主路（`/tmp/ny159b.log`，30 秒后生效 / 持续 20 秒） | **10/10**：A1 pending、A2 群 1 条、B1 active+suppressed、B2/B3 仍 1 条、C1 0 条、D1 点名靶子 |
+| 首跑（`/tmp/ny159a.log`） | **7/10**：A2 红在只等 3 秒（group_wait 10 秒没到）；B2 把第一次到当成补发；B3 误期待到期再喊 |
+| 反证 `--blind-hold`（`/tmp/ny159blind.log`） | **6/10**：A1/B1/B3 红（静默没建上、探针一直 active），C1/D1 照绿 |
+
+### 三个坑（本轮真踩到的）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 注入后只等 3 秒 | group_wait 10 秒还没到，`sink=0` 被当成没喊 | 用 `wait_until(sink_hits>=1, 25)`，并区分「有没有到」与「变没变」 |
+| 把第一次到当补发 | B2 基线取 0，生效后变 1 就红 | 基线取「已稳定到过」的值，B2 判的是生效后不再增长 |
+| 以为到期会再喊 | B3 期望 `hits+1`，实测一直 1 | 判据改成「仍是 1 条」，并把这条结论写进文档 |
+
+### 动到的文件
+
+`scripts/verify-silence-not-yet.py`（新增，10 项，`--audit-only` / `--blind-hold`）、
+`docs/design/silence-not-yet-in-effect.md`（新增）、`.github/workflows/build.yml`
+（新增步骤「静默的 startsAt 在未来」，`timeout-minutes: 8`，双自证串；failure annotation 日志 +2）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-30（第一百五十八轮）：静默住在容器里，重部署一次就没了
 
 ### 现象：人按住了一条故障，容器重建一次，群里立刻又喊

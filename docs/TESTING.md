@@ -6596,6 +6596,57 @@ SIGKILL 直接丢；落过盘的那些换个容器照样在。
 
 收尾时手工删掉自己建的静默（`DELETE /api/v2/silence/{id}`，实测 200）、把探针标成已结束。
 
+## 静默的 startsAt 在未来，人以为按住了
+
+152~158 量的都是「静默已经生效」之后。这一轮量它的开头：startsAt 在未来的静默在生效前叫
+`pending`，那段时间群里照喊（`/tmp/exp159.log`：t=5/15/40s 全是 pending + 探针 active + 群 1 条；
+t=55s 才 active + suppressed）。顺带量出：到期松手也不会再喊一遍——pending 期那一声就是唯一一声。
+
+`scripts/verify-silence-not-yet.py`（10 项，约 2 分钟，自起 sink :9099，只读 AM 的 `/api/v2/*`）：
+
+| 项 | 做什么 | 判据 |
+| --- | --- | --- |
+| Z | 预检 | 9099 空闲、AM `/-/ready` 200 |
+| A0 | 前置 | 本轮探针 0 条、active 静默 0 条、pending 静默 0 条 |
+| A1 | 台账如实 | 刚建的那条 `state=pending`（不是 active） |
+| A2 | 尺子 | pending 期间探针 active、群已收到 1 条 |
+| A3 | 没挂上 | 探针 `silencedBy` 不含它 |
+| B1 | 到点生效 | `state=active`、探针 suppressed |
+| B2 | 生效不补发 | 群里仍是 1 条 |
+| B3 | 到期收尾 | `state=expired`、探针回 active、群仍是 1 条 |
+| C1 | 对照 | `startsAt=now` 那条立刻 suppressed、群 0 条 |
+| D1 | 审计 | `pending_silences()` 点名 60 秒后生效的靶子，active 的不在名单里 |
+
+### 实测对表
+
+`/tmp/ny159b.log`（30 秒后生效、持续 20 秒）：
+
+| 时点 | 观测 |
+| --- | --- |
+| 建完 3 秒 | `68a62cbd` state=pending、探针 active、群 1 条、silencedBy 为空 |
+| 35 秒后 | state=active、探针 suppressed、群仍 1 条 |
+| 到期后 | state=expired、探针回 active、群仍 1 条 |
+| 对照 | `b90ecaf5`（startsAt=now）立刻 suppressed、群 0 条 |
+| 审计 | 靶子 `fb176865`（60 秒后生效）被点名，active 的 1 条不在名单 |
+
+### 三个坑
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 注入后只等 3 秒 | group_wait 10 秒没到，`sink=0` 被当成没喊 | `wait_until(sink_hits>=1, 25)` |
+| 第一次到当补发 | B2 基线取 0，生效后变 1 就红 | 基线取已稳定到过的值 |
+| 以为到期再喊 | B3 期望 `hits+1`，实测一直 1 | 判据改成「仍是 1 条」 |
+
+### 反证
+
+| 命令 | 期望 |
+| --- | --- |
+| `python3 scripts/verify-silence-not-yet.py` | **10/10** |
+| `python3 scripts/verify-silence-not-yet.py --blind-hold` | **6/10**：A1/B1/B3 红（静默没建上、探针一直 active），C1/D1 照绿 |
+
+`--audit-only` 是秒级台账巡检：默认只点「600 秒内要生效」的 pending 静默，给值班拦填错。
+收尾用 `DELETE /api/v2/silence/{id}` 删掉自己建的三条，并把探针标成已结束。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。
