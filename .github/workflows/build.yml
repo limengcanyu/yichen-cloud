@@ -988,6 +988,30 @@ jobs:
           fi
           exit $rc
 
+      # 159：152~158 量的都是「静默已经生效」之后。这一步量它的开头——startsAt 在未来的静默
+      # 在生效前叫 pending，那段窗口里群里照喊（实测 pending 45 秒、探针 active、群 1 条），
+      # 人却已经去干活了：把「到什么时候结束」填对、startsAt 写成未来，就是「按了个空气」。
+      # 顺带量出一条容易被误解的事：到期松手不会再喊一遍，pending 期那一声就是唯一一声。
+      # A2 是尺子（不按就喊）、C1 是只差一个 startsAt 的对照（立刻按住）、D1 审出 pending。
+      # 自证串 10/10，缺一行就当没跑完。
+      - name: 静默的 startsAt 在未来（pending 期照喊 · 到点才按住 · 松手不再喊）
+        timeout-minutes: 8
+        run: |
+          set -o pipefail
+          mkdir -p /tmp/logs
+          python3 scripts/verify-silence-not-yet.py \
+            > /tmp/logs/alert-silence-not-yet.log 2>&1; rc=$?
+          cat /tmp/logs/alert-silence-not-yet.log
+          if ! grep -qE '^10 / 10 通过$' /tmp/logs/alert-silence-not-yet.log; then
+            echo "::error title=verify-silence-not-yet::日志里没有 '10 / 10 通过'"
+            rc=1
+          fi
+          if ! grep -qE '^CHECKS=10 PASS=10$' /tmp/logs/alert-silence-not-yet.log; then
+            echo "::error title=verify-silence-not-yet::日志里没有 CHECKS=10 PASS=10"
+            rc=1
+          fi
+          exit $rc
+
       # 136：134 的 YichenAlertChannelDead 看的是渠道，不是进程——适配器整个死掉时
       # now_seconds 与 last_success_seconds 一起冻住，差值恒等于死那一瞬，它不可能响
       # （promtool 用例已证）。这一步先对静态账：6 个 job 每个都要有 up 规则
@@ -1031,6 +1055,8 @@ jobs:
                    /tmp/logs/alert-silence.log /tmp/yichen-silence-sink.log \
                    /tmp/logs/alert-silence-recovery.log /tmp/yichen-silence-recovery-sink.log \
                    /tmp/logs/alert-silence-scope.log /tmp/yichen-silence-scope-sink.log \
+                   /tmp/logs/alert-silence-not-yet.log \
+                   /tmp/yichen-silence-not-yet-sink.jsonl /tmp/yichen-silence-not-yet-sink.log \
                    /tmp/logs/alert-silence-defer.log \
                    /tmp/yichen-silence-defer-messages.jsonl \
                    /tmp/yichen-silence-defer-escalate.log \
