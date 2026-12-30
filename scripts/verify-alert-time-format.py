@@ -23,6 +23,14 @@
     F 进程时区换成 UTC 再起一次，输出仍是 15:06:23——不能跟着进程时区漂，
       否则本机（CST）绿、CI（UTC）绿出来的是另一种字
     G 负向：把旧格式那种行（裸 `2026-12-21T07:06:23`）喂给判据，必须判红
+    H 噪声：日志里同时有别人的恢复页（真实时间、别的持续）与我方页时，只许挑我方那条
+      （H1 纯函数混排挑块；H2 真往里写一段别人的页，E 仍要绿）
+
+第一百六十轮的来历：CI run 52683180335 里 E 变红，读到的却是"开始于：2026-12-30 13:19:02"
+——那是 AM 里一条**真实**告警的恢复页，被投递进了本脚本刚起的 dry-run 适配器
+（本脚本探针原来直接借用 `YichenServiceDown / yichen-product-service:8202` 这组真名，
+与真实告警同 fingerprint）。也就是说：脚本取"日志里最后一个恢复页"，取到的是别人的。
+改成探针带本轮记号（instance 里带 `tf<pid>`），只认自己那一块；再补 H 项把这个坑钉住。
 
 用法：
     python3 scripts/verify-alert-time-format.py
@@ -46,6 +54,16 @@ START_UTC = "2026-12-21T07:06:23.856Z"
 END_UTC = "2026-12-21T07:07:53.856Z"
 EXPECT = "2026-12-21 15:06:23"  # 07:06:23Z + 8h
 SPAN_EXPECT = "1 分 30 秒"
+TAG = "tf{}".format(os.getpid())
+INSTANCE = "time-format-probe:{}".format(TAG)
+# 别人的一页：真实 AM 告警的时间与持续，用来证明"日志里有别人的页也不许抓错"
+NOISE_TIME = "2026-12-30 13:19:02"
+NOISE_BLOCK = (
+    "【告警恢复】\n"
+    "实例：product-service:8202　服务：yichen-product-service\n"
+    "开始于：{}（北京时间）\n"
+    "持续：37 分 11 秒\n".format(NOISE_TIME)
+)
 
 results = []
 proc = None
@@ -136,7 +154,7 @@ def alert(status, starts_at, ends_at):
     return {
         "status": status,
         "labels": {"alertname": "YichenServiceDown", "application": "yichen-product-service",
-                   "instance": "product-service:8202", "severity": "critical"},
+                   "instance": INSTANCE, "severity": "critical"},
         "annotations": {"summary": "product-service:8202 已下线"},
         "startsAt": starts_at,
         "endsAt": ends_at,
@@ -148,22 +166,26 @@ def read_log():
         return fp.read()
 
 
-def wait_text(marker, timeout=15):
-    """等到日志里出现 marker 之后的那一段（适配器是异步打印的）。"""
+def pick_block(text, marker, tag):
+    """只挑含本轮记号的页，取最后一块；别人的页（AM 投递进来的真实告警）一律跳过。"""
+    segs = text.split(marker)
+    for seg in reversed(segs[1:]):
+        if tag in seg:
+            return marker + seg
+    return ""
+
+
+def wait_block(marker, tag, timeout=20):
+    """等含本轮记号的那一页落到日志里；等不到就返回空（让判据明确报红）。"""
     deadline = time.time() + timeout
-    last = ""
+    block = ""
     while time.time() < deadline:
-        last = read_log()
-        if marker in last:
-            time.sleep(0.4)  # 让这一页的后续行也落盘
-            return read_log()
+        block = pick_block(read_log(), marker, tag)
+        if block:
+            time.sleep(0.4)  # 让这一页的后续行（持续行）也落盘
+            return pick_block(read_log(), marker, tag) or block
         time.sleep(0.3)
-    return last
-
-
-def last_block(text, marker):
-    idx = text.rfind(marker)
-    return text[idx:] if idx >= 0 else text
+    return block
 
 
 def started_value(block):
@@ -202,7 +224,7 @@ def run():
 
     # B/C/D: firing 页
     push(alert("firing", START_UTC, "0001-01-01T00:00:00Z"))
-    block = last_block(wait_text("开始于："), "【告警触发】")
+    block = wait_block("【告警触发】", TAG)
     value = started_value(block)
     not_raw, right_time, has_zone = check_started(value)
     print("[INFO] firing 页读到：开始于：{}".format(value))
@@ -221,8 +243,12 @@ def run():
         bad("D 没写时区", "读到 {}，值班的人不知道这是哪个时区".format(value))
 
     # E: resolved 页 + 持续不受影响
+    # 先把一段"别人的恢复页"写进日志：模拟 AM 把一条真实告警补投进刚起的 dry-run 适配器
+    # （CI run 52683180335 就是这么把 E 打红的——它读到的是 2026-12-30 13:19:02 那条真告警）。
+    with open(log_path, "a", encoding="utf-8") as noise_fp:
+        noise_fp.write(NOISE_BLOCK)
     push(alert("resolved", START_UTC, END_UTC))
-    block2 = last_block(wait_text(SPAN_EXPECT), "【告警恢复】")
+    block2 = wait_block("【告警恢复】", TAG)
     value2 = started_value(block2)
     _, right2, zone2 = check_started(value2)
     span_ok = SPAN_EXPECT in block2
@@ -231,13 +257,25 @@ def run():
     else:
         bad("E 恢复页不对", "时间={} 持续在不在={}".format(value2, span_ok))
 
+    # H2: 别人的页在我方页之后又到一次（AM 补投真实告警），再挑一次仍必须是我方那条
+    with open(log_path, "a", encoding="utf-8") as noise_fp:
+        noise_fp.write(NOISE_BLOCK)
+    time.sleep(0.3)
+    block_after = pick_block(read_log(), "【告警恢复】", TAG)
+    if NOISE_TIME in block_after or INSTANCE not in block_after:
+        bad("H2 抓到了别人的恢复页",
+            "挑到 {}，说明取的是「最后一块」而不是「我方那块」".format(started_value(block_after)))
+    else:
+        ok("H2 别人的页在后面也照样挑我方",
+            "{} 又写了一页在日志末尾，挑到的仍是我方那条".format(NOISE_TIME))
+
     # F: 进程时区换成 UTC，输出不许跟着变
     stop_forward()
     if not start_forward({"TZ": "UTC"}):
         bad("F 前置", "TZ=UTC 起适配器失败")
     else:
         push(alert("firing", START_UTC, "0001-01-01T00:00:00Z"))
-        block3 = last_block(wait_text("开始于："), "【告警触发】")
+        block3 = wait_block("【告警触发】", TAG)
         value3 = started_value(block3)
         _, right3, zone3 = check_started(value3)
         if right3 and zone3:
@@ -252,6 +290,16 @@ def run():
         ok("G 负向：旧格式那一行会被判红", "{} → B/C/D 三项全不满足".format(old_line))
     else:
         bad("G 负向没打中", "旧格式竟然通过了判据：{}/{}/{}".format(not_raw_g, right_g, zone_g))
+
+    # H1: 纯函数——别人的页在我方页前面、后面各来一段，只许挑到我方那块
+    mine = "【告警恢复】\n实例：{}　服务：yichen-product-service\n开始于：{}（北京时间）\n持续：{}\n".format(
+        INSTANCE, EXPECT, SPAN_EXPECT)
+    mixed = NOISE_BLOCK + mine + NOISE_BLOCK
+    picked = pick_block(mixed, "【告警恢复】", TAG)
+    if INSTANCE in picked and SPAN_EXPECT in picked and NOISE_TIME not in picked:
+        ok("H1 混排文本只挑我方那页", "前后各夹一段 {} 的页，仍挑到自己那条".format(NOISE_TIME))
+    else:
+        bad("H1 挑块挑错了", "挑到的是：{}".format(picked[:80].replace("\n", " / ")))
 
 
 def finish():
