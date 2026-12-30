@@ -144,6 +144,15 @@ services:
       - "9093:9093"
     volumes:
       - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # 静默（silences）落在 /alertmanager 里。镜像自己声明了 VOLUME，
+      # 不写这一行也"有"个卷，但那是匿名的：容器一删（不是 restart）它就换了新的，
+      # 静默全丢——人以为按住了几小时，其实容器重建后第一轮就在喊。
+      # 158 实测：匿名卷 37991cd6 删容器后换成 c5f278ba，静默 0 条、探针立刻回 active。
+      - alertmanager-data:/alertmanager
+    # 静默平时只在内存里，落盘发生在优雅退出那一刻（158 实测：SIGTERM 停住的静默下次起来还在，
+    # `docker rm -f` 的 SIGKILL 直接丢）。实测 AM 收到 SIGTERM 后 0.2 秒就退完，
+    # 默认 10 秒本来也够；这里显式给 30 秒，是为了通知重试拖住退出时仍有窗口。
+    stop_grace_period: 30s
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
@@ -341,3 +350,7 @@ services:
       timeout: 3s
       retries: 12
       start_period: 40s
+
+volumes:
+  # 静默有名字，才谈得上备份、迁移、以及"容器删了它还在"。
+  alertmanager-data:

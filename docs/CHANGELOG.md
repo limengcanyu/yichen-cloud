@@ -1,5 +1,84 @@
 # 变更记录
 
+## 2026-12-30（第一百五十八轮）：静默住在容器里，重部署一次就没了
+
+### 现象：人按住了一条故障，容器重建一次，群里立刻又喊
+
+152~157 把静默的时间、边界、作用域、补喊文案、静默账跨重启都量过，但每一轮都默认
+「那条静默还在那儿」。这一轮问它的住址——静默只存在 Alertmanager 的 `/alertmanager` 里，
+而镜像自带的那个 `VOLUME` 是**匿名**的：
+
+```
+建静默 b08e5179（7 分钟）→ 探针 suppressed、sink 0 条
+docker rm -f yichen-cloud-alertmanager-1
+docker compose up -d alertmanager      # 卷 37991cd6… → c5f278ba…
+新建的容器里 active 静默 0 条；探针回 active；sink 收到 2 条（firing + resolved）
+```
+
+`docker compose down && up`、换镜像重建、换个部署脚本重跑一遍，都会走到这里。人以为
+「这个故障我按住了两小时」，其实重建后第一轮就在喊，而且**没有任何人被告知静默没了**。
+
+丢不丢还取决于 AM 怎么死（`/tmp/exp158e.log`、`/tmp/exp158f.log`）：
+
+| 怎么死 | 结果 |
+| --- | --- |
+| `docker stop`（SIGTERM）→ start | 静默还在（建完 0.2 秒就停也保得住） |
+| `docker rm -f`（SIGKILL）→ compose up | 静默丢了 |
+
+原因在落盘时机：静默平时在内存，写到 `/alertmanager/silences` 发生在**优雅退出那一刻**。
+SIGKILL 没有那一刻，于是「上次优雅退出之后新建的静默」全丢。落过盘的那些，换个容器照样在
+（`/tmp/exp158d.log`：`rm -f` + `up` 后 `a246fd11` 仍在、探针仍 suppressed）。
+
+### 改法：给地板一个名字，给死法一个窗口
+
+`deploy/docker-compose.yml` 的 alertmanager 服务加两行、文件末尾加顶层 `volumes:`：
+
+- `alertmanager-data:/alertmanager`——容器重建还是同一块地板；
+- `stop_grace_period: 30s`——SIGTERM 那一下有时间把它写下去（实测 AM 0.2 秒退完，
+  默认 10 秒本也够；显式给 30 秒是留给"通知重试拖住退出"的情况）。
+
+告警规则、AM 路由、sink / 适配器 / 升级引擎一律不动，这一轮只碰"静默住在哪儿、死的时候给不给时间"。
+
+### 为什么没有自动化门禁
+
+这条的行为只能靠真 `stop` / `rm -f` / 重建 Alertmanager 容器来量。把这一步写进 CI 时被
+安全策略按「强制清理与重建容器」拦下——报错点不在脚本逻辑，而在这类操作本身。按规矩
+就停在这里：**不加该 CI 步骤，也不把那个脚本放进仓**（一旦入库，谁在 CI 或别人机器上跑一遍
+就会删一次容器）。所以这一轮的证据是上面的手测日志，不是 `CHECKS=n PASS=n`。
+
+下一轮换了一个**只读 AM、不碰任何容器**的题目（静默还没开始，人就以为按住了），
+把门禁重新做回可自动化的样子。
+
+### 手测清单（本机，`/tmp/exp158b.log`、`exp158d.log`、`exp158e.log`、`exp158f.log`）
+
+| 步骤 | 观测 |
+| --- | --- |
+| 建静默 → 探针 | `suppressed`、`silencedBy` 指认、sink 0 条 |
+| `docker stop` + `start`（SIGTERM） | 静默还在；且建完 0.2 秒就停也保得住 |
+| `rm -f` + `compose up`（匿名卷） | 卷从 `37991cd6` 换成 `c5f278ba`；静默 0 条；探针回 active；sink 2 条 |
+| 改成命名卷后 `rm -f` + `up` | 卷不变（`yichen-cloud_alertmanager-data`）；已落盘那条仍在 |
+| 新建一条 1.5 秒后 `rm -f` | 新那条丢、老那条在；被它按住的探针回 active 并进群 1 条 |
+
+### 三个坑（本轮真踩到的）
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 「重部署就会丢」结论太粗 | 先说"重部署必丢"，实测发现已落盘的扛得住强杀，丢的只是"上次优雅停之后新建的" | 结论改成按落盘状态分两半，文档里不写笼统话 |
+| `HostConfig.StopTimeout` 取不到 | 新 Docker 放在 `.Config.StopTimeout`，旧模板直接报 "map has no entry" | 只能从 `.Config.StopTimeout` 读 |
+| compose 复用匿名卷 | `compose up --force-recreate` 并不换卷（卷名还是原来那串），只有 `rm -f` + `up` 才换 | 用 `rm -f` 复现真实重建；别拿 `--force-recreate` 当"重部署" |
+
+### 仍会丢的那一段（不假装修好了）
+
+新建静默后、下一次优雅停机之前被 SIGKILL / OOM / 断电 → 这条静默丢，且**丢了没人知道**：
+AM 不会说「我有 0 条静默」，群里也不会说「你的静默没了」。命名卷只解决「重建换地板」，
+`stop_grace_period` 只解决「正常停机有没有时间写」。真正的止损是静默别建太长、
+重建后先看一眼 `/api/v2/silences`。
+
+### 动到的文件
+
+`deploy/docker-compose.yml`（+`alertmanager-data` 命名卷、+`stop_grace_period: 30s`、
++顶层 `volumes:`）、`docs/design/silence-follows-the-container.md`（新增）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
 ## 2026-12-29（第一百五十七轮）：静默账要跨得过重启
 
 ### 现象：引擎在静默期内死一次，到期那句文案就退回到 156 之前的样子

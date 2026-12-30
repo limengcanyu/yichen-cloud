@@ -6564,6 +6564,38 @@ C1 排在 A1/A2 之前是刻意的：先证明门槛通，否则 A2/B1 的 0 条
 
 收尾会杀掉自己起的引擎、把探针标成已结束、删状态文件；两条静默都短命，自然过期。
 
+## 静默住在容器里，重部署一次就没了
+
+152~157 量的都是"静默还在那儿"时的行为。这一轮量它的住址：静默只在 Alertmanager 的
+`/alertmanager` 里，而镜像自带的 `VOLUME` 是匿名的——`docker rm -f` + `compose up`
+会换一块空地板。丢不丢还取决于怎么死：SIGTERM 优雅停会落盘（建完 0.2 秒也保得住），
+SIGKILL 直接丢；落过盘的那些换个容器照样在。
+
+改：`deploy/docker-compose.yml` 给 alertmanager 加 `alertmanager-data:/alertmanager`
+命名卷和 `stop_grace_period: 30s`，文件末尾加顶层 `volumes:`。
+
+**这一轮没有脚本，也没有 CI 步骤**：唯一能证明它的办法是真 `stop` / `rm -f` / 重建 AM 容器，
+这类操作被安全策略按「强制清理与重建容器」拦下。证据是下面这几份手测日志。
+
+### 手测对表
+
+| 日志 | 步骤 | 观测 |
+| --- | --- | --- |
+| `/tmp/exp158b.log` | 建静默 → `rm -f`（匿名卷）→ `up` | 卷 `37991cd6`→`c5f278ba`；静默 0 条；探针回 active；sink 2 条 |
+| `/tmp/exp158d.log` | 命名卷 + `rm -f` → `up` | 卷不变；已落盘那条 `a246fd11` 仍在、仍 suppressed |
+| `/tmp/exp158e.log` | `stop`/`start` vs `rm -f`/`up` | 前者静默在；后者丢 |
+| `/tmp/exp158f.log` | 建完 0.2 秒就 `docker stop` | 起来后静默仍在（落盘发生在优雅退出那一刻） |
+
+### 三个坑
+
+| 坑 | 现象 | 修法 |
+| --- | --- | --- |
+| 「重部署必丢」太粗 | 已落盘的那条扛得住强杀，丢的只是"上次优雅停之后新建的" | 结论按落盘状态分两半写 |
+| `HostConfig.StopTimeout` 取不到 | 新 Docker 放在 `.Config.StopTimeout` | 只能从 `.Config.StopTimeout` 读 |
+| `compose up --force-recreate` 不换卷 | 卷名还是原来那串 | 要复现真实重建必须 `rm -f` + `up` |
+
+收尾时手工删掉自己建的静默（`DELETE /api/v2/silence/{id}`，实测 200）、把探针标成已结束。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。
