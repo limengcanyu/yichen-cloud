@@ -66,6 +66,12 @@ E 恢复页不对 — 时间=2026-12-30 13:19:02（北京时间） 持续在不�
 `scripts/verify-alert-time-format.py`（探针记号 + `pick_block`/`wait_block` + H1/H2，删掉不再用的
 `wait_text`/`last_block`）、`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
 
+### CI 实测
+
+run `52690463839`（head `c546871`）**success**：第 33 步 4 秒通过（就是这一轮修的那一步），
+三个 job 全绿——格式+单测 0:01:10、A 段 0:17:22、B 段 1:20:25。同一轮里 159 的第 59 步
+也第一次真正跑到了（1 分 40 秒），说明 33 步修好之后 159 的门禁在 CI 上也立住了。
+
 ## 2026-12-30（第一百五十九轮）：静默的 startsAt 在未来，人以为按住了
 
 ### 现象：pending 那 40 秒里，群里一直在喊
@@ -130,6 +136,15 @@ AM 自己没错，它如实标 `pending`。错在读台账的人：只看「列�
 `docs/design/silence-not-yet-in-effect.md`（新增）、`.github/workflows/build.yml`
 （新增步骤「静默的 startsAt 在未来」，`timeout-minutes: 8`，双自证串；failure annotation 日志 +2）、
 `docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
+### CI 实测
+
+| run | head | 结论 | 说明 |
+| --- | --- | --- | --- |
+| `52683180335` | `3b4a078` | **failure** | 红在第 33 步「群文案的『开始于』是几点」，**不是本轮的步骤**——旧脚本的探针借了真实告警的名字，被 AM 补投的页搅浑（见第一百六十轮） |
+| `52690463839` | `c546871` | **success** | 本步骤（第 59 步）**1 分 40 秒**通过；B 段 1:20:25、A 段 0:17:22、格式+单测 0:01:10 |
+
+B 段从 157 的 1:17:18 涨到 1:20:25（+3 分 07 秒），主要就是这一步的 1 分 40 秒。
 
 ## 2026-12-30（第一百五十八轮）：静默住在容器里，重部署一次就没了
 
