@@ -57,6 +57,7 @@ import os
 import signal
 import socket
 import subprocess
+import sink_guard
 import sys
 import time
 import urllib.error
@@ -153,6 +154,22 @@ def heal(alert):
     return code in (200, 202), "HTTP {} {}".format(code, (body or "")[:120])
 
 
+SILENCES = []
+
+
+def drop_silences():
+    """收尾：把自己建的静默删掉。
+
+    建的时候 endsAt 给的是 15 分钟，不删的话它会在 AM 里 active 一刻钟——后面
+    任何脚本（或手工验证）读基线都会看到「凭空多出一条静默」，而这条静默会把
+    别人的告警按住。到期自然过期不算收尾，因为它盖住的那 15 分钟已经发生了。
+    """
+    for sid in SILENCES:
+        code, _ = http("DELETE", "{}/api/v2/silence/{}".format(ARGS.am, sid))
+        info("收尾：删静默 {}（HTTP {}）".format(sid[:8], code))
+    del SILENCES[:]
+
+
 def resolve_probes():
     """收尾：把还挂着的探针标成已结束，后面每一步的接收端都不该再收我的噪声。"""
     if not INJECTED:
@@ -169,9 +186,12 @@ def silence(matchers, seconds, comment):
             "createdBy": "verify-silence-swallows-recovery", "comment": comment}
     code, raw = http("POST", "{}/api/v2/silences".format(ARGS.am), body)
     try:
-        return json.loads(raw).get("silenceID"), "HTTP {} {}".format(code, (raw or "")[:160])
+        sid = json.loads(raw).get("silenceID")
     except ValueError:
-        return None, "HTTP {} {}".format(code, (raw or "")[:160])
+        sid = None
+    if sid:
+        SILENCES.append(sid)
+    return sid, "HTTP {} {}".format(code, (raw or "")[:160])
 
 
 def eq_matcher(name, value):
@@ -262,6 +282,7 @@ def start_sink():
                 # 说明坐上去的是别人，落盘会写到别的文件里，后面所有计数都会读成 0。
                 if proc.poll() is not None:
                     raise SystemExit("sink 端口通着但不是我这个进程（它已退出），看 " + ARGS.sink_log)
+                sink_guard.ensure(ARGS.sink_port, ARGS.out, log_hint=ARGS.sink_log)
                 return proc
         time.sleep(0.25)
     raise SystemExit("sink 起不来，看 " + ARGS.sink_log)
@@ -283,6 +304,7 @@ def stop_all():
 
 
 def restore():
+    drop_silences()
     resolve_probes()
     stop_all()
 
@@ -328,7 +350,7 @@ def main():
                         help="注入后多久让故障自己好了（要大于 group_wait，否则测的是没推而不是被静默）")
     parser.add_argument("--recall-wait", type=int, default=45, help="到期后等多久确认不补发")
     parser.add_argument("--settle-wait", type=int, default=30, help="再等多久确认不延迟补")
-    parser.add_argument("--control-wait", type=int, default=40, help="对照组等 firing 与 resolved 各一条")
+    parser.add_argument("--control-wait", type=int, default=60, help="对照组等 firing 与 resolved 各一条")
     parser.add_argument("--blind-hold", action="store_true",
                         help="反证：不建静默，A1/A2/A3/B1/B2 该红")
     parser.add_argument("--audit-only", action="store_true", help="只读台账，不注入、不起 sink")

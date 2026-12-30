@@ -47,6 +47,7 @@ import os
 import signal
 import socket
 import subprocess
+import sink_guard
 import sys
 import time
 import urllib.error
@@ -240,6 +241,7 @@ def start_sink():
             if sock.connect_ex(("127.0.0.1", ARGS.sink_port)) == 0:
                 if proc.poll() is not None:
                     raise SystemExit("sink 端口通着但不是我这个进程（它已退出），看 " + ARGS.sink_log)
+                sink_guard.ensure(ARGS.sink_port, ARGS.out, log_hint=ARGS.sink_log)
                 return proc
         time.sleep(0.25)
     raise SystemExit("sink 起不来，看 " + ARGS.sink_log)

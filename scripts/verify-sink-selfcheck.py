@@ -218,11 +218,13 @@ def audit_static():
         path = os.path.join(SCRIPTS, name)
         with open(path, encoding="utf-8") as fp:
             src = fp.read()
-        if "alert-sink.py" not in src:
+        # 只算真的起 sink 的：命令行里要出现 alert-sink.py（注释里提到名字的不算），
+        # 并且要用 Popen 拉起来。
+        if "alert-sink.py" not in src or "Popen" not in src:
             continue
         total += 1
-        # 有正面控制的标志：起完 sink 之后推一条并回读 jsonl 里同一个记号
-        has = ("count_tag(" in src) or ("selfcheck" in src) or ("sink_guard" in src)
+        # 有正面控制的标志：起完 sink 之后推一条哨兵并回读 jsonl 里同一个记号
+        has = ("sink_guard.ensure(" in src) or ("count_tag(" in src)
         if not has:
             no_control.append(name)
     return total, no_control
