@@ -65,6 +65,13 @@ E1 `--strict` 现在报 **19 个真起 sink 的脚本里 14 个还没接线**（
 `verify-alert-for-window.py`、`verify-alert-grouping(-resolved).py` 等。一次全改会把
 这一轮 CI 变成一片红，按惯例分批接，接完之后再打开 `--strict` 当门禁。
 
+### CI 实测
+
+run `52865129680`（head `5c40f09`）**success**：三个 job 全绿——格式+静态+单测 **1:12**、
+A 段 **17:21**、B 段 **1:21:08**。本轮没加新步骤，改的是既有 4 步内部：
+153「静默期里故障自己好了」这一步 **2:56**（`--control-wait` 40→60 秒后多等的那一段），
+159「startsAt 在未来」**1:40**，161「接收端到底记没记账」**2 秒**。
+
 ### 动到的文件
 
 `scripts/sink_guard.py`（新增）、`scripts/verify-alert-silence.py`、
