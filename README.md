@@ -54,7 +54,7 @@ yichen-cloud
 │   ├── verify-callback.sh         # 支付回调验签验证（签名/重放/金额篡改）
 │   ├── verify-query.sh            # 主动查单验证（回调丢失时反查渠道补单）
 │   ├── alert-sink.py              # 本地告警接收端（落盘，当链路探针）
-│   ├── verify-sink-selfcheck.py      # 群里的条数是不是真的：推一条必须真落一行，哑 sink 与自报的 records 都要识破（8 项，3 秒）
+│   ├── verify-sink-selfcheck.py      # 群里的条数是不是真的：推一条必须真落一行，哑 sink 与自报的 records 都要识破；E1 带 KNOWN_UNGUARDED 明账判红（8 项，3 秒）
 │   ├── sink_guard.py              # 尺子自证器：推一条带记号的哨兵，等它真落进 jsonl 才放行；等不到就 SystemExit（已接 4 个静默脚本，可独立 --port 跑）
 │   ├── alert-forward.py           # 告警转发：Alertmanager → 飞书/钉钉群机器人，「开始于」按北京时间渲染并标注；两个渠道都配就都发，任一回的业务码非 0 则回 502 让 AM 重试
 │   ├── alert-escalate.py          # 按时间升级：读 AM 的 active 告警，超过 10 分钟没人管就换一条出口再说一遍（同一条只升一次，恢复后清账）；群机器人没有 ack，所以只能按时间判
@@ -381,7 +381,7 @@ python3 scripts/verify-alert-grouping-resolved.py            # 两个服务一�
 python3 scripts/verify-alert-for-window.py                     # 闪断不报警、停够才报警：停 35 秒 vs 停 85 秒的对照（6 项，约 4.5 分钟，会 pause product-service；--negative 2 分钟，临时把 for 改成 1s 再还原）
 python3 scripts/verify-alert-delivery-retry.py                # 接收端不在的那几十秒：投递失败留痕、起回接收端 100 秒内补投、补投的是当初那条（7 项，约 51 秒，不动任何容器；--negative 1 分 41 秒，用只回 500 的假接收端证明判据会红）
 python3 scripts/verify-alert-time-format.py                  # 群文案的「开始于」时区：UTC 原串 → 北京时间 + 标注，TZ=UTC 下也不漂，别人的恢复页不许被当成我的（9 项，15 秒，不动容器）
-python3 scripts/verify-sink-selfcheck.py                       # 群里的条数是不是真的：先推一条证明接收端真落盘，哑 sink 与自报的 records 都要识破（8 项，3 秒，不动容器）
+python3 scripts/verify-sink-selfcheck.py --strict                # 群里的条数是不是真的：先推一条证明接收端真落盘，哑 sink 与自报 records 都要识破；E1 带明账判红，名单外的新欠账当场抓（8 项，3 秒，不动容器）
 python3 scripts/sink_guard.py --port 9099                      # 尺子自证器单跑：往 9099 推一条哨兵，等它真落进 jsonl；端口通但不写盘就会 SystemExit（2 秒）
 python3 scripts/verify-alert-message-budget.py                 # 消息预算口径：头行/尾行也算进 --max-chars，长标签封顶，单条超预算给「已截断」（8 项，10 秒，不动容器）
 python3 scripts/verify-alert-forward-delivery.py              # 适配器怎么回 AM：双渠道都发、业务码非 0 回 502（AM 才会重试）、部分失败点名已成功者（9 项，6 秒，不动容器）
