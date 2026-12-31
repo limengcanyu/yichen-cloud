@@ -208,6 +208,27 @@ def start_dumb(port):
     return False
 
 
+# 明账：已经起了 sink、但还没有接上 sink_guard 正面控制的脚本。
+# 门禁只允许「名单里的欠账减少」，不允许出现名单外的新欠账——新写的脚本
+# 起完 sink 就得推一条哨兵，否则 E1 直接红。每接好一个，就从这里删一个。
+KNOWN_UNGUARDED = {
+    "verify-alert-blind.py",
+    "verify-alert-delivery-retry.py",
+    "verify-alert-delivery.py",
+    "verify-alert-for-window.py",
+    "verify-alert-grouping-resolved.py",
+    "verify-alert-grouping.py",
+    "verify-alert-latency-budget.py",
+    "verify-alert-sink-liveness.py",
+    "verify-alert-sink-rotate.py",
+    "verify-alert-storm.py",
+    "verify-alert-watchdog.py",
+    "verify-alertmanager-config-guard.py",
+    "verify-chain-coverage.py",
+    "verify-http5xx-by-uri.py",
+}
+
+
 def audit_static():
     """静态审计：哪些脚本起了 sink，却没有"推一条并等它落盘"的正面控制。"""
     no_control = []
@@ -336,13 +357,20 @@ def run():
 
     # E1: 静态审计
     total, no_control = audit_static()
-    msg = "{} 个脚本起了 sink，{} 个还没有正面控制".format(total, len(no_control))
+    outside = [n for n in no_control if n not in KNOWN_UNGUARDED]
+    listed = len(no_control) - len(outside)
+    msg = "{} 个脚本起了 sink，{} 个还没有正面控制（{} 个在明账里，{} 个不在）".format(
+        total, len(no_control), listed, len(outside))
     if not no_control:
-        ok("E1 静态审计", msg + "（全都有）")
-    elif ARGS.strict:
-        bad("E1 静态审计", msg + "：" + ", ".join(no_control[:6]) + ("…" if len(no_control) > 6 else ""))
+        ok("E1 静态审计", msg + "——全都有")
+    elif outside:
+        text = msg + "：不在明账的 " + ", ".join(outside[:4]) + ("…" if len(outside) > 4 else "")
+        if ARGS.strict:
+            bad("E1 静态审计", text)
+        else:
+            ok("E1 静态审计（仅列出）", text)
     else:
-        ok("E1 静态审计（仅列出）", msg + "：" + ", ".join(no_control[:4]) + "…")
+        ok("E1 静态审计", "{}——剩下的都在 KNOWN_UNGUARDED 明账里，只许减不许增".format(msg))
 
 
 def finish():
@@ -360,7 +388,11 @@ def main():
     parser.add_argument("--port", type=int, default=9098)
     parser.add_argument("--strict", action="store_true", help="E1 也从仅列出变成判红")
     parser.add_argument("--blind-control", action="store_true", help="反证：控制退化成只看端口")
+    parser.add_argument("--blind-ledger", action="store_true",
+                        help="反证：把明账清空（等价「没有明账」），E1 应把每个欠账都点出来")
     ARGS = parser.parse_args()
+    if ARGS.blind_ledger:
+        KNOWN_UNGUARDED.clear()
     if port_busy(ARGS.port):
         raise SystemExit("端口 {} 被占（pid {}），换个 --port".format(ARGS.port, port_pid(ARGS.port)))
     try:
