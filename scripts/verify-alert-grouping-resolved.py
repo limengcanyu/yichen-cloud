@@ -44,6 +44,8 @@ import json
 import os
 import subprocess
 import sys
+
+import sink_guard
 import time
 import urllib.error
 import urllib.parse
@@ -153,6 +155,7 @@ def ensure_sink():
     for _ in range(20):
         reply = sink_reply()
         if reply and reply.get("pid") == proc.pid:
+            sink_guard.ensure(SINK_PORT, SINK_OUT, log_hint="sink 的 stdout/stderr 已丢弃")
             own_sink.append(proc.pid)
             return True
         if proc.poll() is not None:
@@ -171,7 +174,8 @@ def load_records():
                     records.append(json.loads(line))
     except FileNotFoundError:
         pass
-    return records
+    # 哨兵行不能算进「接收到几条/几页」：它是我自己推的，不是链路送来的
+    return sink_guard.strip_guard(records)
 
 
 def pages(records, status, fps=None, since=None):

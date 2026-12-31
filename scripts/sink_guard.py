@@ -33,6 +33,7 @@ import urllib.request
 
 _SEQ = [0]
 MARK = "sink-guard"
+ALERTNAME = "YichenSinkGuard"
 
 
 def _busy(port):
@@ -55,7 +56,7 @@ def _push(port, tag):
         "status": "firing",
         "alerts": [{
             "status": "firing",
-            "labels": {"alertname": "YichenSinkGuard", "application": "yichen-observability",
+            "labels": {"alertname": ALERTNAME, "application": "yichen-observability",
                        "instance": tag, "severity": "warning"},
             "annotations": {"summary": "尺子自证：这条不落盘，后面的条数就别信"},
             "startsAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -84,6 +85,29 @@ def _lines(out):
             return sum(1 for line in fp if line.strip())
     except OSError:
         return -1
+
+
+def is_guard(payload):
+    """这一条 webhook 载荷是不是哨兵（按 alertname 认，不按 instance）。"""
+    for alert in (payload or {}).get("alerts") or []:
+        if ((alert.get("labels") or {}).get("alertname")) == ALERTNAME:
+            return True
+    return False
+
+
+def strip_guard(records):
+    """把哨兵行从「接收端记下的所有行」里剔掉。
+
+    按记号过滤的判据（`instance == 本轮记号`）本来就不会匹配哨兵；但有的脚本直接读
+    「落盘了几行 / 几页」，哨兵会实实在在地多出一条——那类脚本必须过这一道，
+    否则「页数对不对」永远差一条，而且看不出差在哪。
+    """
+    keep = []
+    for record in records or []:
+        if is_guard((record or {}).get("payload") or {}):
+            continue
+        keep.append(record)
+    return keep
 
 
 def ensure(port, out=None, timeout=5.0, log_hint=""):

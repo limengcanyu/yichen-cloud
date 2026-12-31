@@ -32,6 +32,8 @@ import os
 import traceback
 import subprocess
 import sys
+
+import sink_guard
 import time
 import urllib.error
 import urllib.parse
@@ -149,6 +151,7 @@ def ensure_sink():
     for _ in range(20):
         reply = sink_reply()
         if reply and reply.get("pid") == proc.pid:
+            sink_guard.ensure(SINK_PORT, SINK_OUT, log_hint="sink 的 stdout/stderr 已丢弃")
             own_sink.append(proc.pid)
             return True
         if proc.poll() is not None:
