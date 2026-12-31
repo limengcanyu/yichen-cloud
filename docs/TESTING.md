@@ -6834,6 +6834,38 @@ CI 的第 60 步跑 `--strict`，并额外断言日志里出现 `个在明账里
 `start_sink()` 形态不同（`(out, log)` / `(out)` / `(port, out, log)` / 内联 `Popen`），
 接完要跑一遍确认哨兵行不污染该脚本自己的 `sink_hits(tag)` 计数。
 
+## 接线不只是加一行（哨兵会被「数总行数」的判据数进去）
+
+`ensure()` 一插完，哨兵就落在同一个 `--out` 里。按记号过滤的判据（`instance == 本轮记号`）
+不会匹配它；直接读「落盘几行 / 几页」的判据会——这也是清账时要先看每个脚本「怎么读」的原因。
+
+### 读法对着接线点看
+
+| 脚本 | 读法 | 要不要 `strip_guard` |
+| --- | --- | --- |
+| `verify-alert-for-window.py` | `records_for_us()` 按 `instance == INSTANCE` 过滤 | 不要 |
+| `verify-alert-grouping.py` | `load_records()` 读所有行 | 要 |
+| `verify-alert-grouping-resolved.py` | 同上 | 要 |
+
+### 实测，以及一条「反证不成立」
+
+| 跑法 | 结果 |
+| --- | --- |
+| `verify-alert-grouping.py`（接线 + strip） | 6/6 |
+| 把 `strip_guard` 退成 `return records` 再跑 | **也是 6/6** |
+| `strip_guard` 纯函数：3 行里塞一条哨兵 | 3/3：剔完剩 2 行、正常两行都在、空列表不炸 |
+
+第二条是关键：不过滤也不红，说明 grouping 现在的判据（按 fingerprint / 页数结构比）
+本来就不受那条哨兵影响。所以 `strip_guard` 是**防御件**，不是修了一个现存 bug——
+写进文档、不假装它救了什么。它的价值在「谁哪天把这里改成数总行数」。
+
+### 本机跑不了的那两个
+
+`verify-alert-for-window.py` 要 `yichen-cloud-product-service-1` 在跑、
+`verify-alert-grouping-resolved.py` 要真停/真起 order 与 payment 容器——
+这两个在本机缺真实容器栈，只能靠 CI 的对应步骤验证。清账时不要因为「本机跑不动」
+就把它们从明账里删掉：接线对不对由 CI 说话，不是由本机跑没跑说话。
+
 ## 升级进程自己挂了，谁去喊人
 
 `E1` 只验了规则 `YichenAlertEscalatorDown` **在**、带 `bot="true"`——静态的"它应该响"。

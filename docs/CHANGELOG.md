@@ -1,5 +1,56 @@
 # 变更记录
 
+## 2026-12-31（第一百六十四轮）：清账第一笔——接线不只是加一行
+
+### 现象：有的脚本数的是「落了几行」，哨兵会多一条
+
+163 立了明账（14 个欠账），这一轮开始清账。先看三个：`verify-alert-for-window.py`、
+`verify-alert-grouping.py`、`verify-alert-grouping-resolved.py`。
+
+清账时发现 `ensure()` 不能一律「插一行就完」：哨兵推到同一个 `--out` 里，
+按记号过滤的判据（`instance == 本轮记号`）不会匹配它，但**直接读「落盘几行/几页」的判据会**。
+
+### 做法：先给哨兵一个「读的人认得出」的口子
+
+`scripts/sink_guard.py` 新增：
+
+- `ALERTNAME = "YichenSinkGuard"`（哨兵载荷也改用它，不再散写字符串）；
+- `is_guard(payload)`：按 alertname 认，不看 instance；
+- `strip_guard(records)`：把哨兵行从「落盘的所有行」里剔掉，正常行原样留着。
+
+接线三个：
+
+| 脚本 | 接线点 | 读法 | 要不要 strip |
+| --- | --- | --- | --- |
+| `verify-alert-for-window.py` | `ensure_sink()` 里 pid 对上之后 | `records_for_us()` 按 `instance == INSTANCE` 过滤 | 不要 |
+| `verify-alert-grouping.py` | 同上 | `load_records()` 读所有行 | 要，`return sink_guard.strip_guard(records)` |
+| `verify-alert-grouping-resolved.py` | 同上 | 同上 | 要 |
+
+明账 `KNOWN_UNGUARDED` 从 14 个减到 11 个；`--strict` 仍绿（19 个起了 sink，11 个在明账里，0 个不在）。
+
+### 实测：一个绿、一个「反证不成立」、两个只能靠 CI
+
+| 跑法 | 结果 |
+| --- | --- |
+| `verify-alert-grouping.py`（接线 + strip） | **6/6**（`/tmp/m-verify-alert-grouping.py.log`） |
+| 反证：把 `strip_guard` 那行退成 `return records` 再跑 | **也是 6/6**（`/tmp/m-group-blind.log`） |
+| `strip_guard` 纯函数（3 行混排里塞一条哨兵） | **3/3**（`/tmp/sg-strip.log`）：剔完剩 2 行，正常两行都在；空列表不炸 |
+| `verify-alert-for-window.py` 本机 | 起不来：`yichen-cloud-product-service-1` 不在跑（它要真停/真起容器） |
+| `verify-alert-grouping-resolved.py` 本机 | 同样要真实容器栈（停 order/payment 再起），本机只能靠 CI |
+
+**反证不成立这件事，写在这里而不是藏起来**：不过滤哨兵也 6/6，说明 grouping 现在的判据
+（按 fingerprint / 页数结构比）本来就不会被那条哨兵干扰——`strip_guard` 是**防御件**，
+不是修了一个现存 bug。它的用处是：谁哪天把这里改成「数总行数」，坑已经填好；
+而「哨兵会污染」这句话，在这条判据上目前不成立。
+
+### 动到的文件
+
+`scripts/sink_guard.py`（`ALERTNAME` / `is_guard` / `strip_guard`）、
+`scripts/verify-alert-for-window.py`、`scripts/verify-alert-grouping.py`、
+`scripts/verify-alert-grouping-resolved.py`（各接一行 + 两处 `strip_guard`）、
+`scripts/verify-sink-selfcheck.py`（明账 14 → 11）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`、`docs/design/unguarded-sink-ledger.md`。
+
 ## 2026-12-31（第一百六十三轮）：欠账登记成明账，门禁从今天起只许收紧
 
 ### 现象：门禁要么立刻红一片，要么对新人毫无约束
@@ -38,6 +89,12 @@ E1 的判据拆成两段：
 
 第三条是关键：它证明的是「名单外的新欠账会被当场抓住」，也就是这道门禁唯一的用途。
 第一条不是「恰好都接上了」——旧代码原本就是红的，是明账把它变成了可接受的绿。
+
+### CI 实测
+
+run `52889834731`（head `4dfecad`）**success**：格式+静态+单测 **0:58**、A 段 **18:23**、
+B 段 **1:21:05**。第 60 步（现在跑 `--strict` + 明账断言）**success**，
+152~157 那几步静默脚本也都绿——明账没有把旧欠账变成噪声，`--strict` 也没有误伤既有判据。
 
 ### 动到的文件
 
