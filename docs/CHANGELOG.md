@@ -1,5 +1,58 @@
 # 变更记录
 
+## 2027-01-01（第一百六十七轮）：清账第三笔——账本自己哑了的脚本，接线还撞上「不能连跑」
+
+### 接线第一步不是 ensure，是等它真的 listen
+
+`verify-alert-sink-liveness.py`（账本自己哑了谁去喊人）清账时，第一版直接把
+`ensure()` 塞在 `Popen` 后面，一跑就红：
+
+```
+尺子自证失败：9099 上问不到 sink（端口没起？看 /tmp/yichen-sink-liveness.log）
+```
+
+`Popen` 返回不代表端口已经 bind。改成先轮询 `GET /` 直到 `pid == proc.pid` 再推哨兵，
+这一路才通。顺带证明 165 的收尾在"失败发生在 Popen 之后一瞬"时也管用——那次红完
+9099 是空的，没有孤儿。
+
+### 三处启动接线，一处留白
+
+`start_sink(logfile, out=OUT, guard=True)`：A0（首次起）、C1（拉回来）都推哨兵，
+**D1 给 `guard=False`**。D1 的前提是「新账本、计数从零起」，哨兵会打破它。
+
+留白不是猜的——D1 也接上跑了一次：干净窗口下**照样 8/8**，但 `Δrequests` 从 3 变成 7。
+当前判据用增量扣掉所以不红；哪天给 D1 加「窗口内零增长」这类判据就会红。所以这条
+写清楚：**留白不是修 bug**。
+
+### 撞上的真问题：这个脚本不能连跑
+
+清账过程中连着跑了三次，第二次开始红，红的还不是 D1：
+
+| 跑法 | B1（活着时三条规则都不响） | D1 | 说明 |
+| --- | --- | --- | --- |
+| 干净环境第一次 | PASS | PASS | 8/8，D1 闸门 Δrequests=3 |
+| 紧接着第二次（隔 2 分钟） | **FAIL**：WriteFailing=True | **FAIL**：群里=0 | 上一轮 D1 造的 3 次写失败还在 `increase[10m]` 窗口里 |
+| 隔 10 分钟再跑 | PASS | PASS | 8/8，Δrequests 回到 3 |
+
+第二行有两个叠加原因：写失败进了 10 分钟 increase 窗口，B1 阶段 `YichenAlertSinkWriteFailing`
+就已经 firing 并投递过；AM 的 `repeat_interval: 1h` 让 D1 阶段不再新投一次，于是
+`BOT.hits` 增量为 0 → D1 判"没人知道"。**都是脚本自己的上一次留下的，不是被测组件的问题。**
+
+所以跑这个脚本两次之间要空 10 分钟以上；CI 每次都是全新 runner，不受影响。
+
+### 实测与明账
+
+- 接线后（干净窗口）：8/8 通过，A0「账本 2 行、records_total 从 1 涨到 2」（哨兵 1 行 + 探针 1 行）
+- `verify-sink-selfcheck.py --strict`：8/8 通过，**19 个脚本起了 sink、9 个在明账里、0 个不在**
+- 明账 10 → 9（去掉 `verify-alert-sink-liveness.py`）
+
+### 动到的文件
+
+`scripts/verify-alert-sink-liveness.py`（`import sink_guard`、`start_sink(..., guard=True)`
++ 等 listen 再自证、D1 传 `guard=False` 并写清留白理由）、
+`scripts/verify-sink-selfcheck.py`（明账 10→9）、`docs/design/unguarded-sink-ledger.md`
+（补"先看这条用例测的是什么"）、`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
 ## 2027-01-01（第一百六十六轮）：清账第二笔——接收端轮转，行数判据也得认得出哨兵
 
 ### 接线不是加一行：这个脚本的判据是「行数」
@@ -44,6 +97,13 @@
 （`import sink_guard`、`start()` 里 `ensure(..., proc=proc)`、`all_lines()` 剔哨兵行）、
 `scripts/verify-sink-selfcheck.py`（明账 11→10）、`docs/design/unguarded-sink-ledger.md`
 （清账规则补"先看判据吃的是什么"一条）、`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
+### CI 实测
+
+run `53089636499`（`83ce628`）：**success**——格式 + 静态 + 单测 0:58（7/8）、
+集成 A 18:05（42/44）、集成 B 1:21:15（70/74）。这一轮改到的两处在 CI 上都 green：
+「接收端落盘到点轮转（且轮转不丢记录）」success、「接收端到底记没记账」success
+（第 60 步 `--strict`，此时明账 10、0 个不在）。
 
 ## 2026-12-31（第一百六十五轮）：尺子响的那一路，也得验过；响的时候不许留垃圾
 
