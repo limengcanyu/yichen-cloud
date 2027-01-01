@@ -275,7 +275,7 @@ def start_sink():
                 # 后面所有"收到几条"都会读成 0（那不是静默生效，是账记错了地方）。
                 if proc.poll() is not None:
                     raise SystemExit("sink 端口通着但不是我这个进程（它已退出），看 " + ARGS.sink_log)
-                sink_guard.ensure(ARGS.sink_port, ARGS.out, log_hint=ARGS.sink_log)
+                sink_guard.ensure(ARGS.sink_port, ARGS.out, log_hint=ARGS.sink_log, proc=proc)
                 return proc
         time.sleep(0.25)
     raise SystemExit("sink 起不来，看 " + ARGS.sink_log)

@@ -110,17 +110,36 @@ def strip_guard(records):
     return keep
 
 
-def ensure(port, out=None, timeout=5.0, log_hint=""):
-    """推一条哨兵并等它落盘；失败抛 SystemExit（脚本整体判红，而不是带着假数继续跑）。"""
+def ensure(port, out=None, timeout=5.0, log_hint="", proc=None):
+    """推一条哨兵并等它落盘；失败抛 SystemExit（脚本整体判红，而不是带着假数继续跑）。
+
+    `proc` 是调用方刚起的那个 sink。**失败时先把它收掉**再抛：不传的话，尺子一响
+    就把一个占着端口的孤儿留在地上，后面每一步都要先手工清端口（第一百六十五轮实测：
+    连跑五个脚本、五次强制失败，留下了五个孤儿）。
+    """
+
+    def _fail(message):
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                proc.kill()
+        raise SystemExit(message)
+
+    if os.environ.get("SINK_GUARD_FORCE_FAIL"):
+        # 反证开关：尺子照常该响的时候，脚本到底会不会红？
+        # 把它接在脚本里只是"加了控制"，控制**响**的那一路没人验过——这个开关就是验它。
+        _fail("尺子自证失败：SINK_GUARD_FORCE_FAIL=1 强制失败（反证用，不是真故障）")
     _SEQ[0] += 1
     tag = "{}-{}-{}".format(MARK, os.getpid(), _SEQ[0])
     snap = health(port) if _busy(port) else None
     if snap is None:
-        raise SystemExit("尺子自证失败：{} 上问不到 sink（端口没起？看 {}）".format(port, log_hint or "sink 日志"))
+        _fail("尺子自证失败：{} 上问不到 sink（端口没起？看 {}）".format(port, log_hint or "sink 日志"))
     target = out or snap.get("out") or ""
     status = _push(port, tag)
     if status != 200:
-        raise SystemExit("尺子自证失败：哨兵被拒（HTTP {}，端口 {}，out {}）".format(status, port, target))
+        _fail("尺子自证失败：哨兵被拒（HTTP {}，端口 {}，out {}）".format(status, port, target))
     deadline = time.time() + timeout
     while time.time() < deadline:
         if target:
@@ -132,7 +151,7 @@ def ensure(port, out=None, timeout=5.0, log_hint=""):
             except OSError:
                 pass
         time.sleep(0.1)
-    raise SystemExit(
+    _fail(
         "尺子自证失败：推了一条（端口 {} 回 200），但 {} 里没有它（现有 {} 行）——"
         "这种时候「群里 0 条」什么都没证明，先查 {} 是不是没起来".format(
             port, target or "out 不明", _lines(target) if target else -1,

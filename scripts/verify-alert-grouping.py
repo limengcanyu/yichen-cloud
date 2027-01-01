@@ -177,7 +177,7 @@ def ensure_sink(rounds=3):
         for _ in range(20):
             reply = sink_reply()
             if reply and reply.get("pid") == proc.pid:
-                sink_guard.ensure(SINK_PORT, SINK_OUT, log_hint="sink 的 stdout/stderr 已丢弃")
+                sink_guard.ensure(SINK_PORT, SINK_OUT, log_hint="sink 的 stdout/stderr 已丢弃", proc=proc)
                 own_sink.append(proc.pid)
                 return True
             if proc.poll() is not None:

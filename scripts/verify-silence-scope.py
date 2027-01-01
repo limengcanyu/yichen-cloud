@@ -265,7 +265,7 @@ def start_sink():
                 # 端口通不等于那是我这个进程（152 的第三个坑）
                 if proc.poll() is not None:
                     raise SystemExit("sink 端口通着但不是我这个进程（它已退出），看 " + ARGS.sink_log)
-                sink_guard.ensure(ARGS.sink_port, ARGS.out, log_hint=ARGS.sink_log)
+                sink_guard.ensure(ARGS.sink_port, ARGS.out, log_hint=ARGS.sink_log, proc=proc)
                 return proc
         time.sleep(0.25)
     raise SystemExit("sink 起不来，看 " + ARGS.sink_log)
