@@ -35,6 +35,8 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+import sink_guard
+
 DEFAULT_AM = os.environ.get("AM", "http://127.0.0.1:9093")
 DEFAULT_YML = os.environ.get(
     "AM_YML", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -133,6 +135,9 @@ def start_sink():
         reply = sink_reply()
         if reply and reply.get("pid") == proc.pid:
             own_sink.append(proc.pid)
+            # 尺子自证：端口归自己了，还得真能记下一条——后面「坏配置下仍能收告警」
+            # 是按 alertname 找这一条（saw_alert），哨兵的名字不同，不会混进去。
+            sink_guard.ensure(SINK_PORT, out=out, proc=proc)
             return out
         if proc.poll() is not None:
             return None
