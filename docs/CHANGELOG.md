@@ -22,6 +22,16 @@
 - `verify-sink-selfcheck.py --strict`：8/8 通过，**19 个脚本起了 sink、7 个在明账里、0 个不在**
 - 明账 8 → 7（去掉 `verify-alertmanager-config-guard.py`）
 
+### CI 实测（run `53111694866`，head `d75fe4c`，success）
+
+三 job 全 green：`格式 + 静态检查 + 单测` 0:50、`集成验证 A · 业务链路` 18:14、
+`集成验证 B · 调度 · 告警 · 故障注入` 1:20:55，整 run 1:22:30。
+
+关键两步：CI 里「改坏配置会不会把告警改哑（reload 被拒 · 旧配置还在跑 · 通道仍能收）」
+success —— 这一步现在跑的就是接好线的配置守卫，多推的那条哨兵没有把它的判据搞乱；
+第 60 步「接收端到底记没记账（`--strict` + 明账断言）」success —— 明账收到 7 之后，
+`个在明账里，0 个不在` 这句仍然成立。
+
 ### 动到的文件
 
 `scripts/verify-alertmanager-config-guard.py`（`import sink_guard`、`start_sink()` 在
