@@ -1,5 +1,33 @@
 # 变更记录
 
+## 2027-01-01（第一百六十九轮）：清账第五笔——改配置的脚本，先带着尺子把接收端验一遍
+
+### 这一笔多一个风险：它会动配置、也会抢端口
+
+`verify-alertmanager-config-guard.py`（改坏了配置谁来拦）验的是 `/-/reload` 语义：
+把 `alertmanager.yml` 原地写坏、reload 必须 400+、旧配置继续跑、还原后 reload 回 200。
+它在动手之前会先起一个接收端 —— 而且**会把 9099 上现有的 sink 杀掉**（要独占端口）。
+这些是既有行为，没动。
+
+接线位置选在"端口确实归自己"之后（`reply["pid"] == proc.pid`），推一条哨兵再往下走。
+它的 D 项「坏配置下仍能收告警」是按 `alertname` 找那条探针（`saw_alert`），哨兵的名字
+是 `YichenSinkGuard`，不会混进判据；`ensure()` 等到哨兵真落盘才返回，本身就是
+"这个接收端确实在记账"的证据。
+
+### 实测
+
+- 接线后正跑：**6/6 通过**（A 基线 / B 坏配置被拒 500 / C 旧配置还在跑 /
+  D 坏配置下仍能收 / E 还原后 reload 200 / F 文件字节已还原）
+- 跑完 `deploy/alertmanager/alertmanager.yml` 的 `git status` 是干净的（sha 回到 `49cb3d1f`）
+- `verify-sink-selfcheck.py --strict`：8/8 通过，**19 个脚本起了 sink、7 个在明账里、0 个不在**
+- 明账 8 → 7（去掉 `verify-alertmanager-config-guard.py`）
+
+### 动到的文件
+
+`scripts/verify-alertmanager-config-guard.py`（`import sink_guard`、`start_sink()` 在
+pid 对上之后 `ensure(..., proc=proc)`）、`scripts/verify-sink-selfcheck.py`（明账 8→7）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
 ## 2027-01-01（第一百六十八轮）：清账第四笔——判据本来就有记号，哨兵自己会被挡在外面
 
 ### 这一笔不需要过滤，但要说清为什么

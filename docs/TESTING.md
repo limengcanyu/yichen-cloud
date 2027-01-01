@@ -6866,6 +6866,21 @@ CI 的第 60 步跑 `--strict`，并额外断言日志里出现 `个在明账里
 这两个在本机缺真实容器栈，只能靠 CI 的对应步骤验证。清账时不要因为「本机跑不动」
 就把它们从明账里删掉：接线对不对由 CI 说话，不是由本机跑没跑说话。
 
+## 改配置的脚本：先带着尺子把接收端验一遍（配置守卫）
+
+`verify-alertmanager-config-guard.py` 会原地写坏 `alertmanager.yml` 再 reload，动手前先起
+接收端——它会**杀掉 9099 上现有的 sink**（既有行为，独占端口）。接线点在"端口确实归自己"
+之后：`reply["pid"] == proc.pid` 时推哨兵，`ensure()` 返回即代表这个接收端真在记账。
+
+判据是按 `alertname` 找探针（`saw_alert`），哨兵叫 `YichenSinkGuard`，不会混进去。
+
+跑完要看两件事：
+
+```
+python3 scripts/verify-alertmanager-config-guard.py    # 6/6，rc=0
+git status --short deploy/alertmanager/alertmanager.yml # 必须是空的（sha 回 49cb3d1f）
+```
+
 ## 判据自己有记号时，接线不用加过滤（一次故障风暴）
 
 `sink_records(out, run)` 只数 `labels.run == 本轮记号` 的行，所以哨兵落进去也数不着。
