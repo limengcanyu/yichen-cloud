@@ -383,6 +383,7 @@ python3 scripts/verify-alert-delivery-retry.py                # 接收端不在�
 python3 scripts/verify-alert-time-format.py                  # 群文案的「开始于」时区：UTC 原串 → 北京时间 + 标注，TZ=UTC 下也不漂，别人的恢复页不许被当成我的（9 项，15 秒，不动容器）
 python3 scripts/verify-sink-selfcheck.py --strict                # 群里的条数是不是真的：先推一条证明接收端真落盘，哑 sink 与自报 records 都要识破；E1 带明账判红，名单外的新欠账当场抓（8 项，3 秒，不动容器）
 python3 scripts/sink_guard.py --port 9099                      # 尺子自证器单跑：往 9099 推一条哨兵，等它真落进 jsonl；端口通但不写盘就会 SystemExit（2 秒）
+SINK_GUARD_FORCE_FAIL=1 python3 scripts/verify-alert-grouping.py # 反证：让尺子在推哨兵前直接失败——脚本必须红，且跑完 9099 是空的（失败前先收掉自己起的 sink）
 python3 scripts/verify-alert-message-budget.py                 # 消息预算口径：头行/尾行也算进 --max-chars，长标签封顶，单条超预算给「已截断」（8 项，10 秒，不动容器）
 python3 scripts/verify-alert-forward-delivery.py              # 适配器怎么回 AM：双渠道都发、业务码非 0 回 502（AM 才会重试）、部分失败点名已成功者（9 项，6 秒，不动容器）
 python3 scripts/verify-alert-forward-dedupe.py                # 同一页重推：按渠道去重、只记成功、失败不挡重试（11 项，4 秒，不动容器）

@@ -1,5 +1,58 @@
 # 变更记录
 
+## 2026-12-31（第一百六十五轮）：尺子响的那一路，也得验过；响的时候不许留垃圾
+
+### 现象：接线加了，但「它响的时候脚本会红」从没验过
+
+162~164 一直在做接线：起完 sink 推一条哨兵、等它落盘。可这些都是**尺子不响**的情形。
+尺子真响的时候（sink 不记账），脚本到底会不会红？没人验过——接线可能只是白加。
+
+加一个反证开关先验这件事：`SINK_GUARD_FORCE_FAIL=1` 让 `ensure()` 在推哨兵之前直接
+`SystemExit`。五个已接线的脚本一跑，全是 rc=1、各打一条「尺子自证失败」——这一路是通的。
+
+### 但它立刻暴露了第二个问题：每响一次，地上多一个孤儿
+
+```
+verify-silence-swallows-recovery.py rc=1 尺子文案=1
+   清理遗留 sink 84115
+verify-silence-not-yet.py rc=1 尺子文案=1
+   清理遗留 sink 84125
+...
+```
+
+`ensure()` 抛 `SystemExit` 是从脚本中间跳出去的，脚本自己的收尾（`stop_sink()`）根本没跑，
+于是刚起的那个 sink 继续占着 9099。连跑五个、五次强制失败，留下五个孤儿，全靠手工
+`lsof` + `ps` 确认身份再 kill。放到 CI 里就是：某一步的尺子一响，**后面每一步都以
+「9099 被占用」红**，而真正的根因只有第一处。
+
+### 改法：尺子响之前，先把自己起的那个收掉
+
+`ensure(port, out=None, timeout=5.0, log_hint="", proc=None)`：调用方把刚起的
+`Popen` 传进来；失败路径统一走 `_fail()`——先 `terminate()` + `wait(5)`（不行再 `kill()`），
+再抛原来的那句话。七个调用点（四个静默脚本 + for-window + grouping + grouping-resolved）
+都补了 `proc=proc`。
+
+### 实测
+
+| 跑法 | 结果 |
+| --- | --- |
+| 修前：五个脚本各跑一次 `SINK_GUARD_FORCE_FAIL=1` | 5×rc=1、5 条尺子文案，**留下 5 个孤儿**（逐个手清，`/tmp/n-*.force.log`） |
+| 修后：同五个脚本同顺序再跑一遍 | 5×rc=1、5 条尺子文案，**每次跑完 9099 都是空的**（`/tmp/o-*.force.log`） |
+| 正路回归：`verify-alert-grouping.py` | 6/6（`/tmp/o-group.log`） |
+| 正路回归：`verify-alert-silence.py` | 8/8（`/tmp/o-silence.log`） |
+
+正路与反证是同一批脚本、同一台机器，唯一差别就是那把开关；孤儿数量 5 → 0 也是同一套
+计数（每跑完一次就 `lsof` 看一眼 9099）。
+
+### 动到的文件
+
+`scripts/sink_guard.py`（`SINK_GUARD_FORCE_FAIL` 开关、`ensure(..., proc=None)`、`_fail()`）、
+`scripts/verify-alert-silence.py`、`scripts/verify-silence-not-yet.py`、
+`scripts/verify-silence-scope.py`、`scripts/verify-silence-swallows-recovery.py`、
+`scripts/verify-alert-for-window.py`、`scripts/verify-alert-grouping.py`、
+`scripts/verify-alert-grouping-resolved.py`（各补 `proc=proc`）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`、`README.md`。
+
 ## 2026-12-31（第一百六十四轮）：清账第一笔——接线不只是加一行
 
 ### 现象：有的脚本数的是「落了几行」，哨兵会多一条
