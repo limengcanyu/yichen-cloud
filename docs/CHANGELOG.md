@@ -1,5 +1,44 @@
 # 变更记录
 
+## 2027-01-01（第一百六十八轮）：清账第四笔——判据本来就有记号，哨兵自己会被挡在外面
+
+### 这一笔不需要过滤，但要说清为什么
+
+`verify-alert-storm.py`（一次故障风暴群里收几条）判的是「接收端落盘几次」：A2 要 30 次、
+D2 要 1 次。看着和上上轮的轮转一样脆，其实不一样——它的落盘判据是
+`sink_records(out, run)`：**只数 `labels.run == 本轮记号` 的行**。哨兵不带 `run`，
+落进去也数不着。
+
+所以这一笔接线只加 `ensure(..., proc=proc)`，不加 `strip_guard`、不加 `is_guard_line`。
+这是清账的第三类：**判据自己带记号**。
+
+### 证据（不是推断）
+
+带 `--keep-logs` 跑完，直接数落盘文件（`/tmp/yichen-storm.jsonl`）：
+
+| 数 | 值 |
+| --- | --- |
+| 文件总行数 | 64 |
+| 其中 `alertname=YichenSinkGuard` 的行 | **1** |
+| `run=storm-split-140912` 的行 | 30（A2 要 30） |
+| `run=storm-merge-140912` 的行 | 30（这一组 30 条挤成 1 页） |
+
+哨兵确实落进去了，而 A2/D2 的数一个没变——说明挡它的是判据里的 `run` 过滤，
+不是事后剔除。
+
+### 实测与明账
+
+- 接线后正跑：**9/9 通过**（A1/A2/B1/C1/E1/D1/D2/D3/D4）
+- `verify-sink-selfcheck.py --strict`：8/8 通过，**19 个脚本起了 sink、8 个在明账里、0 个不在**
+- 明账 9 → 8（去掉 `verify-alert-storm.py`）
+
+### 动到的文件
+
+`scripts/verify-alert-storm.py`（`import sink_guard`、`start_sink()` 在 `wait_http` 之后
+`ensure(..., proc=proc)`）、`scripts/verify-sink-selfcheck.py`（明账 9→8）、
+`docs/design/unguarded-sink-ledger.md`（三类的实证：记号 / dict / 行 / 留白）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
 ## 2027-01-01（第一百六十七轮）：清账第三笔——账本自己哑了的脚本，接线还撞上「不能连跑」
 
 ### 接线第一步不是 ensure，是等它真的 listen
@@ -52,6 +91,13 @@
 + 等 listen 再自证、D1 传 `guard=False` 并写清留白理由）、
 `scripts/verify-sink-selfcheck.py`（明账 10→9）、`docs/design/unguarded-sink-ledger.md`
 （补"先看这条用例测的是什么"）、`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
+### CI 实测
+
+run `53098265422`（`b923a8a`）：**success**——格式 + 静态 + 单测 1:21（7/8）、
+集成 A 17:04（42/44）、集成 B 1:20:47（70/74）。这一轮改的脚本对应步骤
+「账本自己哑了谁去喊人（真停一次 · 能收不能写）」success 6:37。CI 每次都是新 runner，
+所以本地那条"不能连跑"的坑在 CI 上不会出现（`increase[10m]` 里没有上一轮的写失败）。
 
 ## 2027-01-01（第一百六十六轮）：清账第二笔——接收端轮转，行数判据也得认得出哨兵
 

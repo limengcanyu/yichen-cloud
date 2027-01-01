@@ -101,6 +101,17 @@ F1 21 行，三项直接红。这种"反证真的红"的结果要写进 CHANGELO
    会让**下一次**运行的前几项红（还会叠加 AM `repeat_interval: 1h` 不再重投）。两次之间
    空 10 分钟以上；CI 用新 runner 不受影响。
 
+### 四档总结（截至第一百六十八轮）
+
+| 判据形态 | 接线后要不要额外处理 | 实例 |
+| --- | --- | --- |
+| 按本轮记号过滤（`instance == 记号` / `labels.run == run`） | 什么都不用加 | for-window、grouping、storm |
+| 解析成 dict 再数 | `strip_guard(records)` | grouping-resolved（防御件） |
+| 直接数行字符串 | `is_guard_line(line)` | sink-rotate（真问题，退回就红） |
+| 用例本身测的是「没有发生」 | 不接（`guard=False`）并写清理由 | sink-liveness 的 D1 |
+
+同一档里也可能有"防御件"和"真问题"之分——差别不在档位，在**把处理退回去跑一遍会不会红**。
+
 ## 不做什么
 
 - 不在这轮批量接那 14 个脚本。它们各自的 `start_sink()` 形态不同（有 `(out, log)`、

@@ -6866,6 +6866,22 @@ CI 的第 60 步跑 `--strict`，并额外断言日志里出现 `个在明账里
 这两个在本机缺真实容器栈，只能靠 CI 的对应步骤验证。清账时不要因为「本机跑不动」
 就把它们从明账里删掉：接线对不对由 CI 说话，不是由本机跑没跑说话。
 
+## 判据自己有记号时，接线不用加过滤（一次故障风暴）
+
+`sink_records(out, run)` 只数 `labels.run == 本轮记号` 的行，所以哨兵落进去也数不着。
+这一类接线只加 `ensure(..., proc=proc)`，不加 `strip_guard`/`is_guard_line`。
+
+别用"看着像"来判断，要真数一遍：
+
+```
+python3 scripts/verify-alert-storm.py --keep-logs    # 9/9
+# 然后数 /tmp/yichen-storm.jsonl：总行 64、YichenSinkGuard 1 行、
+# run=storm-split-XXXX 恰好 30 行、run=storm-merge-XXXX 恰好 30 行
+```
+
+哨兵在文件里（1 行），而 A2=30、D2=1 一个没变——这就是"挡它的是判据、不是事后剔除"的
+证据。
+
 ## 起完要等它 listen，接完要知道它不能连跑（账本自己哑了）
 
 两个坑，都是清账时实测撞出来的，跟"接线加一行"的直觉相反。
