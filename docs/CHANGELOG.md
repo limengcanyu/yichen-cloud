@@ -1,5 +1,50 @@
 # 变更记录
 
+## 2027-01-01（第一百六十六轮）：清账第二笔——接收端轮转，行数判据也得认得出哨兵
+
+### 接线不是加一行：这个脚本的判据是「行数」
+
+接着清 163 立下的明账。这一笔挑的是 `verify-alert-sink-rotate.py`（接收端到上限就滚
+一份、份数受 `--keep` 限制、并发写不出半行）——它纯本地就能跑，不依赖 Prometheus 与容器栈。
+
+它的判据正好是最脆的那种：**分片行数之和必须等于发出去的条数**（C1），
+`--max-bytes 0` 时该是 60 行（A3），20 条并发该是 20 行（F1）。而 `ensure()` 会往
+同一个 `--out` 里塞一条哨兵——接上去之后，这三个数就都差一条。
+
+164 的 `strip_guard()` 吃的是**解析过的载荷列表**，这里读到的是**行字符串**，
+用不上。所以给 `sink_guard` 加了 `is_guard_line(line)`：解一行 JSON、按
+`payload.alertname == YichenSinkGuard` 认，解不开的行一律当普通行（坏行自有 C2 管）。
+
+### 实测：这次的反证是成立的
+
+| 跑法 | A3 | C1 | F1 | 结果 |
+| --- | --- | --- | --- | --- |
+| 接线 + 认哨兵 | 60 行 | 30 行 | 20 行 | 6/6 |
+| 把行过滤退回去（反证） | **61 行** | **31 行** | **21 行** | **3 项红、rc=1** |
+
+这跟 164 的 grouping 不一样：那一次 `strip_guard` 是防御件（退回去也照样绿，
+因为 grouping 按 fingerprint/页结构比，不吃总行数）。这一笔是真问题——不认哨兵，
+三项直接红，而且红的地方正好就是"差一条"。
+
+顺手把这个脚本也过了 165 的门：`SINK_GUARD_FORCE_FAIL=1` 跑一遍 → rc=1、一行尺子
+文案，跑完 9330 端口**没有被占**（`ensure` 在 `start()` 里面，`proc=proc` 传对了，
+这个形态下 165 的收尾也管用）。
+
+### 明账 11 → 10
+
+`KNOWN_UNGUARDED` 去掉 `verify-alert-sink-rotate.py`。`verify-sink-selfcheck.py --strict`：
+8/8 通过，**19 个脚本起了 sink、10 个在明账里、0 个不在名单**。
+
+`is_guard_line()` 纯函数 6/6：普通告警行 → False、哨兵行 → True、裸载荷（没
+`receivedAt` 包一层）→ True、半行坏 JSON → False、空行 → False、JSON 但不是对象 → False。
+
+### 动到的文件
+
+`scripts/sink_guard.py`（新增 `is_guard_line()`）、`scripts/verify-alert-sink-rotate.py`
+（`import sink_guard`、`start()` 里 `ensure(..., proc=proc)`、`all_lines()` 剔哨兵行）、
+`scripts/verify-sink-selfcheck.py`（明账 11→10）、`docs/design/unguarded-sink-ledger.md`
+（清账规则补"先看判据吃的是什么"一条）、`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
 ## 2026-12-31（第一百六十五轮）：尺子响的那一路，也得验过；响的时候不许留垃圾
 
 ### 现象：接线加了，但「它响的时候脚本会红」从没验过
