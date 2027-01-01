@@ -51,6 +51,8 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import sink_guard
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
 
@@ -240,12 +242,36 @@ class FakeBot(object):
             self.server.shutdown()
 
 
-def start_sink(logfile, out=OUT):
+def start_sink(logfile, out=OUT, guard=True):
+    """起一个接收端。`guard=True` 时起完就地自证一条（尺子不响后面数什么都不算）。
+
+    D1 那一次给 `guard=False`。那条用例的前提是「新账本、计数从零起」，哨兵会把它
+    打破（实测 Δrequests 3 → 7）。当前判据用增量扣掉，接了也能 8/8——所以这里是
+    **留白不是修 bug**：一旦将来给 D1 加「窗口内零增长」这类判据，接了就会红。
+    """
     proc = subprocess.Popen(
         [sys.executable, os.path.join(SCRIPTS, "alert-sink.py"),
          "--port", str(ARGS.port), "--out", out],
         stdout=open(logfile, "a"), stderr=subprocess.STDOUT)
     PROCS.append(proc)
+    if guard:
+        # 先等它真的 listen（Popen 返回时还没 bind），再推哨兵；否则尺子会报
+        # 「端口没起」——那不是被测组件的错。
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                raise SystemExit("尺子自证失败：接收端起不来（pid {} 已退出），看 {}".format(
+                    proc.pid, logfile))
+            try:
+                with urllib.request.urlopen(
+                        "http://127.0.0.1:{}/".format(ARGS.port), timeout=1) as resp:
+                    info = json.loads(resp.read().decode("utf-8"))
+                if info.get("pid") == proc.pid:
+                    break
+            except Exception:  # noqa: BLE001  拒连/超时都算"还没起"
+                pass
+            time.sleep(0.25)
+        sink_guard.ensure(ARGS.port, out=out, proc=proc, log_hint=str(logfile))
     return proc
 
 
@@ -498,7 +524,7 @@ def main():
     if not running or not stop_sink(running[-1]):
         bad("D1 能收不能写", "停不掉 C1 起的 sink（:{} 仍被占）—".format(ARGS.port))
         return finish()
-    d1_sink = start_sink(sink_log, out=OUT_D1)
+    d1_sink = start_sink(sink_log, out=OUT_D1, guard=False)
     got = wait_for(lambda: metrics() if metrics() else None, 25)
     if not got:
         bad("D1 能收不能写", "新的 sink 25 秒内 /metrics 读不出来（日志 {}）".format(sink_log))
