@@ -110,6 +110,23 @@ def strip_guard(records):
     return keep
 
 
+def is_guard_line(line):
+    """一行 jsonl（原始字符串）是不是哨兵。
+
+    `strip_guard()` 吃的是解析过的载荷列表，适合「读出来再判」的脚本；可有的脚本
+    直接把文件读成行、按**行数**做判据（接收端轮转就是：分片行数之和必须等于发出去
+    的条数）。那类判据里哨兵就是实实在在一行，只能按行认。解不开的行一律当普通行——
+    坏行自有别的判据管，这里不越权。
+    """
+    try:
+        record = json.loads(line)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    return is_guard(record.get("payload") or record)
+
+
 def ensure(port, out=None, timeout=5.0, log_hint="", proc=None):
     """推一条哨兵并等它落盘；失败抛 SystemExit（脚本整体判红，而不是带着假数继续跑）。
 

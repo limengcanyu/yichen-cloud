@@ -33,6 +33,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import sink_guard
+
 ROOT = Path(__file__).resolve().parents[1]
 SINK = ROOT / "scripts" / "alert-sink.py"
 SINK_OVERRIDE = None
@@ -85,6 +87,9 @@ def start(port, out, extra, logdir):
         try:
             info = get(port)
             if info.get("pid") == proc.pid:
+                # 尺子自证：这个端口的 sink 得真能记下一条，后面数分片才有意义。
+                # 哨兵会落进当前分片，`all_lines()` 会把它认出来剔掉（行数判据不许差一条）。
+                sink_guard.ensure(port, out=str(out), proc=proc)
                 return proc, info
         except (urllib.error.URLError, ConnectionError):
             pass
@@ -114,7 +119,8 @@ def shards(out, keep):
 
 
 def all_lines(out, keep):
-    return [line for _, lines in shards(out, keep) for line in lines if line.strip()]
+    return [line for _, lines in shards(out, keep) for line in lines
+            if line.strip() and not sink_guard.is_guard_line(line)]
 
 
 def main():
