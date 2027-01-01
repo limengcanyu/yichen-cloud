@@ -45,6 +45,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import sink_guard
+
 AM = "http://127.0.0.1:9093"
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -132,6 +134,10 @@ def start_sink(out: Path, log: Path) -> subprocess.Popen:
     if not wait_http(SINK_PORT, "/"):
         proc.kill()
         raise SystemExit("接收端起不来，看 " + str(log))
+    # 尺子自证：这个端口的接收端得真能记下一条，后面「落盘几次」才算得出来。
+    # 本脚本的判据都按 labels.run == 本轮记号 过滤（sink_records），哨兵不带 run，
+    # 不会混进 A2/D2 的数里。
+    sink_guard.ensure(SINK_PORT, out=str(out), proc=proc, log_hint=str(log))
     return proc
 
 

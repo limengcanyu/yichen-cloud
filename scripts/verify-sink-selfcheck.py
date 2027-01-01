@@ -216,7 +216,6 @@ KNOWN_UNGUARDED = {
     "verify-alert-delivery-retry.py",
     "verify-alert-delivery.py",
     "verify-alert-latency-budget.py",
-    "verify-alert-storm.py",
     "verify-alert-watchdog.py",
     "verify-alertmanager-config-guard.py",
     "verify-chain-coverage.py",
