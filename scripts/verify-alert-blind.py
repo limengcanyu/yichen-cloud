@@ -44,6 +44,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import sink_guard
+
 ROOT = Path(__file__).resolve().parent.parent
 SINK_PORT = 9099
 TOTAL = 8
@@ -221,6 +223,10 @@ def main() -> int:
     paused_svc = paused_prom = False
     try:
         sink = start_sink(out, sink_log)
+        # 尺子自证：后面每一项都在数「这个接收端收到几条」。它哑了，B2「群里是静默的」
+        # 会因为读到 0 条而漂亮地绿——这正是 161 踩过的形态。判据按 instance 过滤
+        # （只有 user-service:8201 算数），哨兵不带这个 instance；15 秒后下面还会清空落盘。
+        sink_guard.ensure(SINK_PORT, out=str(out), proc=sink)
         # 接收端刚起来时 Alertmanager 会重放上次没投成功的通知，等它们走完再记基线
         info("等 15s 让接收端把历史重放走完，然后清空落盘，只留本次实验的")
         time.sleep(15)
