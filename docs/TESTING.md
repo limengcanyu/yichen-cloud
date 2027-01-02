@@ -6866,6 +6866,41 @@ CI 的第 60 步跑 `--strict`，并额外断言日志里出现 `个在明账里
 这两个在本机缺真实容器栈，只能靠 CI 的对应步骤验证。清账时不要因为「本机跑不动」
 就把它们从明账里删掉：接线对不对由 CI 说话，不是由本机跑没跑说话。
 
+## 接线之前先看它自己有没有「等端口」（链路覆盖）
+
+`verify-chain-coverage.py` 的 `start_sink()` 原来只 `Popen` 就返回：它后面靠
+`wait_for(sink_alerts)` 慢慢轮询，从来不需要「接收端起来了」这件事被确认。接上尺子以后
+第一次跑就红：
+
+```
+尺子自证失败：9099 上问不到 sink（端口没起？看 sink 日志）
+```
+
+尺子一进门就问 `GET /`，撞上空窗就判红——报的是「起晚了」，不是「哑了」。
+
+所以接线前要先确认目标脚本「端口已归自己」：
+
+```
+snap = sink_guard.health(port)
+if snap and snap.get("pid") == proc.pid:   # pid 对上才算归自己
+```
+
+`start_sink()` 里补了这段等待（最多 10 秒，进程先退就把退出码与日志路径打出来），
+之后 D1 才有意义。
+
+另一个坑是基线：D1 要等 `AM` 里那条 `YichenAlertForwardDown` 清掉，才能说「这次的
+`startsAt` 是 kill 引发的」。`am_has()` 读不到时返回 `None`、判据要的是严格 `False`，
+所以 AM 掉线时脚本会红——这是对的，不要改成「读不到就当没有」。
+
+```
+python3 scripts/verify-chain-coverage.py --static-only   # 6/6，几秒
+python3 scripts/verify-chain-coverage.py                 # 7/7，要 Prometheus + AM 都在
+SINK_GUARD_FORCE_FAIL=1 python3 scripts/verify-chain-coverage.py   # rc=1 且 9099/9100 都空闲
+```
+
+跑完查三件：`lsof -nP -iTCP:9099 -sTCP:LISTEN` 为空、`9100` 为空、
+`ps -ax | grep -c "[a]lert-sink.py"` 为 0。
+
 ## 改配置的脚本：先带着尺子把接收端验一遍（配置守卫）
 
 `verify-alertmanager-config-guard.py` 会原地写坏 `alertmanager.yml` 再 reload，动手前先起

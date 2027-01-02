@@ -1,5 +1,68 @@
 # 变更记录
 
+## 2027-01-02（第一百七十轮）：清账第六笔——它自己的 sink 起得比尺子慢
+
+### 这一笔是本机第一次真跑
+
+`verify-chain-coverage.py`（链路上还有哪一跳没人看）在明账里待了好几轮，一直是
+「本机缺 Prometheus 就跳过、只靠 CI」。今天本机 `prometheus` 与 `alertmanager` 都在
+（`/-/ready` 200，28 条规则已加载），于是有机会真跑一遍——也才有机会发现接线前的那个空窗。
+
+接线点在 `start_sink()` 之后：`ensure(ARGS.sink_port, out=SINK_OUT, proc=sink_proc)`。
+它的 D1 判据是 `alertname == YichenAlertForwardDown` 且 `startsAt` 晚于 kill 时刻，
+哨兵（`YichenSinkGuard`）不会混进去，所以**不需要 `strip_guard`**。
+
+### 第一次跑就红在尺子上：`9099 上问不到 sink`
+
+```
+尺子自证失败：9099 上问不到 sink（端口没起？看 sink 日志）
+```
+
+根因不在尺子：这个脚本的 `start_sink()` 只 `Popen`，从不等到端口可用；它后面靠
+`wait_for(sink_alerts)` 慢慢轮询，所以历来不需要「起来」这件事被确认。而 `ensure()`
+一进门就问 `GET /`，撞上空窗就判红。
+
+修法照其它脚本的既有范式：`start_sink()` 里等到 `health(port)["pid"] == proc.pid`
+（最多 10 秒），进程先退就直接把退出码和日志路径打出来。尺子现在不会再把「起晚了」
+说成「哑了」。
+
+### 第二次红在基线：AM 在那 180 秒里掉了
+
+修完端口等待，D1 又红了一次，但这次红得对：
+
+```
+D1 适配器死了会被喊 — 基线不干净：180 秒内 AM 里 YichenAlertForwardDown 没清掉（或读不到 AM）
+```
+
+排查发现 `yichen-cloud-alertmanager-1` 在本轮中途 `Exited (255)`（`prometheus` 早前也是
+同样的 255）。`am_has()` 把「读不到」返回 `None`、判据要的是严格的 `False`，所以不掉进
+「读不到=没有」的假绿——这正是 136 那条注释想要的。把容器拉回来、AM 状态为空（alerts 不
+持久化）后重跑，基线立刻干净。
+
+### 实测
+
+| 跑法 | 结果 |
+| --- | --- |
+| `--static-only` | 6/6（A1/A2/B1/B2/B3/C1） |
+| 第一次完整跑 | 6/7，尺子红（`9099 上问不到 sink`）——`start_sink` 不等端口 |
+| 补了端口等待后再跑 | 6/7，D1 红在「基线不干净」——AM 容器 `Exited (255)` |
+| AM 拉回来后重跑 | **7/7**，D1 收到 `startsAt=2027-01-02T01:50:41.057Z` 的 `YichenAlertForwardDown`，跑完 9099 空闲 |
+| 反证 `SINK_GUARD_FORCE_FAIL=1` | rc=1、一条「尺子自证失败」、9099/9100 都空闲、残留 `alert-sink.py` 进程 **0** 个 |
+| `verify-sink-selfcheck.py --strict` | 8/8，19 个脚本起了 sink、**6 个在明账里、0 个不在** |
+
+### 环境插曲（如实记）
+
+本轮 `prometheus` 与 `alertmanager` 各 `Exited (255)` 一次，都靠 `docker start` 拉回；
+两个容器在 `docker stats` 里分别顶到 314MiB/448MiB 与 52MiB/128MiB 的上限附近。
+这不是脚本能修的东西，但它决定了「本机能不能跑完 D1」——所以基线不干净时脚本宁红，
+也不拿「AM 读不到」当「没有」。
+
+### 动到的文件
+
+`scripts/verify-chain-coverage.py`（`import sink_guard`、`start_sink()` 等端口归自己、
+`ensure(..., proc=proc)`）、`scripts/verify-sink-selfcheck.py`（明账 7→6）、
+`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
 ## 2027-01-01（第一百六十九轮）：清账第五笔——改配置的脚本，先带着尺子把接收端验一遍
 
 ### 这一笔多一个风险：它会动配置、也会抢端口
