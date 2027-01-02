@@ -46,6 +46,8 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import sink_guard
+
 AM = os.environ.get("AM", "http://127.0.0.1:9093")
 SINK_PORT = int(os.environ.get("SINK_PORT", "9099"))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -360,7 +362,14 @@ def run():
     if not start_sink(out_path):
         bad("D 接收端起不来", "9099 起不来，后续无法判定")
         return
+    # 「接收端起好」= start_sink 返回这一刻。started_at 必须取在 ensure 之前：
+    # ensure 要推一条哨兵再等它落盘，最长 5 秒；取在后面会让 E 的 lag 变成负数
+    # （实测 -1 秒，恰好压在 -5 的下限边上），那是把自证窗口算成了负延迟。
     started_at = datetime.now()
+    # 尺子自证：D 的判据是"补投到了"，前提是这个接收端真在记账。它哑了，
+    # D 会红成"告警真的丢了"、F 会绿成"接收端不在期间没有落盘"——两句都不是真的。
+    # 判据按 probe 标签认领（哨兵没有 probe），所以哨兵不会混进 D/D2/E/F。
+    sink_guard.ensure(SINK_PORT, out=str(out_path), proc=sink_proc)
     info("接收端已就绪，等 Alertmanager 下一轮重试（group_interval 30s）")
     hit = wait_ours(PROBE_ALERT, tag_a)
     if hit:

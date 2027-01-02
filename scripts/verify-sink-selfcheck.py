@@ -212,7 +212,6 @@ def start_dumb(port):
 # 门禁只允许「名单里的欠账减少」，不允许出现名单外的新欠账——新写的脚本
 # 起完 sink 就得推一条哨兵，否则 E1 直接红。每接好一个，就从这里删一个。
 KNOWN_UNGUARDED = {
-    "verify-alert-delivery-retry.py",
     "verify-alert-delivery.py",
     "verify-alert-latency-budget.py",
     "verify-http5xx-by-uri.py",
