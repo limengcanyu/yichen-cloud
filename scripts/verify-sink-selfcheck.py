@@ -217,7 +217,6 @@ KNOWN_UNGUARDED = {
     "verify-alert-delivery.py",
     "verify-alert-latency-budget.py",
     "verify-alert-watchdog.py",
-    "verify-chain-coverage.py",
     "verify-http5xx-by-uri.py",
 }
 

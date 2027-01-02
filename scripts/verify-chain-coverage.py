@@ -44,6 +44,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import sink_guard
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
 PROM_YML = os.path.join(ROOT, "deploy", "prometheus", "prometheus.yml")
@@ -330,7 +332,19 @@ def start_sink(port):
          "--port", str(port), "--out", SINK_OUT, "--max-bytes", "0"],
         stdout=open(SINK_LOG, "w"), stderr=subprocess.STDOUT)
     PROCS.append(proc)
-    return proc
+    # 等端口真的归自己：`sink_guard.ensure()` 一进门就问 `GET /`，慢启动时会扑空，
+    # 报成"9099 上问不到 sink"——那是它起晚了，不是它哑了。pid 对上才算归自己。
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            raise SystemExit("接收端没起来（退出码 {}），看 {} 与 {}".format(
+                proc.returncode, SINK_LOG, SINK_OUT))
+        snap = sink_guard.health(port)
+        if snap and snap.get("pid") == proc.pid:
+            return proc
+        time.sleep(0.2)
+    raise SystemExit("10 秒内 :{} 没归到新起的接收端（pid {}），看 {}".format(
+        port, proc.pid, SINK_LOG))
 
 
 def start_forward(port, bot_port):
@@ -469,7 +483,10 @@ def main():
         return finish()
     require_free(ARGS.sink_port, "落盘接收端")
     require_free(ARGS.fwd_port, "群适配器")
-    start_sink(ARGS.sink_port)
+    sink_proc = start_sink(ARGS.sink_port)
+    # 尺子自证：D1 要等"kill 之后落盘了一条"，这个等待只有接收端真在记账才算数。
+    # 判据按 alertname == YichenAlertForwardDown 过滤，哨兵（YichenSinkGuard）不会混进去。
+    sink_guard.ensure(ARGS.sink_port, out=SINK_OUT, proc=sink_proc)
     forward = start_forward(ARGS.fwd_port, ARGS.bot_port)
     info("sink :{} 与适配器 :{} 起来了；适配器被 kill 后由它自己的 up 规则喊".format(
         ARGS.sink_port, ARGS.fwd_port))
