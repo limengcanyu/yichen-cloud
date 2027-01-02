@@ -50,6 +50,16 @@ D1 适配器死了会被喊 — 基线不干净：180 秒内 AM 里 YichenAlertF
 | 反证 `SINK_GUARD_FORCE_FAIL=1` | rc=1、一条「尺子自证失败」、9099/9100 都空闲、残留 `alert-sink.py` 进程 **0** 个 |
 | `verify-sink-selfcheck.py --strict` | 8/8，19 个脚本起了 sink、**6 个在明账里、0 个不在** |
 
+### CI 实测（run `53232268363`，head `801e4e2`，success）
+
+三 job 全 green：`格式 + 静态检查 + 单测` 1:08、`集成验证 A · 业务链路` 17:43、
+`集成验证 B · 调度 · 告警 · 故障注入` 1:21:26，整 run 1:22:59。
+
+本轮接线的那一步 `链路上每一跳都要有人看（up 覆盖审计 · 真 kill 一次）` success——
+它现在起完 sink 会先让尺子验一条，再往下等 kill 引发的那条；
+第 60 步 `接收端到底记没记账（--strict + 明账断言）` 也 success，明账 6 之后
+`个在明账里，0 个不在` 仍成立。
+
 ### 环境插曲（如实记）
 
 本轮 `prometheus` 与 `alertmanager` 各 `Exited (255)` 一次，都靠 `docker start` 拉回；
