@@ -6866,6 +6866,40 @@ CI 的第 60 步跑 `--strict`，并额外断言日志里出现 `个在明账里
 这两个在本机缺真实容器栈，只能靠 CI 的对应步骤验证。清账时不要因为「本机跑不动」
 就把它们从明账里删掉：接线对不对由 CI 说话，不是由本机跑没跑说话。
 
+## 接收端不光是被测对象，它自己也是尺子（心跳那一路）
+
+`verify-alert-watchdog.py` 的 C1/C2 数 `:9101` 上的心跳条数与新鲜度，C3 数 `:9099` 上
+「心跳 0 条」。这两个接收端哑掉时，红绿都会说反话：
+
+- `:9101` 哑 → C1 报「心跳没来」，把一个接收端故障说成链路故障；
+- `:9099` 哑 → C3 读到 0 行，漂亮地绿——161 的假绿形态。
+
+所以两条 `ensure()` 各紧跟自己的 `start_sink()`：
+
+```
+beat_proc = start_sink(ARGS.beat_port, ...)
+sink_guard.ensure(ARGS.beat_port, out=ARGS.beat_out, proc=beat_proc)
+sink_proc = start_sink(ARGS.sink_port, ...)
+sink_guard.ensure(ARGS.sink_port, out=ARGS.sink_out, proc=sink_proc)
+```
+
+判据不吃哨兵：`heartbeats()` 只认领 `alertname=YichenWatchdog` 且 instance 为空；
+脚本在起完 18 秒后还会把两个落盘文件清空。
+
+### 有 finally 兜底的脚本，`proc=` 是第二道保险
+
+同一轮量了一次差别：把顺序改成「两个接收端都起完再验」，再跑
+`SINK_GUARD_FORCE_FAIL=1`，**同样不留孤儿**——因为这个脚本自带
+`finally: stop_sinks()`；165 里那五个脚本没有兜底，才一次留下 5 个占着 9099 的孤儿。
+
+结论：清账时先 grep `finally`，再决定 `proc=` 是「必需品」还是「保险」。两种都该传，
+但别把「已经不会漏」的地方当成 bug 去反复改。
+
+```
+python3 scripts/verify-alert-watchdog.py --yes                       # 12/12，会 pause/unpause Prometheus 105 秒
+SINK_GUARD_FORCE_FAIL=1 python3 scripts/verify-alert-watchdog.py --yes   # rc=1 且 9099/9101 都空闲
+```
+
 ## 接线之前先看它自己有没有「等端口」（链路覆盖）
 
 `verify-chain-coverage.py` 的 `start_sink()` 原来只 `Popen` 就返回：它后面靠
