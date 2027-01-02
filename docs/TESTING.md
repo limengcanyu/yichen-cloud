@@ -6866,6 +6866,34 @@ CI 的第 60 步跑 `--strict`，并额外断言日志里出现 `个在明账里
 这两个在本机缺真实容器栈，只能靠 CI 的对应步骤验证。清账时不要因为「本机跑不动」
 就把它们从明账里删掉：接线对不对由 CI 说话，不是由本机跑没跑说话。
 
+## 有的清账要先把业务栈拉起来（蒙眼那一路）
+
+清账清到 `verify-alert-blind.py` 时，前七笔的经验不再适用：它要求
+`up{instance="user-service:8201",job="yichen-services"} == 1`，光起接收端没用。
+
+最小依赖集（`depends_on` 会带出 redis）：
+
+```
+cd deploy && docker compose up -d mysql nacos user-service
+curl -s 'http://127.0.0.1:9090/api/v1/query?query=up{instance="user-service:8201",job="yichen-services"}'
+```
+
+`up=1` 再开跑，否则脚本自己会 `SystemExit`（`现在 up 不是 1，先把它跑起来再测`）。
+
+判据全都按 `instance` 过滤，哨兵进不去；脚本起完接收端 15 秒后还会清空落盘，所以
+`ensure()` 只影响「起没起来」这件事，不影响条数。
+
+```
+python3 scripts/verify-alert-blind.py --yes          # 7 项；会 pause user-service 与 Prometheus
+SINK_GUARD_FORCE_FAIL=1 python3 scripts/verify-alert-blind.py --yes   # rc=1，9099 空闲，两个容器都没被 pause
+```
+
+反证这一条要特别看：失败发生在 A 段之前，所以 `prometheus` 与 `user-service` 应当仍是
+`Paused=false`；跑完各自 `docker inspect -f '{{.State.Paused}}'` 确认一次，别把「尺子红」
+和「环境被留在暂停态」混成一件事。
+
+跑完把起过的容器停回去（mysql / nacos / redis / user-service），保持进入本轮时的状态。
+
 ## 接收端不光是被测对象，它自己也是尺子（心跳那一路）
 
 `verify-alert-watchdog.py` 的 C1/C2 数 `:9101` 上的心跳条数与新鲜度，C3 数 `:9099` 上

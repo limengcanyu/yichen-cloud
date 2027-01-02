@@ -1,5 +1,50 @@
 # 变更记录
 
+## 2027-01-02（第一百七十二轮）：清账第八笔——这一笔要求「服务真的在跑」
+
+### 前七笔都能靠「只起接收端」跑，这一笔不行
+
+`verify-alert-blind.py`（监控自己瞎了的时候，群里一个字都没有）的前提是
+`up{instance="user-service:8201",job="yichen-services"} == 1`：它要 pause 真服务、让
+`YichenServiceDown` 真响一次，再 pause Prometheus 110 秒，看 AM 里那条挂着的告警会不会
+自己消失、群里会不会冒出「已恢复」。
+
+本机业务容器已经 `Exited` 十天，所以这一笔一直挂在明账里。这轮先把**最小依赖集**起来：
+
+```
+cd deploy && docker compose up -d mysql nacos user-service
+```
+
+`depends_on` 把 redis 一并带起来；四个容器都被 compose 判成 `healthy`，30 秒后
+`up{instance="user-service:8201"}=1`（其余六个服务仍是 0，AM 里对应六条 `YichenServiceDown`，
+脚本按 instance 过滤，不受影响）。
+
+### 接线
+
+`start_sink()` 自带「端口能 `GET /`」的等待（15 秒），所以 `ensure()` 不会撞空窗；
+哨兵按判据也进不去——`am_state()`、`sink_events()`、`prom_up()` 全都按
+`instance == user-service:8201` 过滤，哨兵是 `YichenSinkGuard`；况且脚本在起完接收端
+15 秒后会把落盘清空。
+
+### 实测
+
+| 跑法 | 结果 |
+| --- | --- |
+| `--yes` 正跑 | **7 项全过**：A1 真规则闭环（for 60s + 评估 15s）；B1 停 Prometheus 110s 后 AM 里仍 active；B2 这期间接收端只有 1 条 firing、resolved 0 条；C1 同一时刻 user-service 仍是暂停的；D1 `/-/ready` 超时而告警还挂着；D2 回来后仍是同一条、新增 0 条；E1 全程只 1 条（下线一条、恢复零条、重报零条） |
+| 反证 `SINK_GUARD_FORCE_FAIL=1` | rc=1、一条「尺子自证失败」，9099 空闲、残留 `alert-sink.py` 0 个、`prometheus` 与 `user-service` 都**没有**被 pause（失败点在 A 段之前，`finally` 里也没有可撤的暂停） |
+
+时间线（正跑）：16:56:26 报下线 → 停监控 110 秒群里无消息 → 监控回来仍是同一条。
+
+### 环境收尾
+
+起过的四个容器（mysql / nacos / redis / user-service）在收尾时停回去，恢复成本轮开始时的
+`Exited` 状态；`prometheus` 与 `alertmanager` 保持原样。
+
+### 动到的文件
+
+`scripts/verify-alert-blind.py`（`import sink_guard`、`ensure(SINK_PORT, out=str(out), proc=sink)`）、
+`scripts/verify-sink-selfcheck.py`（明账 5→4）、`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
 ## 2027-01-02（第一百七十一轮）：清账第七笔——两把尺子本身就是地基
 
 ### 这一笔的接收端不是配角
