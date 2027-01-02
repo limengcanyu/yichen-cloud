@@ -1,5 +1,45 @@
 # 变更记录
 
+## 2027-01-02（第一百七十三轮）：清账第九笔——自证窗口把「补投延迟」算成了负数
+
+### 这一笔不用起业务栈
+
+`verify-alert-delivery-retry.py`（接收端不在的那几十秒，告警去哪了）的探针是
+`POST /api/v2/alerts` 直投的，不碰任何业务服务也不停容器——明账里唯一一个「只靠 AM 就能跑」
+的。所以这一笔不用像 172 那样先起 compose。
+
+接线点在 D 段：接收端起回来之后。
+
+### 第一次跑就露出一件事：E 的延迟是 −1 秒
+
+`ensure()` 要推一条哨兵再等它落盘（最长 5 秒）。第一版把 `started_at` 取在 `ensure()`
+**之后**，于是「接收端起好」这个时刻被推到自证结束，而 AM 的补投已经在自证窗口里完成了：
+
+```
+[PASS] E 补投延迟在门槛内 — 接收端起好后 -1 秒收到（门槛 100 秒）
+```
+
+判据写的是 `-5 <= lag <= 100`，−1 恰好压在下限上——再慢一点（自证耗时超过 5 秒）就会红，
+而那时真正发生的事是"补投很快"，不是"延迟异常"。
+
+改法：`started_at` 取在 `start_sink()` 返回那一刻，`ensure()` 放到它后面。自证耗时于是
+落在"已起好"这一侧，E 变成正数。
+
+### 实测
+
+| 跑法 | 结果 |
+| --- | --- |
+| 正跑（`started_at` 在 `ensure` 之后，第一版） | 7/7，但 **E = −1 秒**（压在下限边上） |
+| 正跑（`started_at` 移到 `ensure` 之前） | 7/7：F 接收端不在期间 0 条、D 补投 1 条、D2 startsAt 差 1 秒、**E = 6 秒** |
+| 反证 `SINK_GUARD_FORCE_FAIL=1` | rc=1，A/B/C/F 先跑完（4/4）后尺子红；9099 空闲、残留 `alert-sink.py` 0 个 |
+| `verify-sink-selfcheck.py --strict` | 8/8，19 个起了 sink、**3 个在明账里、0 个不在** |
+
+### 动到的文件
+
+`scripts/verify-alert-delivery-retry.py`（`import sink_guard`、D 段 `started_at` 提前、
+`ensure(SINK_PORT, out=str(out_path), proc=sink_proc)`）、`scripts/verify-sink-selfcheck.py`
+（明账 4→3）、`docs/CHANGELOG.md`、`docs/TESTING.md`。
+
 ## 2027-01-02（第一百七十二轮）：清账第八笔——这一笔要求「服务真的在跑」
 
 ### 前七笔都能靠「只起接收端」跑，这一笔不行

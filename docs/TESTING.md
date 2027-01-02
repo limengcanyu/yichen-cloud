@@ -6866,6 +6866,35 @@ CI 的第 60 步跑 `--strict`，并额外断言日志里出现 `个在明账里
 这两个在本机缺真实容器栈，只能靠 CI 的对应步骤验证。清账时不要因为「本机跑不动」
 就把它们从明账里删掉：接线对不对由 CI 说话，不是由本机跑没跑说话。
 
+## 自证会占用时间窗：按时间测的判据要选对「零点」
+
+`verify-alert-delivery-retry.py` 的 E 项测「接收端起好后多久收到补投」。第一版把
+`started_at` 取在 `ensure()` 之后，实测得到 **−1 秒**：
+
+```
+[PASS] E 补投延迟在门槛内 — 接收端起好后 -1 秒收到（门槛 100 秒）
+```
+
+原因是自证本身要推一条哨兵、等它落盘（最长 5 秒），AM 的补投在这段窗口里就完成了；
+零点被往后挪，延迟自然成了负数。判据是 `-5 <= lag <= 100`，−1 只是险过。
+
+正确写法：零点取在「接收端真的起好」那一刻，自证放在它后面。
+
+```
+started_at = datetime.now()
+sink_guard.ensure(SINK_PORT, out=str(out_path), proc=sink_proc)
+```
+
+于是自证耗时落在「已起好」这一侧，E 变成 +6 秒（含自证窗口）。
+
+判断标准：凡是 `lag = 事件时刻 − 零点` 的判据，先问一句「自证插在零点哪一侧」。
+插在后面，lag 只多不少；插在前面，lag 会偏负，而下限往往只有几秒。
+
+```
+python3 scripts/verify-alert-delivery-retry.py            # 7/7，A/B/C/F 先跑，D 段起接收端
+SINK_GUARD_FORCE_FAIL=1 python3 scripts/verify-alert-delivery-retry.py   # rc=1，9099 空闲
+```
+
 ## 有的清账要先把业务栈拉起来（蒙眼那一路）
 
 清账清到 `verify-alert-blind.py` 时，前七笔的经验不再适用：它要求
