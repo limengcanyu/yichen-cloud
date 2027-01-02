@@ -64,6 +64,8 @@ import urllib.request
 
 import yaml
 
+import sink_guard
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "scripts")
 PROM_YML = os.path.join(ROOT, "deploy", "prometheus", "prometheus.yml")
@@ -618,8 +620,17 @@ def main():
             len(live_all), iname or "无"))
 
     # ---------- 起两个接收端 ----------
-    start_sink(ARGS.beat_port, ARGS.beat_out, "/tmp/yichen-wd-beat.log")
-    start_sink(ARGS.sink_port, ARGS.sink_out, "/tmp/yichen-wd-sink.log")
+    # 一个起完就验一个：两条 ensure 都排在两个 start_sink 之后的话，尺子在第一条响
+    # 时只会收掉 beat 那个，9099 上的 sink 就成了孤儿（165 的同款问题）。
+    beat_proc = start_sink(ARGS.beat_port, ARGS.beat_out, "/tmp/yichen-wd-beat.log")
+    # 尺子自证（一）：9101 是 C1/C2 数心跳的那把尺子。它哑了，C1 会报成「心跳没来」。
+    # 哨兵是 alertname=YichenSinkGuard，而 heartbeats() 只认领 YichenWatchdog，数不着它；
+    # 况且 18 秒后下面会把这个文件清空，它连行都不会留下。
+    sink_guard.ensure(ARGS.beat_port, out=ARGS.beat_out, proc=beat_proc)
+    sink_proc = start_sink(ARGS.sink_port, ARGS.sink_out, "/tmp/yichen-wd-sink.log")
+    # 尺子自证（二）：9099 是 C3「群里不刷屏」那把尺子。它哑了，C3 会因为「读到 0 条」
+    # 而漂亮地绿——那正是 161 踩过的假绿。
+    sink_guard.ensure(ARGS.sink_port, out=ARGS.sink_out, proc=sink_proc)
     # 接收端冷启动时 AM 会重放上次的通知（130 轮踩过），先空转一会儿再记基线
     time.sleep(18)
     for path in (ARGS.beat_out, ARGS.sink_out):
